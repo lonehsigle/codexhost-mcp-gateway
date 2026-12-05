@@ -1,0 +1,632 @@
+/**
+ * Local unified Streamable HTTP MCP Server (zero external dependencies).
+ *
+ * Exposes:
+ * - `GET  /health`            — non-secret status probe
+ * - `POST /mcp`               — root unified MCP endpoint (progressive meta-tools OR direct flatten)
+ * - `POST /mcp/c/<slug>`      — per-category direct MCP endpoint (exposes native tools of that category)
+ * - `GET/DELETE/OPTIONS /mcp*` — Streamable HTTP handshake & CORS preflight compliance
+ */
+
+import crypto from "node:crypto";
+import http from "node:http";
+import { buildCatalogSnapshot } from "../shared/models.mjs";
+
+const PROTOCOL_VERSION = "2025-03-26";
+const SERVER_INFO = { name: "codexhost-mcp-gateway", version: "0.1.0" };
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+const PROGRESSIVE_META_TOOLS = [
+  {
+    name: "hub_list_categories",
+    description:
+      "List all enabled categories in the local MCP Unified Gateway with their slugs, descriptions, and active tool counts.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hub_search_tools",
+    description:
+      "Search enabled upstream MCP tools and custom HTTP API tools in the local gateway by optional category slug and keyword query.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: {
+          type: "string",
+          description: "Optional category slug (e.g. 'search', 'ops', or 'uncategorized').",
+        },
+        query: {
+          type: "string",
+          description: "Optional keyword matching toolId, name, source, or description.",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum number of results to return (default 30, max 100).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hub_describe_tool",
+    description:
+      "Inspect the full parameter JSON Schema and metadata for a specific toolId (or exposedName) before calling it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        toolId: {
+          type: "string",
+          description: "Tool identifier returned by hub_search_tools (either toolId or exposedName).",
+        },
+      },
+      required: ["toolId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hub_call_tool",
+    description:
+      "Execute any enabled upstream MCP tool or custom HTTP API tool through the local unified gateway.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        toolId: {
+          type: "string",
+          description: "Tool identifier returned by hub_search_tools (either toolId or exposedName).",
+        },
+        arguments: {
+          type: "object",
+          description: "JSON arguments object matching the tool's inputSchema.",
+        },
+      },
+      required: ["toolId"],
+      additionalProperties: false,
+    },
+  },
+];
+
+function jsonRpcResult(id, result) {
+  return { jsonrpc: "2.0", id, result };
+}
+
+function jsonRpcError(id, code, message, data) {
+  return {
+    jsonrpc: "2.0",
+    id: id ?? null,
+    error: { code, message, ...(data !== undefined ? { data } : {}) },
+  };
+}
+
+function textToolResult(value, isError = false) {
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  return {
+    ...(isError ? { isError: true } : {}),
+    content: [{ type: "text", text }],
+  };
+}
+
+function safeArgsPreview(args) {
+  try {
+    const raw = JSON.stringify(args ?? {});
+    return raw.length > 240 ? `${raw.slice(0, 240)}...` : raw;
+  } catch {
+    return "{}";
+  }
+}
+
+function timingSafeTokenMatch(expected, actual) {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(String(expected), "utf8");
+  const b = Buffer.from(String(actual), "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function readRequestBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new Error("Request body exceeds 4 MiB limit");
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export class LocalMcpGatewayServer {
+  constructor({ getState, executeCatalogTool, onCallLogged }) {
+    this.getState = getState;
+    this.executeCatalogTool = executeCatalogTool;
+    this.onCallLogged = onCallLogged;
+    this.server = null;
+    this.sockets = new Set();
+    this.status = {
+      running: false,
+      host: "127.0.0.1",
+      port: 4399,
+      endpointUrl: "http://127.0.0.1:4399/mcp",
+      error: null,
+      startedAt: null,
+    };
+  }
+
+  getStatus() {
+    return { ...this.status };
+  }
+
+  getEndpointUrl(categorySlug = null) {
+    const base = `http://${this.status.host}:${this.status.port}/mcp`;
+    if (categorySlug) return `${base}/c/${encodeURIComponent(categorySlug)}`;
+    return base;
+  }
+
+  async start() {
+    const gw = this.getState().gateway;
+    await this.stop();
+    if (!gw.enabled) {
+      this.status = {
+        running: false,
+        host: gw.host,
+        port: gw.port,
+        endpointUrl: `http://${gw.host}:${gw.port}/mcp`,
+        error: null,
+        startedAt: null,
+      };
+      return this.getStatus();
+    }
+
+    const server = http.createServer((req, res) => {
+      void this.#handleHttpRequest(req, res);
+    });
+    server.on("connection", (socket) => {
+      this.sockets.add(socket);
+      socket.on("close", () => this.sockets.delete(socket));
+    });
+
+    try {
+      await new Promise((resolve, reject) => {
+        const onErr = (err) => reject(err);
+        server.once("error", onErr);
+        server.listen(gw.port, gw.host, () => {
+          server.off("error", onErr);
+          resolve();
+        });
+      });
+      const addr = server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : gw.port;
+      this.server = server;
+      this.status = {
+        running: true,
+        host: gw.host,
+        port: boundPort,
+        endpointUrl: `http://${gw.host}:${boundPort}/mcp`,
+        error: null,
+        startedAt: new Date().toISOString(),
+      };
+      return this.getStatus();
+    } catch (err) {
+      try {
+        server.close();
+      } catch {
+        // Ignore
+      }
+      this.server = null;
+      this.status = {
+        running: false,
+        host: gw.host,
+        port: gw.port,
+        endpointUrl: `http://${gw.host}:${gw.port}/mcp`,
+        error: err instanceof Error ? err.message : String(err),
+        startedAt: null,
+      };
+      return this.getStatus();
+    }
+  }
+
+  async stop() {
+    const server = this.server;
+    this.server = null;
+    if (server) {
+      for (const socket of this.sockets) {
+        try {
+          socket.destroy();
+        } catch {
+          // Ignore
+        }
+      }
+      this.sockets.clear();
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+    this.status = {
+      ...this.status,
+      running: false,
+      startedAt: null,
+    };
+  }
+
+  #sendJson(res, statusCode, payload, extraHeaders = {}) {
+    const body = JSON.stringify(payload);
+    res.writeHead(statusCode, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      ...extraHeaders,
+    });
+    res.end(body);
+  }
+
+  #checkAuth(req, parsedUrl) {
+    const gw = this.getState().gateway;
+    if (!gw.authEnabled) return true;
+    const authHeader = String(req.headers.authorization || "").trim();
+    if (/^bearer\s+/i.test(authHeader)) {
+      const provided = authHeader.replace(/^bearer\s+/i, "").trim();
+      if (timingSafeTokenMatch(gw.token, provided)) return true;
+    }
+    const queryToken = parsedUrl.searchParams.get("token");
+    if (queryToken && timingSafeTokenMatch(gw.token, queryToken)) return true;
+    return false;
+  }
+
+  async #handleHttpRequest(req, res) {
+    const parsedUrl = new URL(req.url || "/", `http://${this.status.host}:${this.status.port}`);
+    const pathname = parsedUrl.pathname.replace(/\/+$/, "") || "/";
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      });
+      res.end();
+      return;
+    }
+
+    if (pathname === "/health" && req.method === "GET") {
+      const catalog = buildCatalogSnapshot(this.getState());
+      this.#sendJson(res, 200, {
+        ok: true,
+        name: SERVER_INFO.name,
+        version: SERVER_INFO.version,
+        rootMode: this.getState().gateway.rootMode,
+        enabledTools: catalog.enabledTools.length,
+        totalTools: catalog.tools.length,
+        categories: catalog.categoryStats.length,
+      });
+      return;
+    }
+
+    let categorySlug = null;
+    if (pathname === "/mcp") {
+      categorySlug = null;
+    } else if (pathname.startsWith("/mcp/c/")) {
+      categorySlug = decodeURIComponent(pathname.slice("/mcp/c/".length)).trim();
+      if (!categorySlug) {
+        this.#sendJson(res, 404, jsonRpcError(null, -32004, "Category slug is required"));
+        return;
+      }
+    } else {
+      this.#sendJson(res, 404, { error: "Not Found. Use /mcp or /mcp/c/<category-slug>" });
+      return;
+    }
+
+    if (!this.#checkAuth(req, parsedUrl)) {
+      this.#sendJson(
+        res,
+        401,
+        jsonRpcError(null, -32001, "Unauthorized: invalid or missing Bearer token"),
+        { "WWW-Authenticate": 'Bearer realm="mcp-gateway"' },
+      );
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      res.writeHead(204, { "Access-Control-Allow-Origin": "*" });
+      res.end();
+      return;
+    }
+
+    if (req.method === "GET") {
+      this.#sendJson(res, 405, jsonRpcError(null, -32000, "Use HTTP POST for JSON-RPC MCP requests"));
+      return;
+    }
+
+    if (req.method !== "POST") {
+      this.#sendJson(res, 405, jsonRpcError(null, -32000, "Method Not Allowed"));
+      return;
+    }
+
+    let rawBody = "";
+    try {
+      rawBody = await readRequestBody(req);
+    } catch (err) {
+      this.#sendJson(res, 413, jsonRpcError(null, -32000, err instanceof Error ? err.message : String(err)));
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      this.#sendJson(res, 400, jsonRpcError(null, -32700, "Parse error: invalid JSON"));
+      return;
+    }
+
+    const sessionId = String(req.headers["mcp-session-id"] || "").trim() || `mgw-sess-${crypto.randomBytes(6).toString("hex")}`;
+
+    if (Array.isArray(parsed)) {
+      const responses = [];
+      for (const msg of parsed) {
+        const resp = await this.#handleRpcMessage(msg, categorySlug);
+        if (resp !== null) responses.push(resp);
+      }
+      if (responses.length === 0) {
+        res.writeHead(202, {
+          "Access-Control-Allow-Origin": "*",
+          "mcp-session-id": sessionId,
+        });
+        res.end();
+        return;
+      }
+      this.#sendJson(res, 200, responses, { "mcp-session-id": sessionId });
+      return;
+    }
+
+    const response = await this.#handleRpcMessage(parsed, categorySlug);
+    if (response === null) {
+      res.writeHead(202, {
+        "Access-Control-Allow-Origin": "*",
+        "mcp-session-id": sessionId,
+      });
+      res.end();
+      return;
+    }
+    this.#sendJson(res, 200, response, { "mcp-session-id": sessionId });
+  }
+
+  async #handleRpcMessage(msg, categorySlug) {
+    if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
+      return jsonRpcError(msg?.id ?? null, -32600, "Invalid Request");
+    }
+    const isNotification = msg.id === undefined || msg.id === null;
+    const id = msg.id;
+    const method = msg.method;
+    const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+
+    if (method === "notifications/initialized" || method.startsWith("notifications/")) {
+      return isNotification ? null : jsonRpcResult(id, {});
+    }
+
+    if (method === "ping") {
+      return isNotification ? null : jsonRpcResult(id, {});
+    }
+
+    if (method === "initialize") {
+      const state = this.getState();
+      const cat = categorySlug
+        ? state.categories.find((c) => c.slug === categorySlug && c.enabled !== false)
+        : null;
+      const instructions = categorySlug
+        ? cat
+          ? `Category direct MCP endpoint for "${cat.name}" (${cat.slug}). Call tools directly.`
+          : `Unknown or disabled category "${categorySlug}".`
+        : state.gateway.rootMode === "progressive"
+          ? "Local MCP Unified Gateway in progressive discovery mode. Use hub_list_categories or hub_search_tools to find tools, hub_describe_tool to inspect parameters, and hub_call_tool to execute."
+          : "Local MCP Unified Gateway in direct mode. Call aggregated tools directly.";
+      return jsonRpcResult(id, {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {
+          tools: { listChanged: true },
+        },
+        serverInfo: {
+          ...SERVER_INFO,
+          name: categorySlug ? `${state.gateway.serverName}-${categorySlug}` : state.gateway.serverName,
+        },
+        instructions,
+      });
+    }
+
+    if (method === "tools/list") {
+      return jsonRpcResult(id, { tools: this.#listExposedTools(categorySlug) });
+    }
+
+    if (method === "tools/call") {
+      const name = String(params.name ?? "").trim();
+      const toolArgs = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+      if (!name) {
+        return jsonRpcError(id, -32602, "Missing tool name");
+      }
+      const result = await this.#invokeExposedTool(name, toolArgs, categorySlug);
+      return jsonRpcResult(id, result);
+    }
+
+    return isNotification ? null : jsonRpcError(id, -32601, `Method not found: ${method}`);
+  }
+
+  #listExposedTools(categorySlug) {
+    const state = this.getState();
+    const catalog = buildCatalogSnapshot(state);
+
+    if (categorySlug) {
+      const targetCat =
+        categorySlug === "uncategorized"
+          ? { id: null, slug: "uncategorized", enabled: true }
+          : state.categories.find((c) => c.slug === categorySlug && c.enabled !== false);
+      if (!targetCat) return [];
+      return catalog.enabledTools
+        .filter((t) => (targetCat.id === null ? t.categoryId === null : t.categoryId === targetCat.id))
+        .map((t) => ({
+          name: t.exposedName,
+          description: `[${t.sourceType.toUpperCase()}:${t.sourceName}] ${t.description}`,
+          inputSchema: t.inputSchema,
+        }));
+    }
+
+    if (state.gateway.rootMode === "progressive") {
+      return PROGRESSIVE_META_TOOLS;
+    }
+
+    return catalog.enabledTools.map((t) => ({
+      name: t.exposedName,
+      description: `[${t.categorySlug}/${t.sourceName}] ${t.description}`,
+      inputSchema: t.inputSchema,
+    }));
+  }
+
+  async #invokeExposedTool(name, args, categorySlug) {
+    const state = this.getState();
+    const catalog = buildCatalogSnapshot(state);
+    const scopeLabel = categorySlug ? `/mcp/c/${categorySlug}` : "/mcp";
+
+    // Progressive meta-tools at root endpoint
+    if (!categorySlug && state.gateway.rootMode === "progressive") {
+      if (name === "hub_list_categories") {
+        const uncategorizedCount = catalog.enabledTools.filter((t) => t.categoryId === null).length;
+        const list = catalog.categoryStats
+          .filter((c) => c.enabled !== false)
+          .map((c) => ({
+            slug: c.slug,
+            name: c.name,
+            description: c.description || "",
+            enabledTools: c.enabledTools,
+            directEndpoint: this.getEndpointUrl(c.slug),
+          }));
+        if (uncategorizedCount > 0) {
+          list.push({
+            slug: "uncategorized",
+            name: "Uncategorized",
+            description: "Tools without an assigned category",
+            enabledTools: uncategorizedCount,
+            directEndpoint: this.getEndpointUrl("uncategorized"),
+          });
+        }
+        return textToolResult({
+          totalEnabledTools: catalog.enabledTools.length,
+          categories: list,
+        });
+      }
+
+      if (name === "hub_search_tools") {
+        const catFilter = String(args.category ?? "").trim().toLowerCase();
+        const query = String(args.query ?? "").trim().toLowerCase();
+        const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
+        const matches = catalog.enabledTools
+          .filter((t) => {
+            if (catFilter && t.categorySlug.toLowerCase() !== catFilter) return false;
+            if (!query) return true;
+            const haystack = `${t.toolId} ${t.exposedName} ${t.originalName} ${t.sourceName} ${t.categoryName} ${t.description}`.toLowerCase();
+            return haystack.includes(query);
+          })
+          .slice(0, limit)
+          .map((t) => ({
+            toolId: t.toolId,
+            exposedName: t.exposedName,
+            sourceType: t.sourceType,
+            sourceName: t.sourceName,
+            category: t.categorySlug,
+            description: t.description,
+          }));
+        return textToolResult({ count: matches.length, tools: matches });
+      }
+
+      if (name === "hub_describe_tool") {
+        const key = String(args.toolId ?? "").trim();
+        const tool = catalog.enabledTools.find((t) => t.toolId === key || t.exposedName === key);
+        if (!tool) {
+          return textToolResult({ error: `Tool not found or disabled: ${key}` }, true);
+        }
+        return textToolResult({
+          toolId: tool.toolId,
+          exposedName: tool.exposedName,
+          sourceType: tool.sourceType,
+          sourceName: tool.sourceName,
+          category: tool.categorySlug,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+        });
+      }
+
+      if (name === "hub_call_tool") {
+        const key = String(args.toolId ?? "").trim();
+        const toolArgs = args.arguments && typeof args.arguments === "object" ? args.arguments : {};
+        const tool = catalog.enabledTools.find((t) => t.toolId === key || t.exposedName === key);
+        if (!tool) {
+          return textToolResult({ error: `Tool not found or disabled: ${key}` }, true);
+        }
+        return await this.#runAndLog(tool, toolArgs, scopeLabel);
+      }
+
+      // Also allow calling an exposedName directly if a client already cached it
+      const directFallback = catalog.enabledTools.find((t) => t.exposedName === name || t.toolId === name);
+      if (directFallback) {
+        return await this.#runAndLog(directFallback, args, scopeLabel);
+      }
+      return textToolResult({ error: `Unknown tool: ${name}` }, true);
+    }
+
+    // Category direct endpoint OR root direct mode
+    let pool = catalog.enabledTools;
+    if (categorySlug) {
+      const targetCat =
+        categorySlug === "uncategorized"
+          ? { id: null, enabled: true }
+          : state.categories.find((c) => c.slug === categorySlug && c.enabled !== false);
+      if (!targetCat) {
+        return textToolResult({ error: `Unknown or disabled category: ${categorySlug}` }, true);
+      }
+      pool = pool.filter((t) => (targetCat.id === null ? t.categoryId === null : t.categoryId === targetCat.id));
+    }
+
+    const tool = pool.find((t) => t.exposedName === name || t.toolId === name);
+    if (!tool) {
+      return textToolResult({ error: `Tool not found or disabled in ${scopeLabel}: ${name}` }, true);
+    }
+    return await this.#runAndLog(tool, args, scopeLabel);
+  }
+
+  async #runAndLog(tool, toolArgs, scopeLabel) {
+    const startedAt = Date.now();
+    try {
+      const result = await this.executeCatalogTool(tool, toolArgs);
+      const durationMs = Date.now() - startedAt;
+      await this.onCallLogged?.({
+        scope: scopeLabel,
+        toolId: tool.toolId,
+        toolName: tool.exposedName,
+        sourceType: tool.sourceType,
+        sourceName: tool.sourceName,
+        categorySlug: tool.categorySlug,
+        argsPreview: safeArgsPreview(toolArgs),
+        ok: !result?.isError,
+        durationMs,
+        error: result?.isError ? String(result?.content?.[0]?.text || "").slice(0, 200) : null,
+      });
+      return result;
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await this.onCallLogged?.({
+        scope: scopeLabel,
+        toolId: tool.toolId,
+        toolName: tool.exposedName,
+        sourceType: tool.sourceType,
+        sourceName: tool.sourceName,
+        categorySlug: tool.categorySlug,
+        argsPreview: safeArgsPreview(toolArgs),
+        ok: false,
+        durationMs,
+        error: errMsg.slice(0, 300),
+      });
+      return textToolResult({ error: errMsg }, true);
+    }
+  }
+}

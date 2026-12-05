@@ -1,0 +1,724 @@
+/**
+ * Shared browser- and Node-safe models, parsers (mcpServers JSON, cURL, OpenAPI),
+ * catalog projection, and one-click client snippet generators.
+ */
+
+export const CATEGORY_COLORS = [
+  "#2563eb",
+  "#7c3aed",
+  "#059669",
+  "#d97706",
+  "#dc2626",
+  "#0891b2",
+  "#db2777",
+  "#4f46e5",
+];
+
+export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+
+export const AUTH_TYPES = ["none", "bearer", "apikey", "basic"];
+
+export function slugify(raw, fallback = "item") {
+  const text = String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return text || fallback;
+}
+
+export function sanitizeToolName(raw, fallback = "tool") {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+  if (!cleaned) return fallback;
+  return /^[a-zA-Z0-9]/.test(cleaned) ? cleaned : `t_${cleaned}`.slice(0, 64);
+}
+
+export function makeUniqueName(base, usedSet) {
+  const clean = sanitizeToolName(base, "tool");
+  if (!usedSet.has(clean)) {
+    usedSet.add(clean);
+    return clean;
+  }
+  let idx = 2;
+  while (idx < 1000) {
+    const suffix = `_${idx}`;
+    const candidate = `${clean.slice(0, 64 - suffix.length)}${suffix}`;
+    if (!usedSet.has(candidate)) {
+      usedSet.add(candidate);
+      return candidate;
+    }
+    idx += 1;
+  }
+  const fallback = `tool_${Date.now().toString(36)}`.slice(0, 64);
+  usedSet.add(fallback);
+  return fallback;
+}
+
+export function parseKeyValueLines(raw, separator = "=") {
+  const result = {};
+  const lines = String(raw ?? "").split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const idx = trimmed.indexOf(separator);
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim();
+    if (key) result[key] = val;
+  }
+  return result;
+}
+
+export function formatKeyValueLines(obj, separator = "=") {
+  if (!obj || typeof obj !== "object") return "";
+  return Object.entries(obj)
+    .filter(([k]) => Boolean(k))
+    .map(([k, v]) => `${k}${separator === ":" ? ": " : "="}${String(v ?? "")}`)
+    .join("\n");
+}
+
+export function parseArgsInput(raw) {
+  if (Array.isArray(raw)) return raw.map((item) => String(item));
+  const text = String(raw ?? "").trim();
+  if (!text) return [];
+  if (text.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.map((item) => String(item));
+    } catch {
+      // Fall through to line splitting
+    }
+  }
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+export function extractPathParams(urlTemplate) {
+  const found = [];
+  const seen = new Set();
+  const matches = String(urlTemplate ?? "").matchAll(/\{([a-zA-Z0-9_.-]+)\}/g);
+  for (const match of matches) {
+    const name = match[1];
+    if (!seen.has(name)) {
+      seen.add(name);
+      found.push(name);
+    }
+  }
+  return found;
+}
+
+export function ensureObjectSchema(schema) {
+  if (schema && typeof schema === "object" && !Array.isArray(schema)) {
+    return {
+      type: "object",
+      properties:
+        schema.properties && typeof schema.properties === "object" ? schema.properties : {},
+      ...(Array.isArray(schema.required) ? { required: schema.required } : {}),
+      ...(schema.additionalProperties !== undefined
+        ? { additionalProperties: schema.additionalProperties }
+        : {}),
+    };
+  }
+  return { type: "object", properties: {} };
+}
+
+function inferSchemaForValue(val) {
+  if (val === null) return { type: "string" };
+  if (Array.isArray(val)) {
+    return {
+      type: "array",
+      items: val.length > 0 ? inferSchemaForValue(val[0]) : { type: "string" },
+    };
+  }
+  const t = typeof val;
+  if (t === "boolean") return { type: "boolean" };
+  if (t === "number") return Number.isInteger(val) ? { type: "integer" } : { type: "number" };
+  if (t === "object") {
+    const props = {};
+    for (const [k, v] of Object.entries(val)) {
+      props[k] = inferSchemaForValue(v);
+    }
+    return { type: "object", properties: props };
+  }
+  return { type: "string" };
+}
+
+/**
+ * Tokenize a shell command string (handles single quotes, double quotes, backslash escapes,
+ * and line continuations `\\\n`).
+ */
+function tokenizeShell(input) {
+  const cleaned = String(input ?? "").replace(/\\\r?\n/g, " ");
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  let hasToken = false;
+
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === "\\" && i + 1 < cleaned.length) {
+        const next = cleaned[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cleaned.length) {
+      current += cleaned[i + 1];
+      i += 1;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+/**
+ * Parse a cURL command into an HTTP API tool draft.
+ */
+export function parseCurlCommand(curlText) {
+  const tokens = tokenizeShell(curlText);
+  if (tokens.length === 0) {
+    throw new Error("Empty cURL input");
+  }
+  let idx = tokens[0].toLowerCase() === "curl" ? 1 : 0;
+  let method = "";
+  let url = "";
+  const headers = {};
+  const dataParts = [];
+  let forceGet = false;
+  let auth = { type: "none" };
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok === "-X" || tok === "--request") {
+      method = String(tokens[idx + 1] ?? "").toUpperCase();
+      idx += 2;
+      continue;
+    }
+    if (tok === "-H" || tok === "--header") {
+      const hdr = String(tokens[idx + 1] ?? "");
+      const sep = hdr.indexOf(":");
+      if (sep > 0) {
+        const k = hdr.slice(0, sep).trim();
+        const v = hdr.slice(sep + 1).trim();
+        if (k.toLowerCase() === "authorization" && /^bearer\s+/i.test(v)) {
+          auth = { type: "bearer", token: v.replace(/^bearer\s+/i, "").trim() };
+        } else if (k) {
+          headers[k] = v;
+        }
+      }
+      idx += 2;
+      continue;
+    }
+    if (
+      tok === "-d" ||
+      tok === "--data" ||
+      tok === "--data-raw" ||
+      tok === "--data-binary" ||
+      tok === "--data-urlencode"
+    ) {
+      dataParts.push(String(tokens[idx + 1] ?? ""));
+      idx += 2;
+      continue;
+    }
+    if (tok === "-u" || tok === "--user") {
+      const creds = String(tokens[idx + 1] ?? "");
+      const sep = creds.indexOf(":");
+      auth = {
+        type: "basic",
+        username: sep >= 0 ? creds.slice(0, sep) : creds,
+        password: sep >= 0 ? creds.slice(sep + 1) : "",
+      };
+      idx += 2;
+      continue;
+    }
+    if (tok === "-G" || tok === "--get") {
+      forceGet = true;
+      idx += 1;
+      continue;
+    }
+    if (tok === "--url") {
+      url = String(tokens[idx + 1] ?? "");
+      idx += 2;
+      continue;
+    }
+    if (!tok.startsWith("-") && !url && /^https?:\/\//i.test(tok)) {
+      url = tok;
+      idx += 1;
+      continue;
+    }
+    // Skip known value flags we don't map directly
+    if (["-o", "--output", "-A", "--user-agent", "-e", "--referer", "--connect-timeout", "-m", "--max-time"].includes(tok)) {
+      idx += 2;
+      continue;
+    }
+    idx += 1;
+  }
+
+  if (!url) {
+    throw new Error("No http(s) URL found in cURL command");
+  }
+
+  if (forceGet) {
+    method = "GET";
+  } else if (!method) {
+    method = dataParts.length > 0 ? "POST" : "GET";
+  }
+  if (!HTTP_METHODS.includes(method)) method = "POST";
+
+  let cleanUrl = url;
+  const queryParams = [];
+  const properties = {};
+  const required = [];
+
+  try {
+    const parsedUrl = new URL(url);
+    const decodedPath = parsedUrl.pathname.replace(/%7B([a-zA-Z0-9_.-]+)%7D/gi, "{$1}");
+    cleanUrl = `${parsedUrl.origin}${decodedPath}`;
+    for (const [k, v] of parsedUrl.searchParams.entries()) {
+      queryParams.push(k);
+      properties[k] = { type: "string", description: `Query param ${k}`, default: v };
+    }
+  } catch {
+    // Keep raw URL template if it contains placeholders like {id}
+  }
+
+  for (const p of extractPathParams(cleanUrl)) {
+    properties[p] = { type: "string", description: `Path param ${p}` };
+    required.push(p);
+  }
+
+  let bodyTemplate = "";
+  const rawBody = dataParts.join("&").trim();
+  if (rawBody) {
+    try {
+      const parsedBody = JSON.parse(rawBody);
+      if (parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)) {
+        for (const [k, v] of Object.entries(parsedBody)) {
+          properties[k] = inferSchemaForValue(v);
+        }
+        bodyTemplate = "";
+      } else {
+        bodyTemplate = rawBody;
+      }
+    } catch {
+      // Parse URL-encoded form fields into properties
+      const params = new URLSearchParams(rawBody);
+      let matchedAny = false;
+      for (const [k, v] of params.entries()) {
+        if (!k) continue;
+        matchedAny = true;
+        properties[k] = { type: "string", default: v };
+        if (method === "GET" && !queryParams.includes(k)) queryParams.push(k);
+      }
+      if (!matchedAny) bodyTemplate = rawBody;
+    }
+  }
+
+  let derivedName = "custom_api";
+  try {
+    const u = new URL(cleanUrl.replace(/\{[^}]+\}/g, "item"));
+    const segments = u.pathname.split("/").filter(Boolean);
+    const tail = segments.slice(-2).join("_") || u.hostname.replace(/\./g, "_");
+    derivedName = sanitizeToolName(`${method.toLowerCase()}_${tail}`, "custom_api");
+  } catch {
+    derivedName = sanitizeToolName(`${method.toLowerCase()}_api`, "custom_api");
+  }
+
+  return {
+    name: derivedName,
+    description: `${method} ${cleanUrl}`,
+    method,
+    url: cleanUrl,
+    headers,
+    auth,
+    queryParams,
+    bodyTemplate,
+    inputSchema: {
+      type: "object",
+      properties,
+      ...(required.length > 0 ? { required } : {}),
+    },
+  };
+}
+
+/**
+ * Parse standard mcpServers JSON into an array of normalized upstream MCP drafts.
+ */
+export function parseMcpServersJson(rawText) {
+  const parsed = JSON.parse(String(rawText ?? ""));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected a JSON object containing mcpServers or server entries");
+  }
+  const sourceMap =
+    parsed.mcpServers && typeof parsed.mcpServers === "object"
+      ? parsed.mcpServers
+      : parsed.servers && typeof parsed.servers === "object"
+        ? parsed.servers
+        : parsed.command || parsed.url || parsed.serverUrl || parsed.httpUrl
+          ? { imported_mcp: parsed }
+          : parsed;
+
+  const entries = [];
+  for (const [name, cfg] of Object.entries(sourceMap)) {
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
+    const rawUrl = cfg.url ?? cfg.serverUrl ?? cfg.httpUrl ?? cfg.endpoint;
+    const rawType = String(cfg.type ?? cfg.transport ?? "").toLowerCase();
+    if (cfg.command) {
+      entries.push({
+        name: String(name).trim() || "mcp",
+        transport: "stdio",
+        command: String(cfg.command).trim(),
+        args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+        cwd: typeof cfg.cwd === "string" ? cfg.cwd.trim() : "",
+        env: cfg.env && typeof cfg.env === "object" ? Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, String(v)])) : {},
+        headers: {},
+        url: "",
+        description: typeof cfg.description === "string" ? cfg.description : "",
+      });
+    } else if (rawUrl) {
+      const transport = rawType === "sse" ? "sse" : "http";
+      const headers = {};
+      if (cfg.headers && typeof cfg.headers === "object") {
+        for (const [k, v] of Object.entries(cfg.headers)) {
+          headers[k] = String(v);
+        }
+      }
+      if (typeof cfg.bearerToken === "string" && cfg.bearerToken.trim() && !headers.Authorization) {
+        headers.Authorization = `Bearer ${cfg.bearerToken.trim()}`;
+      }
+      entries.push({
+        name: String(name).trim() || "mcp",
+        transport,
+        url: String(rawUrl).trim(),
+        headers,
+        command: "",
+        args: [],
+        cwd: "",
+        env: {},
+        description: typeof cfg.description === "string" ? cfg.description : "",
+      });
+    }
+  }
+  if (entries.length === 0) {
+    throw new Error("No valid MCP server definitions found in JSON");
+  }
+  return entries;
+}
+
+/**
+ * Lightweight zero-dependency OpenAPI 3.x / Swagger 2.0 JSON importer -> HTTP API tool drafts.
+ */
+export function parseOpenApiSpec(rawJsonText, baseUrlOverride = "") {
+  const spec = JSON.parse(String(rawJsonText ?? ""));
+  if (!spec || typeof spec !== "object" || !spec.paths || typeof spec.paths !== "object") {
+    throw new Error("Invalid OpenAPI JSON: missing paths object");
+  }
+  let baseUrl = String(baseUrlOverride ?? "").trim().replace(/\/+$/, "");
+  if (!baseUrl) {
+    if (Array.isArray(spec.servers) && spec.servers[0]?.url) {
+      baseUrl = String(spec.servers[0].url).trim().replace(/\/+$/, "");
+    } else if (spec.host) {
+      const scheme = Array.isArray(spec.schemes) && spec.schemes[0] ? spec.schemes[0] : "https";
+      const basePath = spec.basePath ? String(spec.basePath).replace(/\/+$/, "") : "";
+      baseUrl = `${scheme}://${spec.host}${basePath}`;
+    }
+  }
+  if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+    throw new Error("Missing base URL: please fill Base URL override (https://...)");
+  }
+
+  const drafts = [];
+  for (const [rawPath, pathItem] of Object.entries(spec.paths)) {
+    if (!pathItem || typeof pathItem !== "object") continue;
+    const sharedParams = Array.isArray(pathItem.parameters) ? pathItem.parameters : [];
+    for (const methodKey of ["get", "post", "put", "patch", "delete"]) {
+      const op = pathItem[methodKey];
+      if (!op || typeof op !== "object") continue;
+      const method = methodKey.toUpperCase();
+      const fullUrl = `${baseUrl}${rawPath.startsWith("/") ? rawPath : `/${rawPath}`}`;
+      const properties = {};
+      const required = [];
+      const queryParams = [];
+      const allParams = [...sharedParams, ...(Array.isArray(op.parameters) ? op.parameters : [])];
+      for (const param of allParams) {
+        if (!param || typeof param !== "object" || !param.name) continue;
+        if (param.in === "query" || param.in === "path") {
+          const propSchema = param.schema && typeof param.schema === "object"
+            ? { ...param.schema }
+            : { type: param.type || "string" };
+          if (param.description) propSchema.description = String(param.description);
+          properties[param.name] = propSchema;
+          if (param.in === "query") queryParams.push(param.name);
+          if (param.required && !required.includes(param.name)) required.push(param.name);
+        }
+      }
+      const jsonBodySchema = op.requestBody?.content?.["application/json"]?.schema;
+      if (jsonBodySchema && typeof jsonBodySchema === "object" && jsonBodySchema.properties) {
+        for (const [k, v] of Object.entries(jsonBodySchema.properties)) {
+          properties[k] = v && typeof v === "object" ? v : { type: "string" };
+        }
+        if (Array.isArray(jsonBodySchema.required)) {
+          for (const reqKey of jsonBodySchema.required) {
+            if (!required.includes(reqKey)) required.push(reqKey);
+          }
+        }
+      }
+      const name = sanitizeToolName(
+        op.operationId || `${methodKey}_${rawPath.replace(/[^a-zA-Z0-9]+/g, "_")}`,
+        `api_${drafts.length + 1}`,
+      );
+      const desc = String(op.summary || op.description || `${method} ${rawPath}`).trim();
+      drafts.push({
+        name,
+        description: desc,
+        method,
+        url: fullUrl,
+        headers: {},
+        auth: { type: "none" },
+        queryParams,
+        bodyTemplate: "",
+        inputSchema: {
+          type: "object",
+          properties,
+          ...(required.length > 0 ? { required } : {}),
+        },
+      });
+    }
+  }
+  if (drafts.length === 0) {
+    throw new Error("No supported HTTP operations found in OpenAPI spec");
+  }
+  return drafts;
+}
+
+/**
+ * Compute unified flattened tool catalog across all upstream MCPs and HTTP APIs,
+ * applying category assignments and per-tool overrides.
+ */
+export function buildCatalogSnapshot(state) {
+  const categories = Array.isArray(state?.categories) ? state.categories : [];
+  const upstreams = Array.isArray(state?.upstreams) ? state.upstreams : [];
+  const apis = Array.isArray(state?.apis) ? state.apis : [];
+  const overrides = state?.toolOverrides && typeof state.toolOverrides === "object" ? state.toolOverrides : {};
+
+  const categoryById = new Map(categories.map((cat) => [cat.id, cat]));
+  const usedExposedNames = new Set();
+  const tools = [];
+
+  for (const upstream of upstreams) {
+    const discovered = Array.isArray(upstream.discoveredTools) ? upstream.discoveredTools : [];
+    for (const rawTool of discovered) {
+      const toolId = `mcp:${upstream.id}:${rawTool.name}`;
+      const ov = overrides[toolId] || {};
+      const resolvedCatId = ov.categoryId !== undefined ? ov.categoryId : upstream.categoryId || null;
+      const cat = resolvedCatId ? categoryById.get(resolvedCatId) ?? null : null;
+      const catEnabled = cat ? cat.enabled !== false : true;
+      const toolEnabled = upstream.enabled !== false && catEnabled && ov.enabled !== false;
+      const baseExposed = ov.alias?.trim()
+        ? sanitizeToolName(ov.alias.trim())
+        : sanitizeToolName(`${upstream.name}_${rawTool.name}`);
+      const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+      tools.push({
+        toolId,
+        exposedName,
+        originalName: rawTool.name,
+        sourceType: "mcp",
+        sourceId: upstream.id,
+        sourceName: upstream.name,
+        transport: upstream.transport,
+        categoryId: cat ? cat.id : null,
+        categorySlug: cat ? cat.slug : "uncategorized",
+        categoryName: cat ? cat.name : "Uncategorized",
+        description: (ov.description?.trim() || rawTool.description || `MCP tool ${rawTool.name} from ${upstream.name}`).trim(),
+        inputSchema: ensureObjectSchema(rawTool.inputSchema),
+        enabled: toolEnabled,
+        upstreamEnabled: upstream.enabled !== false,
+        overrideEnabled: ov.enabled !== false,
+        hasOverride: Boolean(ov.alias || ov.description || ov.categoryId !== undefined || ov.enabled === false),
+      });
+    }
+  }
+
+  for (const api of apis) {
+    const toolId = `api:${api.id}`;
+    const ov = overrides[toolId] || {};
+    const resolvedCatId = ov.categoryId !== undefined ? ov.categoryId : api.categoryId || null;
+    const cat = resolvedCatId ? categoryById.get(resolvedCatId) ?? null : null;
+    const catEnabled = cat ? cat.enabled !== false : true;
+    const toolEnabled = api.enabled !== false && catEnabled && ov.enabled !== false;
+    const baseExposed = ov.alias?.trim()
+      ? sanitizeToolName(ov.alias.trim())
+      : sanitizeToolName(api.name);
+    const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+    tools.push({
+      toolId,
+      exposedName,
+      originalName: api.name,
+      sourceType: "api",
+      sourceId: api.id,
+      sourceName: api.name,
+      method: api.method,
+      url: api.url,
+      categoryId: cat ? cat.id : null,
+      categorySlug: cat ? cat.slug : "uncategorized",
+      categoryName: cat ? cat.name : "Uncategorized",
+      description: (ov.description?.trim() || api.description || `${api.method} ${api.url}`).trim(),
+      inputSchema: ensureObjectSchema(api.inputSchema),
+      enabled: toolEnabled,
+      upstreamEnabled: api.enabled !== false,
+      overrideEnabled: ov.enabled !== false,
+      hasOverride: Boolean(ov.alias || ov.description || ov.categoryId !== undefined || ov.enabled === false),
+    });
+  }
+
+  const categoryStats = categories.map((cat) => {
+    const catTools = tools.filter((t) => t.categoryId === cat.id);
+    return {
+      ...cat,
+      totalTools: catTools.length,
+      enabledTools: catTools.filter((t) => t.enabled).length,
+    };
+  });
+
+  return {
+    tools,
+    enabledTools: tools.filter((t) => t.enabled),
+    categoryStats,
+  };
+}
+
+/**
+ * Generate one-click copy snippets for all popular clients & Group Chat.
+ */
+export function buildClientSnippets({
+  endpointUrl,
+  token,
+  authEnabled,
+  serverName = "mcp-gateway",
+  category = null,
+  rootMode = "progressive",
+  categories = [],
+  enabledToolCount = 0,
+}) {
+  const effectiveServerName = category
+    ? sanitizeToolName(`${serverName}-${category.slug}`, "mcp-gateway")
+    : sanitizeToolName(serverName, "mcp-gateway");
+  const authHeader = authEnabled && token ? `Bearer ${token}` : null;
+
+  const claudeCode = authHeader
+    ? `claude mcp add --transport http ${effectiveServerName} ${endpointUrl} \\\n  --header "Authorization: ${authHeader}"`
+    : `claude mcp add --transport http ${effectiveServerName} ${endpointUrl}`;
+
+  const codexLines = [
+    `[mcp_servers.${effectiveServerName}]`,
+    `url = ${JSON.stringify(endpointUrl)}`,
+  ];
+  if (authHeader) {
+    codexLines.push(`http_headers = { Authorization = ${JSON.stringify(authHeader)} }`);
+  }
+  const codexToml = codexLines.join("\n");
+
+  const httpEntry = {
+    type: "http",
+    url: endpointUrl,
+    ...(authHeader ? { headers: { Authorization: authHeader } } : {}),
+  };
+  const httpJson = JSON.stringify({ mcpServers: { [effectiveServerName]: httpEntry } }, null, 2);
+
+  const claudeDesktopArgs = ["-y", "mcp-remote", endpointUrl];
+  const claudeDesktopEnv = {};
+  if (authHeader) {
+    claudeDesktopArgs.push("--header", "Authorization:${MCP_GATEWAY_AUTH}");
+    claudeDesktopEnv.MCP_GATEWAY_AUTH = authHeader;
+  }
+  const claudeDesktop = JSON.stringify(
+    {
+      mcpServers: {
+        [effectiveServerName]: {
+          command: "npx",
+          args: claudeDesktopArgs,
+          ...(Object.keys(claudeDesktopEnv).length > 0 ? { env: claudeDesktopEnv } : {}),
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const catLines = categories
+    .filter((c) => c.enabled !== false)
+    .map((c) => `- ${c.name} (\`${c.slug}\`): ${c.description || `${c.enabledTools ?? 0} 个可用工具`}`)
+    .join("\n");
+
+  const groupPrompt = category
+    ? [
+        `本群已接入本地聚合 MCP 分类「${category.name}」(\`${effectiveServerName}\`)：`,
+        `- 端点：\`${endpointUrl}\``,
+        `- 说明：${category.description || "直接调用该分类下的原生 MCP 工具即可。"}`,
+        `- 可直接从 \`${effectiveServerName}\` 中选择工具调用，无需询问密钥或自行拼装 curl。`,
+      ].join("\n")
+    : [
+        `本群统一使用本地唯一聚合 MCP 网关 \`${effectiveServerName}\`（当前已聚合 ${enabledToolCount} 个可用工具）：`,
+        `- 端点：\`${endpointUrl}\``,
+        rootMode === "progressive"
+          ? `- 调用方式（省上下文懒加载）：先调 \`hub_list_categories\` 或 \`hub_search_tools\` 找工具，再用 \`hub_describe_tool\` 看参数，最后用 \`hub_call_tool\` 执行。`
+          : `- 调用方式：直接调用 \`${effectiveServerName}\` 中暴露的工具。`,
+        catLines ? `- 已配置分类：\n${catLines}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+  return {
+    serverName: effectiveServerName,
+    endpointUrl,
+    claudeCode,
+    codexToml,
+    httpJson,
+    claudeDesktop,
+    groupPrompt,
+  };
+}

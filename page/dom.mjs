@@ -1,0 +1,191 @@
+/**
+ * Lightweight zero-dependency DOM, SVG icon, and clipboard helpers for Desktop + Web page.
+ */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+export function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  if (attrs && typeof attrs === "object") {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val === undefined || val === null || val === false) continue;
+      if (key === "className") {
+        node.className = String(val);
+      } else if (key === "style" && typeof val === "object") {
+        Object.assign(node.style, val);
+      } else if (key === "dataset" && typeof val === "object") {
+        for (const [dk, dv] of Object.entries(val)) {
+          if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
+        }
+      } else if (key.startsWith("on") && typeof val === "function") {
+        node.addEventListener(key.slice(2).toLowerCase(), val);
+      } else if (key in node && key !== "list" && key !== "type" && key !== "role") {
+        try {
+          node[key] = val;
+        } catch {
+          node.setAttribute(key, String(val));
+        }
+      } else if (val === true) {
+        node.setAttribute(key, "");
+      } else {
+        node.setAttribute(key, String(val));
+      }
+    }
+  }
+  const appendChild = (child) => {
+    if (child === undefined || child === null || child === false) return;
+    if (Array.isArray(child)) {
+      for (const item of child) appendChild(item);
+      return;
+    }
+    if (typeof child === "string" || typeof child === "number") {
+      node.appendChild(document.createTextNode(String(child)));
+      return;
+    }
+    node.appendChild(child);
+  };
+  for (const child of children) appendChild(child);
+  return node;
+}
+
+export function svgIcon(name, size = 15) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const paths = {
+    hub: [
+      "M12 2L2 7l10 5 10-5-10-5z",
+      "M2 17l10 5 10-5",
+      "M2 12l10 5 10-5",
+    ],
+    plus: ["M12 5v14", "M5 12h14"],
+    copy: [
+      "M8 8h11a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z",
+      "M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3",
+    ],
+    check: ["M20 6L9 17l-5-5"],
+    edit: [
+      "M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7",
+      "M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z",
+    ],
+    trash: [
+      "M3 6h18",
+      "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6",
+      "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2",
+    ],
+    refresh: [
+      "M23 4v6h-6",
+      "M1 20v-6h6",
+      "M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15",
+    ],
+    play: ["M5 3l14 9-14 9V3z"],
+    folder: ["M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"],
+    search: ["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z", "M21 21l-4.35-4.35"],
+    sliders: [
+      "M4 21v-7",
+      "M4 10V3",
+      "M12 21v-9",
+      "M12 8V3",
+      "M20 21v-5",
+      "M20 12V3",
+      "M1 14h6",
+      "M9 8h6",
+      "M17 16h6",
+    ],
+    share: [
+      "M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8",
+      "M16 6l-4-4-4 4",
+      "M12 2v13",
+    ],
+    close: ["M18 6L6 18", "M6 6l12 12"],
+    chevronDown: ["M6 9l6 6 6-6"],
+    chevronRight: ["M9 18l6-6-6-6"],
+    key: [
+      "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4",
+    ],
+    globe: [
+      "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z",
+      "M2 12h20",
+      "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
+    ],
+    terminal: ["M4 17l6-6-6-6", "M12 19h8"],
+  };
+
+  for (const d of paths[name] || paths.hub) {
+    const p = document.createElementNS(SVG_NS, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+export async function copyToClipboard(text) {
+  const value = String(text ?? "");
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function formatShortTime(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+export function buildSampleArgsFromSchema(schema) {
+  const props = schema && typeof schema.properties === "object" ? schema.properties : {};
+  const sample = {};
+  for (const [key, prop] of Object.entries(props)) {
+    if (!prop || typeof prop !== "object") {
+      sample[key] = "";
+      continue;
+    }
+    if (prop.default !== undefined) {
+      sample[key] = prop.default;
+    } else if (prop.type === "integer" || prop.type === "number") {
+      sample[key] = 0;
+    } else if (prop.type === "boolean") {
+      sample[key] = false;
+    } else if (prop.type === "array") {
+      sample[key] = [];
+    } else if (prop.type === "object") {
+      sample[key] = {};
+    } else {
+      sample[key] = "";
+    }
+  }
+  return JSON.stringify(sample, null, 2);
+}

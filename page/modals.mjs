@@ -1,0 +1,1167 @@
+/**
+ * All CRUD modals & one-click copy modal for MCP Unified Gateway:
+ * - category (create/edit)
+ * - mcp (create/edit + paste mcpServers JSON batch import)
+ * - api (create/edit + paste cURL auto-parser + OpenAPI 3 batch import)
+ * - tool (per-tool category/alias/description/enabled override)
+ * - copy (one-click copy root or category config for Claude Code, Codex, Cursor/Antigravity, Claude Desktop, Group Chat)
+ * - target (add/edit AI sync target)
+ * - confirm (in-page delete confirmation)
+ */
+
+import {
+  AUTH_TYPES,
+  buildClientSnippets,
+  CATEGORY_COLORS,
+  formatKeyValueLines,
+  HTTP_METHODS,
+  parseArgsInput,
+  parseCurlCommand,
+  parseKeyValueLines,
+  slugify,
+} from "../shared/models.mjs";
+import { copyToClipboard, el, svgIcon } from "./dom.mjs";
+
+function categoryOptions(categories, t, includeInherit = false) {
+  const opts = [];
+  if (includeInherit) {
+    opts.push({ value: "__inherit__", label: `(${t("catalog.allCategories")} / Inherit)` });
+  }
+  opts.push({ value: "", label: t("catalog.uncategorized") });
+  for (const cat of categories) {
+    opts.push({ value: cat.id, label: `${cat.name} (${cat.slug})` });
+  }
+  return opts;
+}
+
+function makeSelect(options, selected, onChange) {
+  const select = el(
+    "select",
+    { className: "mg-select mg-select-full", onChange: (e) => onChange(e.target.value) },
+    options.map((opt) =>
+      el("option", { value: opt.value, selected: String(opt.value) === String(selected ?? "") }, opt.label),
+    ),
+  );
+  return select;
+}
+
+export function renderModal({ state, t, actions }) {
+  const modal = state.modal;
+  if (!modal) return null;
+
+  const close = () => actions.closeModal();
+  const box = el("div", {
+    className: "mg-modal",
+    role: "dialog",
+    "aria-modal": "true",
+    onClick: (e) => e.stopPropagation(),
+  });
+
+  const backdrop = el(
+    "div",
+    {
+      className: "mg-modal-backdrop",
+      onClick: close,
+    },
+    box,
+  );
+
+  const header = (title) =>
+    el(
+      "div",
+      { className: "mg-modal-header" },
+      el("h2", {}, title),
+      el(
+        "button",
+        { type: "button", className: "mg-icon-btn", "aria-label": t("action.close"), onClick: close },
+        svgIcon("close", 16),
+      ),
+    );
+
+  const categories = state.overview?.categories || [];
+
+  // ---------- Confirm Delete ----------
+  if (modal.type === "confirm") {
+    box.append(
+      header(modal.title || t("action.confirm")),
+      el("div", { className: "mg-modal-body" }, el("p", { style: { margin: 0 } }, modal.message || "")),
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-danger",
+            onClick: async () => {
+              await modal.onConfirm?.();
+              close();
+            },
+          },
+          t("action.delete"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Category CRUD ----------
+  if (modal.type === "category") {
+    const draft = modal.draft;
+    const body = el("div", { className: "mg-modal-body" });
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    const nameInput = el("input", {
+      className: "mg-input",
+      value: draft.name,
+      placeholder: "e.g. Search & Intel / 搜索情报",
+      onInput: (e) => {
+        draft.name = e.target.value;
+        if (!draft.slugTouched) {
+          draft.slug = slugify(draft.name, "");
+          slugInput.value = draft.slug;
+        }
+      },
+    });
+    const slugInput = el("input", {
+      className: "mg-input mg-mono",
+      value: draft.slug,
+      placeholder: "search",
+      onInput: (e) => {
+        draft.slugTouched = true;
+        draft.slug = e.target.value;
+      },
+    });
+    const descInput = el("input", {
+      className: "mg-input",
+      value: draft.description,
+      placeholder: "Optional summary shown to models",
+      onInput: (e) => {
+        draft.description = e.target.value;
+      },
+    });
+
+    const swatches = el(
+      "div",
+      { className: "mg-swatches" },
+      CATEGORY_COLORS.map((hex) =>
+        el("button", {
+          type: "button",
+          className: `mg-swatch ${draft.color === hex ? "is-active" : ""}`,
+          style: { background: hex },
+          "aria-label": hex,
+          onClick: () => {
+            draft.color = hex;
+            actions.rerender();
+          },
+        }),
+      ),
+    );
+
+    const enabledCheck = el(
+      "label",
+      { className: "mg-checkbox-row" },
+      el("input", {
+        type: "checkbox",
+        checked: draft.enabled !== false,
+        onChange: (e) => {
+          draft.enabled = e.target.checked;
+        },
+      }),
+      t("action.enabled"),
+    );
+
+    body.append(
+      el("div", { className: "mg-field" }, el("label", {}, t("field.name")), nameInput),
+      el("div", { className: "mg-field" }, el("label", {}, t("field.slug")), slugInput),
+      el("div", { className: "mg-field" }, el("label", {}, t("field.description")), descInput),
+      el("div", { className: "mg-field" }, el("label", {}, t("field.color")), swatches),
+      enabledCheck,
+    );
+
+    box.append(
+      header(draft.id ? t("modal.categoryEdit") : t("modal.categoryCreate")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy),
+            onClick: () => actions.submitCategoryModal(),
+          },
+          t("action.save"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Upstream MCP CRUD + JSON Import ----------
+  if (modal.type === "mcp") {
+    const draft = modal.draft;
+    const mode = modal.mode || "form";
+    const body = el("div", { className: "mg-modal-body" });
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    if (!draft.id) {
+      body.append(
+        el(
+          "div",
+          { className: "mg-tabs-bar" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "form" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "form";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.mcpTabForm"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "json" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "json";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.mcpTabJson"),
+          ),
+        ),
+      );
+    }
+
+    if (mode === "json") {
+      body.append(
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.category")),
+          makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+            draft.categoryId = v || null;
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.jsonPaste")),
+          el("textarea", {
+            className: "mg-textarea",
+            style: { minHeight: "180px" },
+            value: modal.jsonText || "",
+            placeholder: '{\n  "mcpServers": {\n    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] }\n  }\n}',
+            onInput: (e) => {
+              modal.jsonText = e.target.value;
+            },
+          }),
+        ),
+      );
+    } else {
+      body.append(
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.name")),
+            el("input", {
+              className: "mg-input",
+              value: draft.name,
+              placeholder: "e.g. github / filesystem",
+              onInput: (e) => {
+                draft.name = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.category")),
+            makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+              draft.categoryId = v || null;
+            }),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.transport")),
+            makeSelect(
+              [
+                { value: "http", label: "Streamable HTTP" },
+                { value: "stdio", label: "stdio (Local Command)" },
+                { value: "sse", label: "SSE (HTTP)" },
+              ],
+              draft.transport,
+              (v) => {
+                draft.transport = v;
+                actions.rerender();
+              },
+            ),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.timeoutMs")),
+            el("input", {
+              className: "mg-input",
+              type: "number",
+              value: String(draft.timeoutMs ?? 20000),
+              onInput: (e) => {
+                draft.timeoutMs = Number(e.target.value) || 20000;
+              },
+            }),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.description")),
+          el("input", {
+            className: "mg-input",
+            value: draft.description,
+            onInput: (e) => {
+              draft.description = e.target.value;
+            },
+          }),
+        ),
+      );
+
+      if (draft.transport === "stdio") {
+        body.append(
+          el(
+            "div",
+            { className: "mg-grid-2" },
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("field.command")),
+              el("input", {
+                className: "mg-input mg-mono",
+                value: draft.command,
+                placeholder: "npx / node / uvx",
+                onInput: (e) => {
+                  draft.command = e.target.value;
+                },
+              }),
+            ),
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("field.cwd")),
+              el("input", {
+                className: "mg-input mg-mono",
+                value: draft.cwd,
+                placeholder: "/optional/path",
+                onInput: (e) => {
+                  draft.cwd = e.target.value;
+                },
+              }),
+            ),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.args")),
+            el("textarea", {
+              className: "mg-textarea",
+              value: draft.argsText,
+              placeholder: "-y\n@modelcontextprotocol/server-memory",
+              onInput: (e) => {
+                draft.argsText = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.env")),
+            el("textarea", {
+              className: "mg-textarea",
+              value: draft.envText,
+              placeholder: "API_KEY=xxx",
+              onInput: (e) => {
+                draft.envText = e.target.value;
+              },
+            }),
+          ),
+        );
+      } else {
+        body.append(
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.url")),
+            el("input", {
+              className: "mg-input mg-mono",
+              value: draft.url,
+              placeholder: "https://example.com/mcp",
+              onInput: (e) => {
+                draft.url = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.headers")),
+            el("textarea", {
+              className: "mg-textarea",
+              value: draft.headersText,
+              placeholder: "Authorization: Bearer sk-...",
+              onInput: (e) => {
+                draft.headersText = e.target.value;
+              },
+            }),
+          ),
+        );
+      }
+    }
+
+    box.append(
+      header(draft.id ? t("modal.mcpEdit") : t("modal.mcpCreate")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy),
+            onClick: () => {
+              if (mode === "json") {
+                actions.submitMcpJsonImport();
+              } else {
+                actions.submitMcpModal({
+                  ...draft,
+                  args: parseArgsInput(draft.argsText),
+                  env: parseKeyValueLines(draft.envText, "="),
+                  headers: parseKeyValueLines(draft.headersText, ":"),
+                });
+              }
+            },
+          },
+          mode === "json" ? t("action.importJson") : t("action.save"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- HTTP API CRUD + cURL Parser + OpenAPI Import ----------
+  if (modal.type === "api") {
+    const draft = modal.draft;
+    const mode = modal.mode || "form";
+    const body = el("div", { className: "mg-modal-body" });
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    if (!draft.id) {
+      body.append(
+        el(
+          "div",
+          { className: "mg-tabs-bar" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "form" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "form";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.apiTabForm"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "curl" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "curl";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.apiTabCurl"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "openapi" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "openapi";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.apiTabOpenApi"),
+          ),
+        ),
+      );
+    }
+
+    if (mode === "curl") {
+      body.append(
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.curlPaste")),
+          el("textarea", {
+            className: "mg-textarea",
+            style: { minHeight: "150px" },
+            value: modal.curlText || "",
+            placeholder: 'curl -X POST "https://api.example.com/v1/search" \\\n  -H "Authorization: Bearer sk-..." \\\n  -H "Content-Type: application/json" \\\n  -d \'{"query":"codexhost","limit":5}\'',
+            onInput: (e) => {
+              modal.curlText = e.target.value;
+            },
+          }),
+        ),
+      );
+    } else if (mode === "openapi") {
+      body.append(
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.category")),
+            makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+              draft.categoryId = v || null;
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.openApiBaseUrl")),
+            el("input", {
+              className: "mg-input mg-mono",
+              value: modal.openApiBaseUrl || "",
+              placeholder: "https://api.example.com",
+              onInput: (e) => {
+                modal.openApiBaseUrl = e.target.value;
+              },
+            }),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.openApiPaste")),
+          el("textarea", {
+            className: "mg-textarea",
+            style: { minHeight: "170px" },
+            value: modal.openApiText || "",
+            placeholder: '{"openapi":"3.0.0","servers":[{"url":"https://api.example.com"}],"paths":{...}}',
+            onInput: (e) => {
+              modal.openApiText = e.target.value;
+            },
+          }),
+        ),
+      );
+    } else {
+      body.append(
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.name")),
+            el("input", {
+              className: "mg-input mg-mono",
+              value: draft.name,
+              placeholder: "weather_forecast",
+              onInput: (e) => {
+                draft.name = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.category")),
+            makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+              draft.categoryId = v || null;
+            }),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.method")),
+            makeSelect(
+              HTTP_METHODS.map((m) => ({ value: m, label: m })),
+              draft.method,
+              (v) => {
+                draft.method = v;
+              },
+            ),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.authType")),
+            makeSelect(
+              AUTH_TYPES.map((a) => ({ value: a, label: a.toUpperCase() })),
+              draft.auth.type,
+              (v) => {
+                draft.auth.type = v;
+                actions.rerender();
+              },
+            ),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.url")),
+          el("input", {
+            className: "mg-input mg-mono",
+            value: draft.url,
+            placeholder: "https://api.example.com/v1/items/{id}",
+            onInput: (e) => {
+              draft.url = e.target.value;
+            },
+          }),
+        ),
+      );
+
+      if (draft.auth.type === "bearer") {
+        body.append(
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.authToken")),
+            el("input", {
+              className: "mg-input mg-mono",
+              type: "password",
+              value: draft.auth.token || "",
+              onInput: (e) => {
+                draft.auth.token = e.target.value;
+              },
+            }),
+          ),
+        );
+      } else if (draft.auth.type === "apikey") {
+        body.append(
+          el(
+            "div",
+            { className: "mg-grid-2" },
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("field.authHeaderName")),
+              el("input", {
+                className: "mg-input mg-mono",
+                value: draft.auth.headerName || "X-API-Key",
+                onInput: (e) => {
+                  draft.auth.headerName = e.target.value;
+                },
+              }),
+            ),
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("field.authToken")),
+              el("input", {
+                className: "mg-input mg-mono",
+                type: "password",
+                value: draft.auth.token || "",
+                onInput: (e) => {
+                  draft.auth.token = e.target.value;
+                },
+              }),
+            ),
+          ),
+        );
+      } else if (draft.auth.type === "basic") {
+        body.append(
+          el(
+            "div",
+            { className: "mg-grid-2" },
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("field.authUser")),
+              el("input", {
+                className: "mg-input",
+                value: draft.auth.username || "",
+                onInput: (e) => {
+                  draft.auth.username = e.target.value;
+                },
+              }),
+            ),
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("field.authPass")),
+              el("input", {
+                className: "mg-input",
+                type: "password",
+                value: draft.auth.password || "",
+                onInput: (e) => {
+                  draft.auth.password = e.target.value;
+                },
+              }),
+            ),
+          ),
+        );
+      }
+
+      body.append(
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.description")),
+          el("input", {
+            className: "mg-input",
+            value: draft.description,
+            placeholder: "Tell AI models when and how to call this API",
+            onInput: (e) => {
+              draft.description = e.target.value;
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.queryParams")),
+          el("input", {
+            className: "mg-input mg-mono",
+            value: draft.queryParamsText,
+            placeholder: "city, lang",
+            onInput: (e) => {
+              draft.queryParamsText = e.target.value;
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.headers")),
+          el("textarea", {
+            className: "mg-textarea",
+            style: { minHeight: "56px" },
+            value: draft.headersText,
+            placeholder: "X-Custom-Header: value",
+            onInput: (e) => {
+              draft.headersText = e.target.value;
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.inputSchema")),
+          el("textarea", {
+            className: "mg-textarea",
+            style: { minHeight: "105px" },
+            value: draft.inputSchemaText,
+            onInput: (e) => {
+              draft.inputSchemaText = e.target.value;
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.bodyTemplate")),
+          el("textarea", {
+            className: "mg-textarea",
+            style: { minHeight: "54px" },
+            value: draft.bodyTemplate || "",
+            placeholder: 'Optional, e.g. {"q": "{query}"}',
+            onInput: (e) => {
+              draft.bodyTemplate = e.target.value;
+            },
+          }),
+        ),
+      );
+    }
+
+    const primaryAction = () => {
+      if (mode === "curl") {
+        try {
+          const parsed = parseCurlCommand(modal.curlText || "");
+          draft.name = parsed.name;
+          draft.description = parsed.description;
+          draft.method = parsed.method;
+          draft.url = parsed.url;
+          draft.auth = { type: "none", ...(parsed.auth || {}) };
+          draft.headersText = formatKeyValueLines(parsed.headers, ":");
+          draft.queryParamsText = (parsed.queryParams || []).join(", ");
+          draft.bodyTemplate = parsed.bodyTemplate || "";
+          draft.inputSchemaText = JSON.stringify(parsed.inputSchema, null, 2);
+          modal.mode = "form";
+          modal.error = null;
+          actions.rerender();
+        } catch (err) {
+          modal.error = err instanceof Error ? err.message : String(err);
+          actions.rerender();
+        }
+        return;
+      }
+      if (mode === "openapi") {
+        actions.submitOpenApiImport();
+        return;
+      }
+      let schema;
+      try {
+        schema = draft.inputSchemaText.trim()
+          ? JSON.parse(draft.inputSchemaText)
+          : { type: "object", properties: {} };
+      } catch {
+        modal.error = t("error.invalidJson");
+        actions.rerender();
+        return;
+      }
+      actions.submitApiModal({
+        ...draft,
+        headers: parseKeyValueLines(draft.headersText, ":"),
+        queryParams: draft.queryParamsText
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        inputSchema: schema,
+      });
+    };
+
+    box.append(
+      header(draft.id ? t("modal.apiEdit") : t("modal.apiCreate")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy),
+            onClick: primaryAction,
+          },
+          mode === "curl"
+            ? t("action.parseCurl")
+            : mode === "openapi"
+              ? t("action.importOpenApi")
+              : t("action.save"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Per-Tool Override Modal ----------
+  if (modal.type === "tool") {
+    const draft = modal.draft;
+    const body = el("div", { className: "mg-modal-body" });
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    body.append(
+      el("div", { className: "mg-hint mg-mono" }, `${draft.toolId} (${draft.originalName})`),
+      el(
+        "label",
+        { className: "mg-checkbox-row" },
+        el("input", {
+          type: "checkbox",
+          checked: draft.enabled !== false,
+          onChange: (e) => {
+            draft.enabled = e.target.checked;
+          },
+        }),
+        t("field.toolEnabled"),
+      ),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.category")),
+        makeSelect(categoryOptions(categories, t, true), draft.categoryId, (v) => {
+          draft.categoryId = v;
+        }),
+      ),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.toolAlias")),
+        el("input", {
+          className: "mg-input mg-mono",
+          value: draft.alias,
+          placeholder: draft.exposedName,
+          onInput: (e) => {
+            draft.alias = e.target.value;
+          },
+        }),
+      ),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.description")),
+        el("textarea", {
+          className: "mg-textarea",
+          value: draft.description,
+          onInput: (e) => {
+            draft.description = e.target.value;
+          },
+        }),
+      ),
+    );
+
+    box.append(
+      header(t("modal.toolEdit")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            onClick: () => actions.submitToolOverrideModal(),
+          },
+          t("action.save"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- One-Click Copy Config Modal ----------
+  if (modal.type === "copy") {
+    const gw = state.overview?.gateway || {};
+    const status = gw.status || {};
+    const cat = modal.categorySlug
+      ? categories.find((c) => c.slug === modal.categorySlug) ?? null
+      : null;
+    const baseUrl = status.endpointUrl || `http://${gw.host || "127.0.0.1"}:${gw.port || 4399}/mcp`;
+    const endpointUrl = cat ? `${baseUrl}/c/${encodeURIComponent(cat.slug)}` : baseUrl;
+    const snippets = buildClientSnippets({
+      endpointUrl,
+      token: gw.token,
+      authEnabled: gw.authEnabled,
+      serverName: gw.serverName,
+      category: cat,
+      rootMode: gw.rootMode,
+      categories,
+      enabledToolCount: state.overview?.enabledToolCount || 0,
+    });
+
+    const formatKey = modal.format || "claudeCode";
+    const formatList = [
+      { key: "claudeCode", label: t("targets.formatClaudeCode") },
+      { key: "codexToml", label: t("targets.formatCodexToml") },
+      { key: "httpJson", label: t("targets.formatHttpJson") },
+      { key: "claudeDesktop", label: t("targets.formatClaudeDesktop") },
+      { key: "groupPrompt", label: t("targets.formatGroupPrompt") },
+    ];
+    const snippetText = snippets[formatKey] || snippets.httpJson;
+
+    const scopeOptions = [
+      { value: "", label: t("targets.scopeAll") },
+      ...categories.map((c) => ({
+        value: c.slug,
+        label: t("targets.scopeCategory", { name: c.name, slug: c.slug }),
+      })),
+    ];
+
+    const body = el(
+      "div",
+      { className: "mg-modal-body" },
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("targets.scopeLabel")),
+        makeSelect(scopeOptions, modal.categorySlug || "", (v) => {
+          modal.categorySlug = v || null;
+          actions.rerender();
+        }),
+      ),
+      el(
+        "div",
+        { className: "mg-tabs-bar" },
+        formatList.map((fmt) =>
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${formatKey === fmt.key ? "is-active" : ""}`,
+              onClick: () => {
+                modal.format = fmt.key;
+                actions.rerender();
+              },
+            },
+            fmt.label,
+          ),
+        ),
+      ),
+      el(
+        "div",
+        { className: "mg-code-wrap" },
+        el("pre", { className: "mg-code-pre" }, snippetText),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary mg-btn-sm mg-code-copy",
+            onClick: async () => {
+              await copyToClipboard(snippetText);
+              actions.toast(t("action.copied"));
+            },
+          },
+          svgIcon("copy", 13),
+          t("action.copy"),
+        ),
+      ),
+    );
+
+    box.append(
+      header(t("modal.copyTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.close")),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- AI Target CRUD Modal ----------
+  if (modal.type === "target") {
+    const draft = modal.draft;
+    const body = el("div", { className: "mg-modal-body" });
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    const scopeOptions = [
+      { value: "", label: t("targets.scopeAll") },
+      ...categories.map((c) => ({
+        value: c.slug,
+        label: t("targets.scopeCategory", { name: c.name, slug: c.slug }),
+      })),
+    ];
+
+    body.append(
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.targetName")),
+        el("input", {
+          className: "mg-input",
+          value: draft.name,
+          disabled: Boolean(draft.builtin),
+          placeholder: "e.g. Windsurf / Team Agent",
+          onInput: (e) => {
+            draft.name = e.target.value;
+          },
+        }),
+      ),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.targetPath")),
+        el("input", {
+          className: "mg-input mg-mono",
+          value: draft.path,
+          placeholder: "~/.my-ai/mcp.json",
+          onInput: (e) => {
+            draft.path = e.target.value;
+          },
+        }),
+      ),
+      el(
+        "div",
+        { className: "mg-grid-2" },
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.targetFormat")),
+          makeSelect(
+            [
+              { value: "json-mcp-servers", label: "JSON (mcpServers)" },
+              { value: "json-servers", label: "JSON (servers / VS Code)" },
+              { value: "json-mcp-remote", label: "JSON (mcp-remote)" },
+              { value: "json-opencode", label: "JSON (OpenCode mcp)" },
+              { value: "codex-toml", label: "TOML (Codex mcp_servers)" },
+            ],
+            draft.format,
+            (v) => {
+              draft.format = v;
+            },
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.targetServerName")),
+          el("input", {
+            className: "mg-input mg-mono",
+            value: draft.serverName,
+            placeholder: "mcp-gateway",
+            onInput: (e) => {
+              draft.serverName = e.target.value;
+            },
+          }),
+        ),
+      ),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.targetScope")),
+        makeSelect(scopeOptions, draft.categorySlug || "", (v) => {
+          draft.categorySlug = v || null;
+        }),
+      ),
+    );
+
+    box.append(
+      header(draft.id ? t("modal.targetEdit") : t("modal.targetCreate")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            onClick: () => actions.submitTargetModal(),
+          },
+          t("action.save"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  return null;
+}

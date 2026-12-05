@@ -1,0 +1,852 @@
+/**
+ * CodexHost Extension (`manifestVersion: 2`) single-instance Node backend.
+ *
+ * Hosts the local unified Streamable HTTP MCP gateway, upstream MCP & HTTP API
+ * execution engines, full CRUD for categories/MCPs/APIs/tool-overrides/AI-targets,
+ * one-click config snippet generation, and user-customizable storage path migration.
+ */
+
+import os from "node:os";
+import {
+  AUTH_TYPES,
+  buildCatalogSnapshot,
+  buildClientSnippets,
+  CATEGORY_COLORS,
+  ensureObjectSchema,
+  HTTP_METHODS,
+  parseCurlCommand,
+  parseMcpServersJson,
+  parseOpenApiSpec,
+  sanitizeToolName,
+  slugify,
+} from "../shared/models.mjs";
+import { inspectAiTargets, listAllTargets, syncGatewayToTarget } from "./ai-targets.mjs";
+import { LocalMcpGatewayServer } from "./gateway-server.mjs";
+import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
+import { executeCustomApi } from "./upstream-api.mjs";
+import { UpstreamMcpManager } from "./upstream-mcp.mjs";
+
+function cleanStringRecord(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const key = String(k).trim();
+    if (key) out[key] = String(v ?? "");
+  }
+  return out;
+}
+
+export function createGatewayController({ dataDir, home = os.homedir(), platform = process.platform }) {
+  const store = new GatewayStore(dataDir, { home });
+  const mcpManager = new UpstreamMcpManager();
+  let mutex = Promise.resolve();
+  const serialize = (fn) => {
+    const next = mutex.then(fn, fn);
+    mutex = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  async function executeCatalogTool(tool, args) {
+    if (tool.sourceType === "mcp") {
+      const upstream = store.state.upstreams.find((u) => u.id === tool.sourceId);
+      if (!upstream) throw new Error(`Upstream MCP not found: ${tool.sourceId}`);
+      return await mcpManager.callTool(upstream, tool.originalName, args);
+    }
+    if (tool.sourceType === "api") {
+      const apiDef = store.state.apis.find((a) => a.id === tool.sourceId);
+      if (!apiDef) throw new Error(`HTTP API tool not found: ${tool.sourceId}`);
+      return await executeCustomApi(apiDef, args);
+    }
+    throw new Error(`Unsupported tool source: ${tool.sourceType}`);
+  }
+
+  const gatewayServer = new LocalMcpGatewayServer({
+    getState: () => store.state,
+    executeCatalogTool,
+    onCallLogged: (entry) => store.appendLog(entry),
+  });
+
+  async function init() {
+    await store.init();
+    await gatewayServer.start();
+  }
+
+  async function buildOverview() {
+    const catalog = buildCatalogSnapshot(store.state);
+    const targets = await inspectAiTargets(store.state, { home, platform });
+    const backups = await store.listBackups();
+    return {
+      gateway: {
+        ...store.state.gateway,
+        status: gatewayServer.getStatus(),
+      },
+      storage: store.getStorageInfo(),
+      categories: catalog.categoryStats,
+      upstreams: store.state.upstreams,
+      apis: store.state.apis,
+      toolOverrides: store.state.toolOverrides,
+      tools: catalog.tools,
+      enabledToolCount: catalog.enabledTools.length,
+      totalToolCount: catalog.tools.length,
+      targets,
+      backups,
+      logs: store.logs,
+    };
+  }
+
+  // ---------- Categories CRUD ----------
+  async function saveCategory(params = {}) {
+    return serialize(async () => {
+      const name = String(params.name ?? "").trim();
+      if (!name) throw new Error("Category name is required");
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : "";
+      const existing = id ? store.state.categories.find((c) => c.id === id) : null;
+      const rawSlug = String(params.slug ?? "").trim() || name;
+      let slug = slugify(rawSlug, `cat-${Date.now().toString(36)}`);
+      if (slug === "uncategorized") slug = "general";
+
+      const conflict = store.state.categories.find((c) => c.slug === slug && c.id !== (existing?.id ?? ""));
+      if (conflict) {
+        throw new Error(`Category slug "${slug}" already exists`);
+      }
+
+      const color =
+        typeof params.color === "string" && /^#[0-9a-fA-F]{6}$/.test(params.color.trim())
+          ? params.color.trim()
+          : existing?.color || CATEGORY_COLORS[store.state.categories.length % CATEGORY_COLORS.length];
+
+      const record = {
+        id: existing?.id || generateId("cat"),
+        name,
+        slug,
+        description: String(params.description ?? "").trim(),
+        color,
+        enabled: params.enabled !== false,
+        updatedAt: new Date().toISOString(),
+        createdAt: existing?.createdAt || new Date().toISOString(),
+      };
+
+      if (existing) {
+        const idx = store.state.categories.findIndex((c) => c.id === existing.id);
+        store.state.categories[idx] = record;
+      } else {
+        store.state.categories.push(record);
+      }
+      await store.saveState();
+      return { category: record, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteCategory({ id } = {}) {
+    return serialize(async () => {
+      const before = store.state.categories.length;
+      store.state.categories = store.state.categories.filter((c) => c.id !== id);
+      if (store.state.categories.length === before) throw new Error("Category not found");
+
+      for (const u of store.state.upstreams) {
+        if (u.categoryId === id) u.categoryId = null;
+      }
+      for (const a of store.state.apis) {
+        if (a.categoryId === id) a.categoryId = null;
+      }
+      for (const ov of Object.values(store.state.toolOverrides)) {
+        if (ov && ov.categoryId === id) ov.categoryId = null;
+      }
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
+  // ---------- Upstream MCP CRUD ----------
+  async function saveUpstream(params = {}) {
+    return serialize(async () => {
+      const name = String(params.name ?? "").trim();
+      if (!name) throw new Error("MCP server name is required");
+      const transport = ["stdio", "http", "sse"].includes(params.transport) ? params.transport : "http";
+      const command = String(params.command ?? "").trim();
+      const url = String(params.url ?? "").trim();
+      if (transport === "stdio" && !command) throw new Error("stdio command is required");
+      if (transport !== "stdio" && !/^https?:\/\//i.test(url)) {
+        throw new Error("Valid http(s) URL is required");
+      }
+
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : "";
+      const existing = id ? store.state.upstreams.find((u) => u.id === id) : null;
+      const categoryId =
+        params.categoryId && store.state.categories.some((c) => c.id === params.categoryId)
+          ? params.categoryId
+          : null;
+
+      const record = {
+        id: existing?.id || generateId("mcp"),
+        name,
+        description: String(params.description ?? "").trim(),
+        categoryId,
+        transport,
+        command: transport === "stdio" ? command : "",
+        args: transport === "stdio" && Array.isArray(params.args) ? params.args.map(String) : [],
+        cwd: transport === "stdio" ? String(params.cwd ?? "").trim() : "",
+        env: transport === "stdio" ? cleanStringRecord(params.env) : {},
+        url: transport !== "stdio" ? url : "",
+        headers: transport !== "stdio" ? cleanStringRecord(params.headers) : {},
+        timeoutMs: Math.min(Math.max(Number(params.timeoutMs) || 20_000, 1000), 120_000),
+        enabled: params.enabled !== false,
+        discoveredTools: existing?.discoveredTools || [],
+        lastProbedAt: existing?.lastProbedAt || null,
+        lastProbeError: existing?.lastProbeError || null,
+        createdAt: existing?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (existing) {
+        const idx = store.state.upstreams.findIndex((u) => u.id === existing.id);
+        store.state.upstreams[idx] = record;
+        mcpManager.evict(existing.id);
+      } else {
+        store.state.upstreams.push(record);
+      }
+      await store.saveState();
+      return { upstream: record, overview: await buildOverview() };
+    });
+  }
+
+  async function importUpstreamsJson({ jsonText, categoryId = null } = {}) {
+    return serialize(async () => {
+      const drafts = parseMcpServersJson(jsonText);
+      const validCat =
+        categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
+      const imported = [];
+      for (const draft of drafts) {
+        const record = {
+          id: generateId("mcp"),
+          name: draft.name,
+          description: draft.description || "",
+          categoryId: validCat,
+          transport: draft.transport,
+          command: draft.command || "",
+          args: draft.args || [],
+          cwd: draft.cwd || "",
+          env: cleanStringRecord(draft.env),
+          url: draft.url || "",
+          headers: cleanStringRecord(draft.headers),
+          timeoutMs: 20_000,
+          enabled: true,
+          discoveredTools: [],
+          lastProbedAt: null,
+          lastProbeError: null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        store.state.upstreams.push(record);
+        imported.push(record);
+      }
+      await store.saveState();
+      return { count: imported.length, upstreams: imported, overview: await buildOverview() };
+    });
+  }
+
+  async function toggleUpstream({ id, enabled } = {}) {
+    return serialize(async () => {
+      const item = store.state.upstreams.find((u) => u.id === id);
+      if (!item) throw new Error("Upstream MCP not found");
+      item.enabled = enabled !== undefined ? Boolean(enabled) : !item.enabled;
+      item.updatedAt = new Date().toISOString();
+      if (!item.enabled) mcpManager.evict(item.id);
+      await store.saveState();
+      return { upstream: item, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteUpstream({ id } = {}) {
+    return serialize(async () => {
+      const before = store.state.upstreams.length;
+      store.state.upstreams = store.state.upstreams.filter((u) => u.id !== id);
+      if (store.state.upstreams.length === before) throw new Error("Upstream MCP not found");
+      mcpManager.evict(id);
+      const prefix = `mcp:${id}:`;
+      for (const key of Object.keys(store.state.toolOverrides)) {
+        if (key.startsWith(prefix)) delete store.state.toolOverrides[key];
+      }
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
+  async function probeUpstream({ id } = {}) {
+    const item = store.state.upstreams.find((u) => u.id === id);
+    if (!item) throw new Error("Upstream MCP not found");
+    const snapshot = { ...item };
+    try {
+      const tools = await mcpManager.probeAndListTools(snapshot);
+      return await serialize(async () => {
+        const live = store.state.upstreams.find((u) => u.id === id);
+        if (live) {
+          live.discoveredTools = tools;
+          live.lastProbedAt = new Date().toISOString();
+          live.lastProbeError = null;
+          live.updatedAt = new Date().toISOString();
+          await store.saveState();
+        }
+        return { tools, overview: await buildOverview() };
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await serialize(async () => {
+        const live = store.state.upstreams.find((u) => u.id === id);
+        if (live) {
+          live.lastProbedAt = new Date().toISOString();
+          live.lastProbeError = msg;
+          await store.saveState();
+        }
+      });
+      throw new Error(msg);
+    }
+  }
+
+  // ---------- Custom HTTP API Tools CRUD ----------
+  async function saveApi(params = {}) {
+    return serialize(async () => {
+      const name = sanitizeToolName(params.name, "");
+      if (!name) throw new Error("API tool name is required");
+      const url = String(params.url ?? "").trim();
+      if (!/^https?:\/\//i.test(url)) throw new Error("Valid http(s) URL is required");
+      const method = HTTP_METHODS.includes(String(params.method || "GET").toUpperCase())
+        ? String(params.method || "GET").toUpperCase()
+        : "GET";
+
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : "";
+      const existing = id ? store.state.apis.find((a) => a.id === id) : null;
+      const categoryId =
+        params.categoryId && store.state.categories.some((c) => c.id === params.categoryId)
+          ? params.categoryId
+          : null;
+
+      const rawAuth = params.auth && typeof params.auth === "object" ? params.auth : { type: "none" };
+      const authType = AUTH_TYPES.includes(rawAuth.type) ? rawAuth.type : "none";
+      const auth =
+        authType === "bearer"
+          ? { type: "bearer", token: String(rawAuth.token ?? "").trim() }
+          : authType === "apikey"
+            ? {
+                type: "apikey",
+                headerName: String(rawAuth.headerName || "X-API-Key").trim() || "X-API-Key",
+                token: String(rawAuth.token ?? "").trim(),
+              }
+            : authType === "basic"
+              ? {
+                  type: "basic",
+                  username: String(rawAuth.username ?? ""),
+                  password: String(rawAuth.password ?? ""),
+                }
+              : { type: "none" };
+
+      const queryParams = Array.isArray(params.queryParams)
+        ? params.queryParams.map((k) => String(k).trim()).filter(Boolean)
+        : String(params.queryParams ?? "")
+            .split(",")
+            .map((k) => k.trim())
+            .filter(Boolean);
+
+      const record = {
+        id: existing?.id || generateId("api"),
+        name,
+        description: String(params.description ?? "").trim() || `${method} ${url}`,
+        categoryId,
+        method,
+        url,
+        headers: cleanStringRecord(params.headers),
+        auth,
+        queryParams,
+        bodyTemplate: String(params.bodyTemplate ?? ""),
+        inputSchema: ensureObjectSchema(params.inputSchema),
+        timeoutMs: Math.min(Math.max(Number(params.timeoutMs) || 25_000, 1000), 120_000),
+        enabled: params.enabled !== false,
+        createdAt: existing?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (existing) {
+        const idx = store.state.apis.findIndex((a) => a.id === existing.id);
+        store.state.apis[idx] = record;
+      } else {
+        store.state.apis.push(record);
+      }
+      await store.saveState();
+      return { api: record, overview: await buildOverview() };
+    });
+  }
+
+  async function importOpenApi({ jsonText, baseUrl = "", categoryId = null } = {}) {
+    return serialize(async () => {
+      const drafts = parseOpenApiSpec(jsonText, baseUrl);
+      const validCat =
+        categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
+      const imported = [];
+      for (const d of drafts) {
+        const record = {
+          id: generateId("api"),
+          name: d.name,
+          description: d.description,
+          categoryId: validCat,
+          method: d.method,
+          url: d.url,
+          headers: cleanStringRecord(d.headers),
+          auth: { type: "none" },
+          queryParams: d.queryParams || [],
+          bodyTemplate: d.bodyTemplate || "",
+          inputSchema: ensureObjectSchema(d.inputSchema),
+          timeoutMs: 25_000,
+          enabled: true,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        store.state.apis.push(record);
+        imported.push(record);
+      }
+      await store.saveState();
+      return { count: imported.length, apis: imported, overview: await buildOverview() };
+    });
+  }
+
+  async function toggleApi({ id, enabled } = {}) {
+    return serialize(async () => {
+      const item = store.state.apis.find((a) => a.id === id);
+      if (!item) throw new Error("HTTP API tool not found");
+      item.enabled = enabled !== undefined ? Boolean(enabled) : !item.enabled;
+      item.updatedAt = new Date().toISOString();
+      await store.saveState();
+      return { api: item, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteApi({ id } = {}) {
+    return serialize(async () => {
+      const before = store.state.apis.length;
+      store.state.apis = store.state.apis.filter((a) => a.id !== id);
+      if (store.state.apis.length === before) throw new Error("HTTP API tool not found");
+      delete store.state.toolOverrides[`api:${id}`];
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
+  // ---------- Per-Tool Override CRUD ----------
+  async function saveToolOverride(params = {}) {
+    return serialize(async () => {
+      const toolId = String(params.toolId ?? "").trim();
+      if (!toolId) throw new Error("toolId is required");
+      if (params.reset === true) {
+        delete store.state.toolOverrides[toolId];
+      } else {
+        const next = {
+          ...(store.state.toolOverrides[toolId] || {}),
+        };
+        if (params.enabled !== undefined) next.enabled = Boolean(params.enabled);
+        if (params.alias !== undefined) {
+          const clean = String(params.alias).trim();
+          if (clean) next.alias = sanitizeToolName(clean);
+          else delete next.alias;
+        }
+        if (params.description !== undefined) {
+          const clean = String(params.description).trim();
+          if (clean) next.description = clean;
+          else delete next.description;
+        }
+        if (params.categoryId !== undefined) {
+          if (params.categoryId === "__inherit__") {
+            delete next.categoryId;
+          } else if (params.categoryId === null || params.categoryId === "") {
+            next.categoryId = null;
+          } else if (store.state.categories.some((c) => c.id === params.categoryId)) {
+            next.categoryId = params.categoryId;
+          }
+        }
+        store.state.toolOverrides[toolId] = next;
+      }
+      await store.saveState();
+      return { overview: await buildOverview() };
+    });
+  }
+
+  // ---------- Playground Test Execution ----------
+  async function testTool({ toolId, arguments: args = {} } = {}) {
+    const catalog = buildCatalogSnapshot(store.state);
+    const tool = catalog.tools.find((t) => t.toolId === toolId || t.exposedName === toolId);
+    if (!tool) throw new Error(`Tool not found: ${toolId}`);
+    const startedAt = Date.now();
+    try {
+      const result = await executeCatalogTool(tool, args);
+      const durationMs = Date.now() - startedAt;
+      await store.appendLog({
+        scope: "playground",
+        toolId: tool.toolId,
+        toolName: tool.exposedName,
+        sourceType: tool.sourceType,
+        sourceName: tool.sourceName,
+        categorySlug: tool.categorySlug,
+        argsPreview: JSON.stringify(args ?? {}).slice(0, 240),
+        ok: !result?.isError,
+        durationMs,
+        error: result?.isError ? String(result?.content?.[0]?.text || "").slice(0, 200) : null,
+      });
+      return { durationMs, result, logs: store.logs };
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await store.appendLog({
+        scope: "playground",
+        toolId: tool.toolId,
+        toolName: tool.exposedName,
+        sourceType: tool.sourceType,
+        sourceName: tool.sourceName,
+        categorySlug: tool.categorySlug,
+        argsPreview: JSON.stringify(args ?? {}).slice(0, 240),
+        ok: false,
+        durationMs,
+        error: errMsg.slice(0, 300),
+      });
+      throw new Error(errMsg);
+    }
+  }
+
+  // ---------- Gateway Settings & Control ----------
+  async function updateGatewayConfig(params = {}) {
+    return serialize(async () => {
+      const gw = store.state.gateway;
+      let needsRestart = false;
+
+      if (typeof params.enabled === "boolean" && params.enabled !== gw.enabled) {
+        gw.enabled = params.enabled;
+        needsRestart = true;
+      }
+      if (typeof params.host === "string" && params.host.trim() && params.host.trim() !== gw.host) {
+        gw.host = params.host.trim();
+        needsRestart = true;
+      }
+      if (params.port !== undefined) {
+        const port = Number(params.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          throw new Error("Port must be an integer between 1 and 65535");
+        }
+        if (port !== gw.port) {
+          gw.port = port;
+          needsRestart = true;
+        }
+      }
+      if (typeof params.serverName === "string" && params.serverName.trim()) {
+        gw.serverName = sanitizeToolName(params.serverName.trim(), "mcp-gateway");
+      }
+      if (params.rootMode === "progressive" || params.rootMode === "direct") {
+        gw.rootMode = params.rootMode;
+      }
+      if (typeof params.authEnabled === "boolean") {
+        gw.authEnabled = params.authEnabled;
+      }
+      if (params.rotateToken === true) {
+        gw.token = generateGatewayToken();
+      } else if (typeof params.token === "string" && params.token.trim()) {
+        gw.token = params.token.trim();
+      }
+
+      await store.saveState();
+      if (needsRestart || params.restart === true) {
+        await gatewayServer.start();
+      }
+      return { overview: await buildOverview() };
+    });
+  }
+
+  async function setStorageLocation({ customStorageDir = "", migrate = true } = {}) {
+    return serialize(async () => {
+      const storage = await store.setCustomStorageDir(customStorageDir, { migrate: Boolean(migrate) });
+      // Restart gateway in case loaded state from another directory has different port/host
+      await gatewayServer.start();
+      return { storage, overview: await buildOverview() };
+    });
+  }
+
+  // ---------- One-Click Snippets & AI Client Targets CRUD ----------
+  function getSnippets({ categorySlug = null } = {}) {
+    const catalog = buildCatalogSnapshot(store.state);
+    const cat = categorySlug
+      ? catalog.categoryStats.find((c) => c.slug === categorySlug) ?? null
+      : null;
+    return buildClientSnippets({
+      endpointUrl: gatewayServer.getEndpointUrl(cat ? cat.slug : null),
+      token: store.state.gateway.token,
+      authEnabled: store.state.gateway.authEnabled,
+      serverName: store.state.gateway.serverName,
+      category: cat,
+      rootMode: store.state.gateway.rootMode,
+      categories: catalog.categoryStats,
+      enabledToolCount: catalog.enabledTools.length,
+    });
+  }
+
+  async function saveCustomTarget(params = {}) {
+    return serialize(async () => {
+      const name = String(params.name ?? "").trim();
+      const targetPath = String(params.path ?? "").trim();
+      if (!name || !targetPath) throw new Error("Target name and file path are required");
+      const allowedFormats = ["json-mcp-servers", "json-servers", "json-mcp-remote", "json-opencode", "codex-toml"];
+      const format = allowedFormats.includes(params.format) ? params.format : "json-mcp-servers";
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : "";
+
+      // Allow updating path of a builtin target too
+      const isBuiltin = listAllTargets(store.state, { home, platform }).some((t) => t.id === id && t.builtin);
+      if (isBuiltin) {
+        store.state.targetPathOverrides[id] = targetPath;
+        if (params.serverName || params.categorySlug !== undefined) {
+          store.state.targetSyncMeta[id] = {
+            ...(store.state.targetSyncMeta[id] || {}),
+            ...(params.serverName ? { serverName: sanitizeToolName(params.serverName) } : {}),
+            ...(params.categorySlug !== undefined ? { categorySlug: params.categorySlug || null } : {}),
+          };
+        }
+        await store.saveState();
+        return { overview: await buildOverview() };
+      }
+
+      const existing = id ? store.state.customTargets.find((t) => t.id === id) : null;
+      const record = {
+        id: existing?.id || generateId("tgt"),
+        name,
+        path: targetPath,
+        format,
+        serverName: sanitizeToolName(params.serverName || store.state.gateway.serverName, "mcp-gateway"),
+        categorySlug: params.categorySlug || null,
+      };
+      if (existing) {
+        const idx = store.state.customTargets.findIndex((t) => t.id === existing.id);
+        store.state.customTargets[idx] = record;
+      } else {
+        store.state.customTargets.push(record);
+      }
+      await store.saveState();
+      return { target: record, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteCustomTarget({ id } = {}) {
+    return serialize(async () => {
+      const before = store.state.customTargets.length;
+      store.state.customTargets = store.state.customTargets.filter((t) => t.id !== id);
+      if (store.state.customTargets.length === before) {
+        // For builtin targets, reset path override instead of deleting
+        if (store.state.targetPathOverrides[id]) {
+          delete store.state.targetPathOverrides[id];
+          await store.saveState();
+          return { overview: await buildOverview() };
+        }
+        throw new Error("Custom target not found");
+      }
+      delete store.state.targetSyncMeta[id];
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
+  async function syncTarget({ targetId, serverName, categorySlug = null, remove = false } = {}) {
+    return serialize(async () => {
+      const targets = listAllTargets(store.state, { home, platform });
+      const target = targets.find((t) => t.id === targetId);
+      if (!target) throw new Error(`AI target not found: ${targetId}`);
+
+      const cat = categorySlug
+        ? store.state.categories.find((c) => c.slug === categorySlug) ?? null
+        : null;
+      const effectiveServerName = sanitizeToolName(
+        serverName ||
+          (cat ? `${store.state.gateway.serverName}-${cat.slug}` : target.serverName || store.state.gateway.serverName),
+        "mcp-gateway",
+      );
+      const endpointUrl = gatewayServer.getEndpointUrl(cat ? cat.slug : null);
+      const authHeader =
+        store.state.gateway.authEnabled && store.state.gateway.token
+          ? `Bearer ${store.state.gateway.token}`
+          : null;
+
+      const result = await syncGatewayToTarget({
+        target,
+        endpointUrl,
+        authHeader,
+        serverName: effectiveServerName,
+        remove: Boolean(remove),
+        store,
+      });
+
+      store.state.targetSyncMeta[targetId] = {
+        serverName: effectiveServerName,
+        categorySlug: cat ? cat.slug : null,
+        lastSyncedAt: new Date().toISOString(),
+      };
+      await store.saveState();
+      return { result, overview: await buildOverview() };
+    });
+  }
+
+  async function restoreBackup({ backupId } = {}) {
+    return serialize(async () => {
+      const doc = await store.readBackup(backupId);
+      await atomicWriteText(doc.targetPath, doc.content);
+      return { restoredPath: doc.targetPath, overview: await buildOverview() };
+    });
+  }
+
+  // ---------- Full Config Export / Import ----------
+  function exportBundle() {
+    return {
+      exportedAt: new Date().toISOString(),
+      schemaVersion: 1,
+      categories: store.state.categories,
+      upstreams: store.state.upstreams,
+      apis: store.state.apis,
+      toolOverrides: store.state.toolOverrides,
+      customTargets: store.state.customTargets,
+    };
+  }
+
+  async function importBundle({ jsonText, replace = false } = {}) {
+    return serialize(async () => {
+      const parsed = JSON.parse(String(jsonText ?? ""));
+      if (!parsed || typeof parsed !== "object") throw new Error("Invalid bundle JSON");
+      if (replace) {
+        const next = normalizeState({ ...parsed, gateway: store.state.gateway });
+        store.state.categories = next.categories;
+        store.state.upstreams = next.upstreams;
+        store.state.apis = next.apis;
+        store.state.toolOverrides = next.toolOverrides;
+        store.state.customTargets = next.customTargets;
+      } else {
+        const existingCatSlugs = new Set(store.state.categories.map((c) => c.slug));
+        const catIdMap = new Map();
+        for (const cat of Array.isArray(parsed.categories) ? parsed.categories : []) {
+          if (!cat?.name) continue;
+          const slug = slugify(cat.slug || cat.name, "cat");
+          const existing = store.state.categories.find((c) => c.slug === slug);
+          if (existing) {
+            catIdMap.set(cat.id, existing.id);
+          } else if (!existingCatSlugs.has(slug)) {
+            const newId = generateId("cat");
+            catIdMap.set(cat.id, newId);
+            existingCatSlugs.add(slug);
+            store.state.categories.push({ ...cat, id: newId, slug });
+          }
+        }
+        for (const up of Array.isArray(parsed.upstreams) ? parsed.upstreams : []) {
+          if (!up?.name) continue;
+          store.state.upstreams.push({
+            ...up,
+            id: generateId("mcp"),
+            categoryId: up.categoryId ? catIdMap.get(up.categoryId) ?? null : null,
+          });
+        }
+        for (const api of Array.isArray(parsed.apis) ? parsed.apis : []) {
+          if (!api?.name || !api?.url) continue;
+          store.state.apis.push({
+            ...api,
+            id: generateId("api"),
+            categoryId: api.categoryId ? catIdMap.get(api.categoryId) ?? null : null,
+          });
+        }
+      }
+      await store.saveState();
+      return { overview: await buildOverview() };
+    });
+  }
+
+  async function clearLogs() {
+    await store.clearLogs();
+    return { overview: await buildOverview() };
+  }
+
+  async function dispose() {
+    mcpManager.dispose();
+    await gatewayServer.stop();
+  }
+
+  return {
+    init,
+    dispose,
+    buildOverview,
+    saveCategory,
+    deleteCategory,
+    saveUpstream,
+    importUpstreamsJson,
+    toggleUpstream,
+    deleteUpstream,
+    probeUpstream,
+    saveApi,
+    importOpenApi,
+    toggleApi,
+    deleteApi,
+    saveToolOverride,
+    testTool,
+    updateGatewayConfig,
+    setStorageLocation,
+    getSnippets,
+    saveCustomTarget,
+    deleteCustomTarget,
+    syncTarget,
+    restoreBackup,
+    exportBundle,
+    importBundle,
+    clearLogs,
+    parseCurl: (curlText) => parseCurlCommand(curlText),
+    gatewayServer,
+    store,
+  };
+}
+
+export async function activate(ctx) {
+  const controller = createGatewayController({
+    dataDir: ctx.dataDir,
+  });
+  await controller.init();
+
+  const wrap = (fn) => async (params) => {
+    try {
+      const res = await fn(params ?? {});
+      return res && typeof res === "object" && !Array.isArray(res) ? { ok: true, ...res } : { ok: true, data: res };
+    } catch (err) {
+      return {
+        ok: false,
+        code: typeof err?.code === "string" && err.code ? err.code : "GATEWAY_ERROR",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  ctx.handle("overview", wrap(() => controller.buildOverview()));
+  ctx.handle("categories/save", wrap((p) => controller.saveCategory(p)));
+  ctx.handle("categories/delete", wrap((p) => controller.deleteCategory(p)));
+  ctx.handle("upstreams/save", wrap((p) => controller.saveUpstream(p)));
+  ctx.handle("upstreams/import-json", wrap((p) => controller.importUpstreamsJson(p)));
+  ctx.handle("upstreams/toggle", wrap((p) => controller.toggleUpstream(p)));
+  ctx.handle("upstreams/delete", wrap((p) => controller.deleteUpstream(p)));
+  ctx.handle("upstreams/probe", wrap((p) => controller.probeUpstream(p)));
+  ctx.handle("apis/save", wrap((p) => controller.saveApi(p)));
+  ctx.handle("apis/parse-curl", wrap((p) => ({ draft: controller.parseCurl(p.curlText) })));
+  ctx.handle("apis/import-openapi", wrap((p) => controller.importOpenApi(p)));
+  ctx.handle("apis/toggle", wrap((p) => controller.toggleApi(p)));
+  ctx.handle("apis/delete", wrap((p) => controller.deleteApi(p)));
+  ctx.handle("tools/override", wrap((p) => controller.saveToolOverride(p)));
+  ctx.handle("tools/test", wrap((p) => controller.testTool(p)));
+  ctx.handle("gateway/update", wrap((p) => controller.updateGatewayConfig(p)));
+  ctx.handle("storage/set", wrap((p) => controller.setStorageLocation(p)));
+  ctx.handle("snippets/get", wrap((p) => ({ snippets: controller.getSnippets(p) })));
+  ctx.handle("targets/save", wrap((p) => controller.saveCustomTarget(p)));
+  ctx.handle("targets/delete", wrap((p) => controller.deleteCustomTarget(p)));
+  ctx.handle("targets/sync", wrap((p) => controller.syncTarget(p)));
+  ctx.handle("backups/restore", wrap((p) => controller.restoreBackup(p)));
+  ctx.handle("bundle/export", wrap(() => ({ bundle: controller.exportBundle() })));
+  ctx.handle("bundle/import", wrap((p) => controller.importBundle(p)));
+  ctx.handle("logs/clear", wrap(() => controller.clearLogs()));
+
+  return async () => {
+    await controller.dispose();
+  };
+}

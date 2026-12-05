@@ -1,0 +1,856 @@
+/**
+ * Cross-platform MCP Unified Gateway page entry (`manifestVersion: 2` `page`).
+ * Runs identically in CodexHost Desktop (Shadow DOM) and Web.
+ */
+
+import { createTranslator } from "../shared/i18n.mjs";
+import { CATEGORY_COLORS, formatKeyValueLines } from "../shared/models.mjs";
+import { buildSampleArgsFromSchema, copyToClipboard, el, svgIcon } from "./dom.mjs";
+import { renderModal } from "./modals.mjs";
+import { renderCatalogTab } from "./tabs/catalog.mjs";
+import { renderPlaygroundTab } from "./tabs/playground.mjs";
+import { renderSettingsTab } from "./tabs/settings.mjs";
+import { renderTargetsTab } from "./tabs/targets.mjs";
+
+export async function mount(root, api) {
+  const state = {
+    locale: api.locale || "zh-CN",
+    colorScheme: api.colorScheme || "light",
+    tab: "catalog",
+    loading: true,
+    loadError: null,
+    overview: null,
+    selectedCategory: "all",
+    search: "",
+    searchComposing: false,
+    typeFilter: "all",
+    statusFilter: "all",
+    expandedUpstreams: new Set(),
+    probingIds: new Set(),
+    syncingTargetIds: new Set(),
+    copyScopeSlug: null,
+    copyFormat: "claudeCode",
+    playgroundToolId: "",
+    playgroundArgsText: "{}",
+    playgroundRunning: false,
+    playgroundResult: null,
+    gwDraft: null,
+    revealToken: false,
+    storagePathDraft: null,
+    storageMigrate: true,
+    importBundleText: "",
+    modal: null,
+    toasts: [],
+  };
+
+  let translate = createTranslator(state.locale);
+  const t = (key, vars) => translate(key, vars);
+
+  const rootEl = el("div", {
+    className: `mg-root ${state.colorScheme === "dark" ? "is-dark" : ""}`,
+    lang: state.locale,
+  });
+  root.replaceChildren(rootEl);
+
+  const toast = (message, isError = false) => {
+    const id = `${Date.now()}_${Math.random()}`;
+    state.toasts.push({ id, message, isError });
+    render();
+    setTimeout(() => {
+      state.toasts = state.toasts.filter((item) => item.id !== id);
+      render();
+    }, 2800);
+  };
+
+  const invoke = async (method, params) => {
+    const res = await api.backend.invoke(method, params);
+    if (!res || res.ok === false) {
+      throw new Error(res?.error || `RPC ${method} failed`);
+    }
+    return res;
+  };
+
+  const applyOverview = (next) => {
+    state.overview = next;
+    state.loading = false;
+    state.loadError = null;
+    if (
+      state.selectedCategory !== "all" &&
+      state.selectedCategory !== "uncategorized" &&
+      !(next.categories || []).some((c) => c.id === state.selectedCategory)
+    ) {
+      state.selectedCategory = "all";
+    }
+  };
+
+  const refresh = async () => {
+    try {
+      const res = await invoke("overview");
+      applyOverview(res);
+    } catch (err) {
+      state.loading = false;
+      state.loadError = err instanceof Error ? err.message : String(err);
+    }
+    render();
+  };
+
+  const actions = {
+    rerender: () => render(),
+    toast,
+    closeModal: () => {
+      state.modal = null;
+      render();
+    },
+
+    openCategoryModal: (cat) => {
+      const count = state.overview?.categories?.length || 0;
+      state.modal = {
+        type: "category",
+        error: null,
+        busy: false,
+        draft: {
+          id: cat?.id || "",
+          name: cat?.name || "",
+          slug: cat?.slug || "",
+          slugTouched: Boolean(cat?.slug),
+          description: cat?.description || "",
+          color: cat?.color || CATEGORY_COLORS[count % CATEGORY_COLORS.length],
+          enabled: cat?.enabled !== false,
+        },
+      };
+      render();
+    },
+
+    submitCategoryModal: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "category") return;
+      if (!modal.draft.name.trim()) {
+        modal.error = t("error.requiredFields");
+        render();
+        return;
+      }
+      modal.busy = true;
+      render();
+      try {
+        const res = await invoke("categories/save", modal.draft);
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    confirmDeleteCategory: (cat) => {
+      state.modal = {
+        type: "confirm",
+        title: t("action.delete"),
+        message: t("catalog.confirmDeleteCategory", { name: cat.name }),
+        onConfirm: async () => {
+          try {
+            const res = await invoke("categories/delete", { id: cat.id });
+            applyOverview(res.overview);
+            toast(t("toast.deleted"));
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), true);
+          }
+          render();
+        },
+      };
+      render();
+    },
+
+    openMcpModal: (upstream) => {
+      const defaultCat =
+        state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+          ? state.selectedCategory
+          : null;
+      state.modal = {
+        type: "mcp",
+        mode: "form",
+        jsonText: "",
+        error: null,
+        busy: false,
+        draft: {
+          id: upstream?.id || "",
+          name: upstream?.name || "",
+          description: upstream?.description || "",
+          categoryId: upstream ? upstream.categoryId || null : defaultCat,
+          transport: upstream?.transport || "http",
+          command: upstream?.command || "",
+          argsText: Array.isArray(upstream?.args) ? upstream.args.join("\n") : "",
+          cwd: upstream?.cwd || "",
+          envText: formatKeyValueLines(upstream?.env, "="),
+          url: upstream?.url || "",
+          headersText: formatKeyValueLines(upstream?.headers, ":"),
+          timeoutMs: upstream?.timeoutMs || 20_000,
+          enabled: upstream?.enabled !== false,
+        },
+      };
+      render();
+    },
+
+    submitMcpModal: async (payload) => {
+      const modal = state.modal;
+      if (!modal) return;
+      modal.busy = true;
+      render();
+      try {
+        const res = await invoke("upstreams/save", payload);
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    submitMcpJsonImport: async () => {
+      const modal = state.modal;
+      if (!modal) return;
+      modal.busy = true;
+      render();
+      try {
+        const res = await invoke("upstreams/import-json", {
+          jsonText: modal.jsonText || "",
+          categoryId: modal.draft.categoryId || null,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.importedCount", { count: res.count }));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    toggleUpstream: async (id) => {
+      try {
+        const res = await invoke("upstreams/toggle", { id });
+        applyOverview(res.overview);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    confirmDeleteUpstream: (upstream) => {
+      state.modal = {
+        type: "confirm",
+        title: t("action.delete"),
+        message: t("catalog.confirmDeleteUpstream", { name: upstream.name }),
+        onConfirm: async () => {
+          try {
+            const res = await invoke("upstreams/delete", { id: upstream.id });
+            applyOverview(res.overview);
+            toast(t("toast.deleted"));
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), true);
+          }
+          render();
+        },
+      };
+      render();
+    },
+
+    probeUpstream: async (id) => {
+      state.probingIds.add(id);
+      render();
+      try {
+        const res = await invoke("upstreams/probe", { id });
+        applyOverview(res.overview);
+        state.expandedUpstreams.add(id);
+        toast(t("toast.probedCount", { count: (res.tools || []).length }));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+        await refresh();
+      } finally {
+        state.probingIds.delete(id);
+        render();
+      }
+    },
+
+    openApiModal: (apiDef) => {
+      const defaultCat =
+        state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+          ? state.selectedCategory
+          : null;
+      state.modal = {
+        type: "api",
+        mode: "form",
+        curlText: "",
+        openApiText: "",
+        openApiBaseUrl: "",
+        error: null,
+        busy: false,
+        draft: {
+          id: apiDef?.id || "",
+          name: apiDef?.name || "",
+          description: apiDef?.description || "",
+          categoryId: apiDef ? apiDef.categoryId || null : defaultCat,
+          method: apiDef?.method || "GET",
+          url: apiDef?.url || "",
+          auth: { type: "none", ...(apiDef?.auth || {}) },
+          headersText: formatKeyValueLines(apiDef?.headers, ":"),
+          queryParamsText: Array.isArray(apiDef?.queryParams) ? apiDef.queryParams.join(", ") : "",
+          bodyTemplate: apiDef?.bodyTemplate || "",
+          inputSchemaText: JSON.stringify(
+            apiDef?.inputSchema || { type: "object", properties: {} },
+            null,
+            2,
+          ),
+          timeoutMs: apiDef?.timeoutMs || 25_000,
+          enabled: apiDef?.enabled !== false,
+        },
+      };
+      render();
+    },
+
+    submitApiModal: async (payload) => {
+      const modal = state.modal;
+      if (!modal) return;
+      modal.busy = true;
+      render();
+      try {
+        const res = await invoke("apis/save", payload);
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    submitOpenApiImport: async () => {
+      const modal = state.modal;
+      if (!modal) return;
+      modal.busy = true;
+      render();
+      try {
+        const res = await invoke("apis/import-openapi", {
+          jsonText: modal.openApiText || "",
+          baseUrl: modal.openApiBaseUrl || "",
+          categoryId: modal.draft.categoryId || null,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.importedCount", { count: res.count }));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    toggleApi: async (id) => {
+      try {
+        const res = await invoke("apis/toggle", { id });
+        applyOverview(res.overview);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    confirmDeleteApi: (apiDef) => {
+      state.modal = {
+        type: "confirm",
+        title: t("action.delete"),
+        message: t("catalog.confirmDeleteApi", { name: apiDef.name }),
+        onConfirm: async () => {
+          try {
+            const res = await invoke("apis/delete", { id: apiDef.id });
+            applyOverview(res.overview);
+            toast(t("toast.deleted"));
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), true);
+          }
+          render();
+        },
+      };
+      render();
+    },
+
+    openToolOverrideModal: (tool) => {
+      const ov = state.overview?.toolOverrides?.[tool.toolId] || {};
+      state.modal = {
+        type: "tool",
+        error: null,
+        draft: {
+          toolId: tool.toolId,
+          originalName: tool.originalName,
+          exposedName: tool.exposedName,
+          enabled: ov.enabled !== false,
+          alias: ov.alias || "",
+          description: ov.description || tool.description || "",
+          categoryId: ov.categoryId !== undefined ? ov.categoryId || "" : "__inherit__",
+        },
+      };
+      render();
+    },
+
+    submitToolOverrideModal: async () => {
+      const modal = state.modal;
+      if (!modal) return;
+      try {
+        const res = await invoke("tools/override", modal.draft);
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    openCopyModal: (categorySlug = null) => {
+      state.modal = {
+        type: "copy",
+        categorySlug,
+        format: state.copyFormat || "claudeCode",
+      };
+      render();
+    },
+
+    openTargetModal: (target) => {
+      state.modal = {
+        type: "target",
+        error: null,
+        draft: {
+          id: target?.id || "",
+          builtin: Boolean(target?.builtin),
+          name: target?.name || "",
+          path: target?.customPath || target?.path || "",
+          format: target?.format || "json-mcp-servers",
+          serverName: target?.serverName || state.overview?.gateway?.serverName || "mcp-gateway",
+          categorySlug: target?.categorySlug || null,
+        },
+      };
+      render();
+    },
+
+    submitTargetModal: async () => {
+      const modal = state.modal;
+      if (!modal) return;
+      try {
+        const res = await invoke("targets/save", modal.draft);
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    deleteTarget: async (id) => {
+      try {
+        const res = await invoke("targets/delete", { id });
+        applyOverview(res.overview);
+        toast(t("toast.deleted"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    syncTarget: async (params) => {
+      state.syncingTargetIds.add(params.targetId);
+      render();
+      try {
+        const res = await invoke("targets/sync", params);
+        applyOverview(res.overview);
+        const found = (res.overview?.targets || []).find((x) => x.id === params.targetId);
+        toast(
+          params.remove
+            ? t("toast.removedFromTarget", { name: found?.name || params.targetId })
+            : t("toast.synced", { name: found?.name || params.targetId }),
+        );
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.syncingTargetIds.delete(params.targetId);
+        render();
+      }
+    },
+
+    restoreBackup: async (backupId) => {
+      try {
+        const res = await invoke("backups/restore", { backupId });
+        applyOverview(res.overview);
+        toast(t("toast.backupRestored"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    openPlaygroundForTool: (tool) => {
+      state.tab = "playground";
+      state.playgroundToolId = tool.toolId;
+      state.playgroundArgsText = buildSampleArgsFromSchema(tool.inputSchema);
+      state.playgroundResult = null;
+      render();
+    },
+
+    runPlaygroundTool: async () => {
+      let args;
+      try {
+        args = state.playgroundArgsText.trim() ? JSON.parse(state.playgroundArgsText) : {};
+      } catch {
+        toast(t("error.invalidJson"), true);
+        return;
+      }
+      state.playgroundRunning = true;
+      render();
+      try {
+        const res = await invoke("tools/test", {
+          toolId: state.playgroundToolId,
+          arguments: args,
+        });
+        const contentText = Array.isArray(res.result?.content)
+          ? res.result.content.map((c) => c.text ?? JSON.stringify(c)).join("\n")
+          : JSON.stringify(res.result, null, 2);
+        state.playgroundResult = {
+          durationMs: res.durationMs,
+          output: contentText,
+        };
+        if (state.overview && Array.isArray(res.logs)) {
+          state.overview.logs = res.logs;
+        }
+      } catch (err) {
+        state.playgroundResult = {
+          durationMs: 0,
+          output: `Error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      } finally {
+        state.playgroundRunning = false;
+        render();
+      }
+    },
+
+    clearLogs: async () => {
+      try {
+        const res = await invoke("logs/clear");
+        applyOverview(res.overview);
+        toast(t("toast.deleted"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    saveGatewaySettings: async () => {
+      const d = state.gwDraft;
+      if (!d) return;
+      try {
+        const res = await invoke("gateway/update", {
+          host: d.host,
+          port: Number(d.port),
+          serverName: d.serverName,
+          rootMode: d.rootMode,
+          authEnabled: d.authEnabled,
+        });
+        applyOverview(res.overview);
+        state.gwDraft = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    toggleGatewayEnabled: async (enabled) => {
+      try {
+        const res = await invoke("gateway/update", { enabled });
+        applyOverview(res.overview);
+        toast(t("toast.saved"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    restartGateway: async () => {
+      try {
+        const res = await invoke("gateway/update", { restart: true });
+        applyOverview(res.overview);
+        toast(t("toast.restarted"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    rotateToken: async () => {
+      try {
+        const res = await invoke("gateway/update", { rotateToken: true });
+        applyOverview(res.overview);
+        toast(t("toast.tokenRotated"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    applyStorageLocation: async (customStorageDir, migrate) => {
+      try {
+        const res = await invoke("storage/set", { customStorageDir, migrate });
+        applyOverview(res.overview);
+        state.storagePathDraft = res.storage?.customStorageDir || "";
+        state.gwDraft = null;
+        toast(t("toast.storageUpdated", { dir: res.storage?.activeStorageDir || "" }));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    exportBundle: async () => {
+      try {
+        const res = await invoke("bundle/export");
+        const json = JSON.stringify(res.bundle, null, 2);
+        await copyToClipboard(json);
+        state.importBundleText = json;
+        toast(t("action.copied"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    importBundle: async () => {
+      try {
+        const res = await invoke("bundle/import", { jsonText: state.importBundleText });
+        applyOverview(res.overview);
+        state.importBundleText = "";
+        toast(t("toast.saved"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+  };
+
+  function render() {
+    // Preserve search input focus/caret across re-renders
+    const active = root.activeElement || document.activeElement;
+    const preserveKey = active?.dataset?.preserveFocus || null;
+    const selStart = preserveKey ? active.selectionStart : null;
+    const selEnd = preserveKey ? active.selectionEnd : null;
+
+    rootEl.className = `mg-root ${state.colorScheme === "dark" ? "is-dark" : ""}`;
+    rootEl.lang = state.locale;
+
+    const children = [];
+    const overview = state.overview;
+    const gw = overview?.gateway || {};
+    const status = gw.status || {};
+    const endpointUrl = status.endpointUrl || `http://${gw.host || "127.0.0.1"}:${gw.port || 4399}/mcp`;
+
+    // Header
+    const statusClass = status.error ? "is-error" : status.running ? "" : "is-stopped";
+    const statusLabel = status.error
+      ? t("status.error")
+      : status.running
+        ? t("status.running")
+        : t("status.stopped");
+
+    children.push(
+      el(
+        "header",
+        { className: "mg-header" },
+        el(
+          "div",
+          { className: "mg-brand" },
+          el("div", { className: "mg-brand-icon" }, svgIcon("hub", 20)),
+          el(
+            "div",
+            { className: "mg-brand-text" },
+            el("h1", {}, t("app.title")),
+            el(
+              "div",
+              { className: "mg-brand-meta" },
+              el(
+                "span",
+                { className: `mg-status-pill ${statusClass}` },
+                el("span", { className: "mg-status-dot" }),
+                statusLabel,
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-endpoint-chip",
+                  title: t("action.copy"),
+                  onClick: async () => {
+                    await copyToClipboard(endpointUrl);
+                    toast(t("action.copied"));
+                  },
+                },
+                endpointUrl,
+                svgIcon("copy", 12),
+              ),
+              overview
+                ? el(
+                    "span",
+                    {},
+                    t("status.toolsCount", {
+                      enabled: overview.enabledToolCount || 0,
+                      total: overview.totalToolCount || 0,
+                    }),
+                  )
+                : null,
+            ),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-header-actions" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn",
+              onClick: () => actions.openMcpModal(null),
+            },
+            svgIcon("plus", 14),
+            t("action.addMcp"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn",
+              onClick: () => actions.openApiModal(null),
+            },
+            svgIcon("globe", 14),
+            t("action.addApi"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-primary",
+              onClick: () => actions.openCopyModal(null),
+            },
+            svgIcon("copy", 14),
+            t("action.copyGateway"),
+          ),
+        ),
+      ),
+    );
+
+    // Navigation
+    const navItems = [
+      { key: "catalog", label: t("nav.catalog"), icon: "folder" },
+      { key: "targets", label: t("nav.targets"), icon: "share" },
+      { key: "playground", label: t("nav.playground"), icon: "terminal" },
+      { key: "settings", label: t("nav.settings"), icon: "sliders" },
+    ];
+    children.push(
+      el(
+        "nav",
+        { className: "mg-nav", "aria-label": t("app.title") },
+        navItems.map((item) =>
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-nav-btn ${state.tab === item.key ? "is-active" : ""}`,
+              onClick: () => {
+                state.tab = item.key;
+                if (item.key === "settings") {
+                  state.gwDraft = null;
+                  state.storagePathDraft = state.overview?.storage?.customStorageDir || "";
+                }
+                render();
+              },
+            },
+            svgIcon(item.icon, 14),
+            item.label,
+          ),
+        ),
+      ),
+    );
+
+    if (state.loading) {
+      children.push(el("div", { className: "mg-panel" }, "Loading..."));
+    } else if (state.loadError) {
+      children.push(el("div", { className: "mg-error-box" }, state.loadError));
+    } else if (overview) {
+      if (state.tab === "catalog") {
+        children.push(renderCatalogTab({ state, t, actions }));
+      } else if (state.tab === "targets") {
+        children.push(renderTargetsTab({ state, t, actions }));
+      } else if (state.tab === "playground") {
+        children.push(renderPlaygroundTab({ state, t, actions }));
+      } else if (state.tab === "settings") {
+        children.push(renderSettingsTab({ state, t, actions }));
+      }
+    }
+
+    const modalNode = renderModal({ state, t, actions });
+    if (modalNode) children.push(modalNode);
+
+    if (state.toasts.length > 0) {
+      children.push(
+        el(
+          "div",
+          { className: "mg-toast-stack" },
+          state.toasts.map((item) =>
+            el("div", { className: `mg-toast ${item.isError ? "is-error" : ""}` }, item.message),
+          ),
+        ),
+      );
+    }
+
+    rootEl.replaceChildren(...children);
+
+    if (preserveKey) {
+      const target = rootEl.querySelector(`[data-preserve-focus="${preserveKey}"]`);
+      if (target && typeof target.focus === "function") {
+        target.focus();
+        if (selStart !== null && selEnd !== null && typeof target.setSelectionRange === "function") {
+          target.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+  }
+
+  // Keyboard shortcut: Escape closes open modal
+  const onKeyDown = (e) => {
+    if (e.key === "Escape" && state.modal) {
+      e.preventDefault();
+      state.modal = null;
+      render();
+    }
+  };
+  window.addEventListener("keydown", onKeyDown, { signal: api.signal });
+
+  const offLocale = api.onLocaleChange?.((next) => {
+    state.locale = next || "zh-CN";
+    translate = createTranslator(state.locale);
+    render();
+  });
+  const offTheme = api.onColorSchemeChange?.((next) => {
+    state.colorScheme = next || "light";
+    render();
+  });
+
+  render();
+  await refresh();
+
+  return () => {
+    offLocale?.();
+    offTheme?.();
+    root.replaceChildren();
+  };
+}
