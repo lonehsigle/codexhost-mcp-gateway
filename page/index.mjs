@@ -35,11 +35,14 @@ export async function mount(root, api) {
     playgroundRunning: false,
     playgroundResult: null,
     gwDraft: null,
+    aiDraft: null,
+    aiTesting: false,
     revealToken: false,
     storagePathDraft: null,
     storageMigrate: true,
     importBundleText: "",
     modal: null,
+    oauthPollTimer: null,
     toasts: [],
   };
 
@@ -62,10 +65,20 @@ export async function mount(root, api) {
     }, 2800);
   };
 
+  const stopOAuthPolling = () => {
+    if (state.oauthPollTimer) {
+      clearInterval(state.oauthPollTimer);
+      state.oauthPollTimer = null;
+    }
+  };
+
   const invoke = async (method, params) => {
     const res = await api.backend.invoke(method, params);
     if (!res || res.ok === false) {
-      throw new Error(res?.error || `RPC ${method} failed`);
+      const err = new Error(res?.error || `RPC ${method} failed`);
+      if (res?.code) err.code = res.code;
+      if (res?.meta) err.meta = res.meta;
+      throw err;
     }
     return res;
   };
@@ -98,6 +111,10 @@ export async function mount(root, api) {
     rerender: () => render(),
     toast,
     closeModal: () => {
+      if (state.modal?.type === "oauth" && state.modal.sessionId && state.modal.step === "waiting") {
+        void invoke("oauth/cancel", { sessionId: state.modal.sessionId }).catch(() => {});
+      }
+      stopOAuthPolling();
       state.modal = null;
       render();
     },
@@ -267,10 +284,287 @@ export async function mount(root, api) {
         state.expandedUpstreams.add(id);
         toast(t("toast.probedCount", { count: (res.tools || []).length }));
       } catch (err) {
-        toast(err instanceof Error ? err.message : String(err), true);
         await refresh();
+        if (err?.code === "AUTH_REQUIRED") {
+          const found = (state.overview?.upstreams || []).find((u) => u.id === id);
+          if (found) {
+            actions.openOAuthModal(found);
+          }
+          toast(err.message, true);
+        } else {
+          toast(err instanceof Error ? err.message : String(err), true);
+        }
       } finally {
         state.probingIds.delete(id);
+        render();
+      }
+    },
+
+    // ---------- Smart Quick Import ----------
+    openSmartImportModal: () => {
+      const defaultCat =
+        state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+          ? state.selectedCategory
+          : null;
+      const ai = state.overview?.aiParser || {};
+      state.modal = {
+        type: "smart-import",
+        categoryId: defaultCat,
+        inputText: "",
+        busy: false,
+        busyMode: null,
+        error: null,
+        showInlineAiConfig: false,
+        inlineAi: {
+          baseUrl: ai.baseUrl || "",
+          apiKey: "",
+          model: ai.model || "",
+        },
+        result: null,
+        selectedKeys: new Set(),
+        placeholderValues: {},
+      };
+      render();
+    },
+
+    runSmartImportAnalyze: async (useAi) => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "smart-import") return;
+      modal.busy = true;
+      modal.busyMode = useAi ? "ai" : "local";
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("smart-import/analyze", {
+          inputText: modal.inputText || "",
+          useAi: Boolean(useAi),
+        });
+        modal.result = res;
+        modal.selectedKeys = new Set();
+        (res.upstreams || []).forEach((_, idx) => modal.selectedKeys.add(`mcp:${idx}`));
+        (res.apis || []).forEach((_, idx) => modal.selectedKeys.add(`api:${idx}`));
+        modal.placeholderValues = {};
+        for (const ph of res.placeholders || []) {
+          modal.placeholderValues[ph.id] = "";
+        }
+      } catch (err) {
+        if (err?.code === "AI_NOT_CONFIGURED") {
+          modal.showInlineAiConfig = true;
+        }
+        modal.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        modal.busy = false;
+        modal.busyMode = null;
+        render();
+      }
+    },
+
+    saveInlineAiAndAnalyze: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "smart-import") return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("ai-parser/save", modal.inlineAi);
+        applyOverview(res.overview);
+        state.aiDraft = null;
+        modal.showInlineAiConfig = false;
+        toast(t("toast.saved"));
+        if ((modal.inputText || "").trim()) {
+          modal.busy = false;
+          await actions.runSmartImportAnalyze(true);
+          return;
+        }
+      } catch (err) {
+        modal.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        modal.busy = false;
+        render();
+      }
+    },
+
+    commitSmartImport: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "smart-import" || !modal.result) return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const upstreams = (modal.result.upstreams || []).map((u) => JSON.parse(JSON.stringify(u)));
+        const apis = (modal.result.apis || []).map((a) => JSON.parse(JSON.stringify(a)));
+        // Apply user-filled placeholder secrets into cloned drafts
+        for (const ph of modal.result.placeholders || []) {
+          const val = String(modal.placeholderValues[ph.id] ?? "").trim();
+          if (!val) continue;
+          if (ph.targetType === "mcp" && upstreams[ph.targetIndex]) {
+            const target = upstreams[ph.targetIndex];
+            if (ph.fieldGroup === "env") {
+              target.env = { ...(target.env || {}), [ph.fieldKey]: val };
+            } else if (ph.fieldGroup === "headers") {
+              target.headers = { ...(target.headers || {}), [ph.fieldKey]: val };
+            }
+          } else if (ph.targetType === "api" && apis[ph.targetIndex]) {
+            const target = apis[ph.targetIndex];
+            if (ph.fieldGroup === "authToken") {
+              target.auth = { ...(target.auth || {}), token: val };
+            } else if (ph.fieldGroup === "headers") {
+              target.headers = { ...(target.headers || {}), [ph.fieldKey]: val };
+            }
+          }
+        }
+        const chosenUpstreams = upstreams.filter((_, idx) => modal.selectedKeys.has(`mcp:${idx}`));
+        const chosenApis = apis.filter((_, idx) => modal.selectedKeys.has(`api:${idx}`));
+        const res = await invoke("smart-import/commit", {
+          upstreams: chosenUpstreams,
+          apis: chosenApis,
+          categoryId: modal.categoryId || null,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.importedCount", { count: res.count }));
+      } catch (err) {
+        modal.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (state.modal === modal) modal.busy = false;
+        render();
+      }
+    },
+
+    // ---------- OAuth 2.1 Real-Time Browser Authorization ----------
+    openOAuthModal: (upstream) => {
+      stopOAuthPolling();
+      state.modal = {
+        type: "oauth",
+        upstream,
+        step: "starting",
+        busy: true,
+        error: null,
+        sessionId: null,
+        authorizeUrl: "",
+        redirectUri: "",
+        clientId: "",
+        clientSecret: "",
+        scope: "",
+        callbackPort: 0,
+      };
+      render();
+      void actions.startOAuthFlow();
+    },
+
+    startOAuthFlow: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "oauth") return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("oauth/start", {
+          upstreamId: modal.upstream.id,
+          clientId: modal.clientId || "",
+          clientSecret: modal.clientSecret || "",
+          scope: modal.scope || "",
+          callbackPort: modal.callbackPort || 0,
+        });
+        modal.sessionId = res.sessionId;
+        modal.authorizeUrl = res.authorizeUrl;
+        modal.redirectUri = res.redirectUri;
+        modal.step = "waiting";
+        modal.busy = false;
+        render();
+
+        // Try opening browser window immediately (users also have a direct anchor button fallback)
+        try {
+          window.open(res.authorizeUrl, "_blank", "noopener,noreferrer");
+        } catch {
+          // Handled via clickable button in modal
+        }
+
+        stopOAuthPolling();
+        state.oauthPollTimer = setInterval(async () => {
+          if (!state.modal || state.modal.type !== "oauth" || state.modal.sessionId !== res.sessionId) {
+            stopOAuthPolling();
+            return;
+          }
+          try {
+            const st = await invoke("oauth/status", { sessionId: res.sessionId });
+            if (st.state === "authorized") {
+              stopOAuthPolling();
+              const uid = modal.upstream.id;
+              state.modal = null;
+              toast(t("toast.oauthAuthorized"));
+              await refresh();
+              void actions.probeUpstream(uid);
+            } else if (st.state === "error" || st.state === "expired") {
+              stopOAuthPolling();
+              modal.error = st.error || "Authorization failed";
+              modal.step = "manual-client";
+              render();
+            }
+          } catch {
+            // Keep polling briefly on transient IPC hiccup
+          }
+        }, 1200);
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+        if (err?.code === "DCR_UNSUPPORTED") {
+          modal.step = "manual-client";
+          modal.callbackPort = err?.meta?.suggestedCallbackPort || 43980;
+        } else {
+          modal.step = "manual-client";
+        }
+        render();
+      }
+    },
+
+    refreshOAuth: async (upstreamId) => {
+      try {
+        const res = await invoke("oauth/refresh", { upstreamId });
+        applyOverview(res.overview);
+        toast(t("toast.oauthRefreshed"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    logoutOAuth: async (upstreamId) => {
+      try {
+        const res = await invoke("oauth/logout", { upstreamId });
+        applyOverview(res.overview);
+        toast(t("toast.oauthLoggedOut"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    saveAiParserSettings: async () => {
+      const d = state.aiDraft;
+      if (!d) return;
+      try {
+        const res = await invoke("ai-parser/save", d);
+        applyOverview(res.overview);
+        state.aiDraft = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    testAiParserConfig: async () => {
+      const d = state.aiDraft || {};
+      state.aiTesting = true;
+      render();
+      try {
+        const res = await invoke("ai-parser/test", d);
+        toast(t("toast.aiTestOk", { ms: res.durationMs ?? 0 }));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.aiTesting = false;
         render();
       }
     },
@@ -719,6 +1013,16 @@ export async function mount(root, api) {
             {
               type: "button",
               className: "mg-btn",
+              onClick: () => actions.openSmartImportModal(),
+            },
+            svgIcon("sparkles", 14),
+            t("action.smartImport"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn",
               onClick: () => actions.openMcpModal(null),
             },
             svgIcon("plus", 14),
@@ -769,6 +1073,7 @@ export async function mount(root, api) {
                 state.tab = item.key;
                 if (item.key === "settings") {
                   state.gwDraft = null;
+                  state.aiDraft = null;
                   state.storagePathDraft = state.overview?.storage?.customStorageDir || "";
                 }
                 render();
@@ -849,6 +1154,7 @@ export async function mount(root, api) {
   await refresh();
 
   return () => {
+    stopOAuthPolling();
     offLocale?.();
     offTheme?.();
     root.replaceChildren();

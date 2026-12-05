@@ -22,9 +22,16 @@ import {
 } from "../shared/models.mjs";
 import { inspectAiTargets, listAllTargets, syncGatewayToTarget } from "./ai-targets.mjs";
 import { LocalMcpGatewayServer } from "./gateway-server.mjs";
+import { OAuthManager } from "./oauth.mjs";
+import {
+  extractFromDocumentLocal,
+  extractWithUserAiGateway,
+  fetchDocumentContent,
+  testAiGatewayConfig,
+} from "./smart-import.mjs";
 import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
 import { executeCustomApi } from "./upstream-api.mjs";
-import { UpstreamMcpManager } from "./upstream-mcp.mjs";
+import { UpstreamAuthRequiredError, UpstreamMcpManager } from "./upstream-mcp.mjs";
 
 function cleanStringRecord(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
@@ -38,7 +45,12 @@ function cleanStringRecord(obj) {
 
 export function createGatewayController({ dataDir, home = os.homedir(), platform = process.platform }) {
   const store = new GatewayStore(dataDir, { home });
-  const mcpManager = new UpstreamMcpManager();
+  const oauthManager = new OAuthManager({
+    getStorageDir: () => store.activeDataDir,
+  });
+  const mcpManager = new UpstreamMcpManager({
+    getOAuthToken: (upstreamId, opts) => oauthManager.getValidAccessToken(upstreamId, opts),
+  });
   let mutex = Promise.resolve();
   const serialize = (fn) => {
     const next = mutex.then(fn, fn);
@@ -71,6 +83,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
 
   async function init() {
     await store.init();
+    await oauthManager.load();
     await gatewayServer.start();
   }
 
@@ -78,11 +91,19 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     const catalog = buildCatalogSnapshot(store.state);
     const targets = await inspectAiTargets(store.state, { home, platform });
     const backups = await store.listBackups();
+    const ai = store.state.aiParser || { baseUrl: "", apiKey: "", model: "" };
     return {
       gateway: {
         ...store.state.gateway,
         status: gatewayServer.getStatus(),
       },
+      aiParser: {
+        baseUrl: ai.baseUrl || "",
+        model: ai.model || "",
+        hasApiKey: Boolean(ai.apiKey),
+        configured: Boolean(ai.baseUrl && ai.model),
+      },
+      oauthStatusByUpstream: oauthManager.getPublicStatusMap(),
       storage: store.getStorageInfo(),
       categories: catalog.categoryStats,
       upstreams: store.state.upstreams,
@@ -266,6 +287,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
       store.state.upstreams = store.state.upstreams.filter((u) => u.id !== id);
       if (store.state.upstreams.length === before) throw new Error("Upstream MCP not found");
       mcpManager.evict(id);
+      await oauthManager.deleteForUpstream(id);
       const prefix = `mcp:${id}:`;
       for (const key of Object.keys(store.state.toolOverrides)) {
         if (key.startsWith(prefix)) delete store.state.toolOverrides[key];
@@ -287,6 +309,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
           live.discoveredTools = tools;
           live.lastProbedAt = new Date().toISOString();
           live.lastProbeError = null;
+          live.authRequired = false;
           live.updatedAt = new Date().toISOString();
           await store.saveState();
         }
@@ -294,14 +317,24 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isAuthErr = err instanceof UpstreamAuthRequiredError || err?.code === "AUTH_REQUIRED";
       await serialize(async () => {
         const live = store.state.upstreams.find((u) => u.id === id);
         if (live) {
           live.lastProbedAt = new Date().toISOString();
           live.lastProbeError = msg;
+          if (isAuthErr) {
+            live.authRequired = true;
+            live.lastWwwAuthenticate = err.wwwAuthenticate || "";
+          }
           await store.saveState();
         }
       });
+      if (isAuthErr) {
+        const authErr = new Error(msg);
+        authErr.code = "AUTH_REQUIRED";
+        throw authErr;
+      }
       throw new Error(msg);
     }
   }
@@ -562,10 +595,182 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
   async function setStorageLocation({ customStorageDir = "", migrate = true } = {}) {
     return serialize(async () => {
       const storage = await store.setCustomStorageDir(customStorageDir, { migrate: Boolean(migrate) });
-      // Restart gateway in case loaded state from another directory has different port/host
+      await oauthManager.load();
       await gatewayServer.start();
       return { storage, overview: await buildOverview() };
     });
+  }
+
+  // ---------- User-Configured AI Parser Gateway ----------
+  async function saveAiParserConfig(params = {}) {
+    return serialize(async () => {
+      const cur = store.state.aiParser || { baseUrl: "", apiKey: "", model: "" };
+      const baseUrl = params.baseUrl !== undefined ? String(params.baseUrl).trim() : cur.baseUrl;
+      const model = params.model !== undefined ? String(params.model).trim() : cur.model;
+      let apiKey = cur.apiKey;
+      if (params.clearApiKey === true) {
+        apiKey = "";
+      } else if (typeof params.apiKey === "string" && params.apiKey.trim()) {
+        apiKey = params.apiKey.trim();
+      }
+      store.state.aiParser = { baseUrl, apiKey, model };
+      await store.saveState();
+      return { overview: await buildOverview() };
+    });
+  }
+
+  async function testAiParser(params = {}) {
+    const cur = store.state.aiParser || {};
+    const cfg = {
+      baseUrl: String(params.baseUrl ?? cur.baseUrl ?? "").trim(),
+      apiKey: String(params.apiKey || cur.apiKey || "").trim(),
+      model: String(params.model ?? cur.model ?? "").trim(),
+    };
+    return await testAiGatewayConfig(cfg);
+  }
+
+  // ---------- Smart Quick Import (Local Doc Extractor + AI Fallback) ----------
+  async function smartImportAnalyze({ inputText = "", docUrl = "", useAi = false } = {}) {
+    let rawText = String(inputText ?? "").trim();
+    let resolvedUrl = String(docUrl ?? "").trim();
+
+    if (!rawText && resolvedUrl) {
+      const fetched = await fetchDocumentContent(resolvedUrl);
+      rawText = fetched.text;
+      resolvedUrl = fetched.resolvedUrl;
+    } else if (/^https?:\/\/\S+$/i.test(rawText) && !rawText.includes("\n")) {
+      const fetched = await fetchDocumentContent(rawText);
+      rawText = fetched.text;
+      resolvedUrl = fetched.resolvedUrl;
+    }
+
+    if (!rawText) {
+      throw new Error("Please paste a documentation URL or documentation text");
+    }
+
+    if (useAi) {
+      const aiConfig = store.state.aiParser || {};
+      if (!aiConfig.baseUrl || !aiConfig.model) {
+        const err = new Error("AI gateway is not configured yet. Please configure your own AI Base URL, API Key, and Model first.");
+        err.code = "AI_NOT_CONFIGURED";
+        throw err;
+      }
+      const res = await extractWithUserAiGateway({ rawText, sourceUrl: resolvedUrl, aiConfig });
+      return { ...res, resolvedUrl };
+    }
+
+    const res = extractFromDocumentLocal(rawText, resolvedUrl);
+    return { ...res, resolvedUrl };
+  }
+
+  async function smartImportCommit({ upstreams = [], apis = [], categoryId = null } = {}) {
+    return serialize(async () => {
+      const validCat =
+        categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
+      let addedUpstreams = 0;
+      let addedApis = 0;
+
+      for (const u of Array.isArray(upstreams) ? upstreams : []) {
+        if (!u || !u.name) continue;
+        const transport = ["stdio", "http", "sse"].includes(u.transport) ? u.transport : "http";
+        if (transport === "stdio" && !String(u.command || "").trim()) continue;
+        if (transport !== "stdio" && !/^https?:\/\//i.test(String(u.url || "").trim())) continue;
+        store.state.upstreams.push({
+          id: generateId("mcp"),
+          name: String(u.name).trim(),
+          description: String(u.description || "").trim(),
+          categoryId: validCat,
+          transport,
+          command: transport === "stdio" ? String(u.command).trim() : "",
+          args: transport === "stdio" && Array.isArray(u.args) ? u.args.map(String) : [],
+          cwd: transport === "stdio" ? String(u.cwd || "").trim() : "",
+          env: transport === "stdio" ? cleanStringRecord(u.env) : {},
+          url: transport !== "stdio" ? String(u.url).trim() : "",
+          headers: transport !== "stdio" ? cleanStringRecord(u.headers) : {},
+          timeoutMs: 20_000,
+          enabled: true,
+          discoveredTools: [],
+          lastProbedAt: null,
+          lastProbeError: null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        addedUpstreams += 1;
+      }
+
+      for (const a of Array.isArray(apis) ? apis : []) {
+        if (!a || !a.name || !/^https?:\/\//i.test(String(a.url || "").trim())) continue;
+        const method = HTTP_METHODS.includes(String(a.method || "GET").toUpperCase())
+          ? String(a.method || "GET").toUpperCase()
+          : "GET";
+        const rawAuth = a.auth && typeof a.auth === "object" ? a.auth : { type: "none" };
+        const authType = AUTH_TYPES.includes(rawAuth.type) ? rawAuth.type : "none";
+        store.state.apis.push({
+          id: generateId("api"),
+          name: sanitizeToolName(a.name, "custom_api"),
+          description: String(a.description || `${method} ${a.url}`).trim(),
+          categoryId: validCat,
+          method,
+          url: String(a.url).trim(),
+          headers: cleanStringRecord(a.headers),
+          auth: {
+            type: authType,
+            ...(rawAuth.token ? { token: String(rawAuth.token).trim() } : {}),
+            ...(rawAuth.headerName ? { headerName: String(rawAuth.headerName).trim() } : {}),
+            ...(rawAuth.username ? { username: String(rawAuth.username) } : {}),
+            ...(rawAuth.password ? { password: String(rawAuth.password) } : {}),
+          },
+          queryParams: Array.isArray(a.queryParams) ? a.queryParams.map(String) : [],
+          bodyTemplate: String(a.bodyTemplate || ""),
+          inputSchema: ensureObjectSchema(a.inputSchema),
+          timeoutMs: 25_000,
+          enabled: true,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        addedApis += 1;
+      }
+
+      await store.saveState();
+      return {
+        addedUpstreams,
+        addedApis,
+        count: addedUpstreams + addedApis,
+        overview: await buildOverview(),
+      };
+    });
+  }
+
+  // ---------- OAuth 2.1 Real-Time Browser Authorization ----------
+  async function oauthStart({ upstreamId, clientId = "", clientSecret = "", scope = "", callbackPort = 0 } = {}) {
+    const upstream = store.state.upstreams.find((u) => u.id === upstreamId);
+    if (!upstream) throw new Error("Upstream MCP not found");
+    if (upstream.transport === "stdio") {
+      throw new Error("OAuth browser authorization is only for HTTP/SSE MCP servers");
+    }
+    return await oauthManager.startLogin({ upstream, clientId, clientSecret, scope, callbackPort });
+  }
+
+  function oauthStatus({ sessionId } = {}) {
+    return oauthManager.getLoginStatus(sessionId);
+  }
+
+  function oauthCancel({ sessionId } = {}) {
+    oauthManager.cancelLogin(sessionId);
+    return { cancelled: true };
+  }
+
+  async function oauthRefresh({ upstreamId } = {}) {
+    const token = await oauthManager.refreshToken(upstreamId);
+    if (!token) throw new Error("Unable to refresh OAuth token; please sign in again");
+    mcpManager.evict(upstreamId);
+    return { refreshed: true, overview: await buildOverview() };
+  }
+
+  async function oauthLogout({ upstreamId } = {}) {
+    await oauthManager.deleteForUpstream(upstreamId);
+    mcpManager.evict(upstreamId);
+    return { loggedOut: true, overview: await buildOverview() };
   }
 
   // ---------- One-Click Snippets & AI Client Targets CRUD ----------
@@ -764,6 +969,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
   }
 
   async function dispose() {
+    oauthManager.dispose();
     mcpManager.dispose();
     await gatewayServer.stop();
   }
@@ -787,6 +993,15 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     testTool,
     updateGatewayConfig,
     setStorageLocation,
+    saveAiParserConfig,
+    testAiParser,
+    smartImportAnalyze,
+    smartImportCommit,
+    oauthStart,
+    oauthStatus,
+    oauthCancel,
+    oauthRefresh,
+    oauthLogout,
     getSnippets,
     saveCustomTarget,
     deleteCustomTarget,
@@ -797,6 +1012,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     clearLogs,
     parseCurl: (curlText) => parseCurlCommand(curlText),
     gatewayServer,
+    oauthManager,
     store,
   };
 }
@@ -816,6 +1032,7 @@ export async function activate(ctx) {
         ok: false,
         code: typeof err?.code === "string" && err.code ? err.code : "GATEWAY_ERROR",
         error: err instanceof Error ? err.message : String(err),
+        ...(err?.meta && typeof err.meta === "object" ? { meta: err.meta } : {}),
       };
     }
   };
@@ -837,6 +1054,15 @@ export async function activate(ctx) {
   ctx.handle("tools/test", wrap((p) => controller.testTool(p)));
   ctx.handle("gateway/update", wrap((p) => controller.updateGatewayConfig(p)));
   ctx.handle("storage/set", wrap((p) => controller.setStorageLocation(p)));
+  ctx.handle("ai-parser/save", wrap((p) => controller.saveAiParserConfig(p)));
+  ctx.handle("ai-parser/test", wrap((p) => controller.testAiParser(p)));
+  ctx.handle("smart-import/analyze", wrap((p) => controller.smartImportAnalyze(p)));
+  ctx.handle("smart-import/commit", wrap((p) => controller.smartImportCommit(p)));
+  ctx.handle("oauth/start", wrap((p) => controller.oauthStart(p)));
+  ctx.handle("oauth/status", wrap((p) => controller.oauthStatus(p)));
+  ctx.handle("oauth/cancel", wrap((p) => controller.oauthCancel(p)));
+  ctx.handle("oauth/refresh", wrap((p) => controller.oauthRefresh(p)));
+  ctx.handle("oauth/logout", wrap((p) => controller.oauthLogout(p)));
   ctx.handle("snippets/get", wrap((p) => ({ snippets: controller.getSnippets(p) })));
   ctx.handle("targets/save", wrap((p) => controller.saveCustomTarget(p)));
   ctx.handle("targets/delete", wrap((p) => controller.deleteCustomTarget(p)));

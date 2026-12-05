@@ -5,12 +5,12 @@
     "en": "MCP Unified Gateway",
     "zh-CN": "MCP 聚合网关"
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "lonehsigle",
   "repository": "https://github.com/lonehsigle/codexhost-mcp-gateway",
   "description": {
-    "en": "Aggregate any MCP servers and HTTP APIs with custom categories into one local MCP endpoint, with one-click config copy, AI client sync, and customizable storage path.",
-    "zh-CN": "将任意 MCP 与 HTTP API 自由分类聚合为本地唯一 MCP 网关，支持一键复制配置、同步本机 AI 客户端、在线调试与自定义数据存放路径。"
+    "en": "Aggregate any MCP servers and HTTP APIs with custom categories into one local MCP endpoint, with Smart Doc Import (local + your own AI gateway), live browser OAuth 2.1 sign-in, one-click config copy, AI client sync, and customizable storage path.",
+    "zh-CN": "将任意 MCP 与 HTTP API 自由分类聚合为本地唯一 MCP 网关，支持文档智能导入（本地提取 + 自定义 AI 网关解析）、OAuth 2.1 浏览器实时授权续期、一键复制配置、本机 AI 同步与自定义存放路径。"
   },
   "details": {
     "en": "## Overview\n\n**MCP Unified Gateway** aggregates any upstream MCP servers (`stdio`, `Streamable HTTP`, `SSE`) and arbitrary HTTP APIs (form, cURL paste, or OpenAPI 3 import) under your own custom categories, exposing **one unified local Streamable HTTP MCP endpoint**.\n\n### Highlights\n\n- **One Local MCP, Zero Context Bloat**: Default progressive discovery mode exposes 4 meta-tools (`hub_list_categories`, `hub_search_tools`, `hub_describe_tool`, `hub_call_tool`) plus direct per-category endpoints (`/mcp/c/<slug>`).\n- **Full CRUD for Everything**: Create, edit, search, toggle, and delete categories, upstream MCPs, custom HTTP APIs, per-tool overrides, and AI client targets.\n- **One-Click Copy & AI Sync**: Copy ready-to-use snippets for Claude Code, Codex TOML, Cursor, Antigravity, generic HTTP JSON, or Group Chat instructions — or write the single gateway directly into local AI client configs with automatic backup.\n- **Custom Storage Path**: Choose and migrate where your gateway config, secrets, logs, and backups are stored on disk.",

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-05
+
+- **Smart Quick Import (Local + User AI Gateway)**: Paste any documentation URL (including GitHub repos), raw Markdown/prose docs, CLI commands (`claude mcp add`, `codex mcp add`, `npx`, `uvx`), cURL snippets, or JSON to auto-extract MCP servers & HTTP APIs with a beginner-friendly secret placeholder fill wizard.
+- **User-Configured AI Assisted Doc Parser**: Configure your own OpenAI-compatible AI gateway (Base URL, API Key, Model) in settings or inline inside Smart Import to parse complex unstructured prose documentation into ready-to-import MCP/API configs, with built-in connection testing.
+- **Pure-Node MCP OAuth 2.1 Real-Time Browser Authorization**: Automatic HTTP 401 detection, RFC 9728 / RFC 8414 / RFC 7591 (DCR) + PKCE S256 browser sign-in with local loopback callback, manual Client ID + fixed callback port fallback for non-DCR providers, per-upstream multi-account token isolation (`oauth-tokens.json`), automatic background & on-401 token refresh, and automatic tool probing upon sign-in.
+
 ## 0.1.0 - 2026-12-05
 
 - Initial release of **MCP Unified Gateway** (`manifestVersion: 2`, Desktop + Web cross-platform, zero external dependencies).

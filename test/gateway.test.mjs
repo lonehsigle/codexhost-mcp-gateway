@@ -11,6 +11,7 @@
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -19,6 +20,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { patchCodexToml } from "../backend/ai-targets.mjs";
 import { createGatewayController } from "../backend/index.mjs";
+import { extractFromDocumentLocal } from "../backend/smart-import.mjs";
 import { parseCurlCommand, parseMcpServersJson, parseOpenApiSpec } from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -480,4 +482,312 @@ test("packed extension ZIP exists and satisfies CodexHost manifestVersion 2 limi
   assert.ok(iconBytes.length <= 128 * 1024);
   // PNG magic header
   assert.deepEqual([...iconBytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+});
+
+test("smart import extracts CLI/JSON/cURL docs locally with placeholders and supports user-configured AI gateway fallback", async () => {
+  const messyDoc = `
+# Vendor Integration Guide
+
+Quick install via Claude CLI:
+\`\`\`bash
+claude mcp add --transport http notion_docs https://mcp.notion.example/mcp --header "Authorization: Bearer <YOUR_NOTION_TOKEN>"
+\`\`\`
+
+Or run local MCP:
+\`\`\`json
+{
+  "mcpServers": {
+    "tavily": {
+      "command": "npx",
+      "args": ["-y", "tavily-mcp"],
+      "env": { "TAVILY_API_KEY": "YOUR_API_KEY" }
+    }
+  }
+}
+\`\`\`
+
+Also call our REST endpoint:
+\`\`\`bash
+curl -X GET "https://api.vendor.example/v1/status?project=demo" -H "Authorization: Bearer sk-xxxx"
+\`\`\`
+`;
+
+  const localRes = extractFromDocumentLocal(messyDoc);
+  assert.equal(localRes.upstreams.length, 2);
+  assert.equal(localRes.apis.length, 1);
+  assert.ok(localRes.placeholders.length >= 3);
+
+  // Spin up mock OpenAI-compatible AI gateway to verify user-configured AI parser end-to-end
+  const mockAiServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    assert.equal(req.headers.authorization, "Bearer user-ai-key");
+    const isPing = body.messages?.[0]?.content === "Reply with OK";
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (isPing) {
+      res.end(JSON.stringify({ choices: [{ message: { content: "OK" } }] }));
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                summary: "AI 识别出 1 个发货查询 API",
+                upstreams: [],
+                apis: [
+                  {
+                    name: "query_shipment",
+                    description: "Query shipment status by tracking number",
+                    method: "GET",
+                    url: "https://logistics.example.com/v2/shipments/{trackingNo}",
+                    auth: { type: "apikey", headerName: "X-Ship-Key", token: "<YOUR_SHIP_KEY>" },
+                    inputSchema: {
+                      type: "object",
+                      properties: { trackingNo: { type: "string" } },
+                      required: ["trackingNo"],
+                    },
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+    );
+  });
+  await new Promise((r) => mockAiServer.listen(0, "127.0.0.1", r));
+  const aiBaseUrl = `http://127.0.0.1:${mockAiServer.address().port}/v1`;
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-ai-test-"));
+  const controller = createGatewayController({ dataDir: tmpDir, home: tmpDir });
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.enabled = false;
+    await controller.store.saveState();
+
+    // Unconfigured AI parser fails with AI_NOT_CONFIGURED
+    await assert.rejects(
+      () => controller.smartImportAnalyze({ inputText: "Prose API doc", useAi: true }),
+      (err) => err?.code === "AI_NOT_CONFIGURED",
+    );
+
+    await controller.saveAiParserConfig({
+      baseUrl: aiBaseUrl,
+      apiKey: "user-ai-key",
+      model: "gpt-4o-mini",
+    });
+    const testRes = await controller.testAiParser();
+    assert.equal(testRes.ok, true);
+
+    const aiRes = await controller.smartImportAnalyze({
+      inputText: "Endpoint: GET https://logistics.example.com/v2/shipments/{trackingNo} with X-Ship-Key header.",
+      useAi: true,
+    });
+    assert.equal(aiRes.mode, "ai");
+    assert.equal(aiRes.apis.length, 1);
+    assert.equal(aiRes.apis[0].name, "query_shipment");
+    assert.equal(aiRes.placeholders.length, 1);
+
+    const committed = await controller.smartImportCommit({ apis: aiRes.apis });
+    assert.equal(committed.addedApis, 1);
+    assert.equal(committed.overview.apis.length, 1);
+  } finally {
+    await controller.dispose();
+    await new Promise((r) => mockAiServer.close(r));
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("OAuth 2.1 browser flow: 401 discovery, DCR + PKCE S256 token exchange, tool probe, and automatic 401 refresh retry", async () => {
+  const issuedCodes = new Map();
+  let validAccessToken = "tok_initial_1";
+  let refreshCalls = 0;
+
+  // Mock OAuth 2.1 Protected MCP + Authorization Server
+  const oauthServer = http.createServer(async (req, res) => {
+    const base = `http://127.0.0.1:${oauthServer.address().port}`;
+    const u = new URL(req.url || "/", base);
+
+    if (u.pathname === "/.well-known/oauth-protected-resource") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ resource: `${base}/mcp`, authorization_servers: [base], scopes_supported: ["mcp:tools"] }));
+      return;
+    }
+    if (u.pathname === "/.well-known/oauth-authorization-server") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          issuer: base,
+          authorization_endpoint: `${base}/authorize`,
+          token_endpoint: `${base}/token`,
+          registration_endpoint: `${base}/register`,
+          code_challenge_methods_supported: ["S256"],
+        }),
+      );
+      return;
+    }
+    if (u.pathname === "/register" && req.method === "POST") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ client_id: "dcr_client_123" }));
+      return;
+    }
+    if (u.pathname === "/authorize" && req.method === "GET") {
+      const redirectUri = u.searchParams.get("redirect_uri");
+      const state = u.searchParams.get("state");
+      const challenge = u.searchParams.get("code_challenge");
+      const code = "auth_code_xyz";
+      issuedCodes.set(code, { challenge, redirectUri });
+      const cb = new URL(redirectUri);
+      cb.searchParams.set("code", code);
+      cb.searchParams.set("state", state);
+      res.writeHead(302, { Location: cb.href });
+      res.end();
+      return;
+    }
+    if (u.pathname === "/token" && req.method === "POST") {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+      const grantType = form.get("grant_type");
+      if (grantType === "authorization_code") {
+        const rec = issuedCodes.get(form.get("code"));
+        const verifier = form.get("code_verifier") || "";
+        const expectedChallenge = createHash("sha256")
+          .update(verifier)
+          .digest("base64")
+          .replace(/\+/g, "-")
+          .replace(/\//g, "_")
+          .replace(/=+$/g, "");
+        if (!rec || rec.challenge !== expectedChallenge) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_grant" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: validAccessToken,
+            refresh_token: "rt_secret_1",
+            token_type: "Bearer",
+            expires_in: 3600,
+          }),
+        );
+        return;
+      }
+      if (grantType === "refresh_token" && form.get("refresh_token") === "rt_secret_1") {
+        refreshCalls += 1;
+        validAccessToken = "tok_refreshed_2";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: validAccessToken,
+            refresh_token: "rt_secret_2",
+            token_type: "Bearer",
+            expires_in: 3600,
+          }),
+        );
+        return;
+      }
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+
+    if (u.pathname === "/mcp" && req.method === "POST") {
+      if (req.headers.authorization !== `Bearer ${validAccessToken}`) {
+        res.writeHead(401, {
+          "WWW-Authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
+        });
+        res.end("Unauthorized");
+        return;
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (msg.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "oauth-mcp", version: "1.0.0" } } }));
+        return;
+      }
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === "tools/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "whoami", description: "Return authorized user", inputSchema: { type: "object", properties: {} } }] } }));
+        return;
+      }
+      if (msg.method === "tools/call") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `USER:${validAccessToken}` }] } }));
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => oauthServer.listen(0, "127.0.0.1", r));
+  const oauthMcpUrl = `http://127.0.0.1:${oauthServer.address().port}/mcp`;
+
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-oauth-test-"));
+  const defaultDir = path.join(tmpBase, "default");
+  const migratedDir = path.join(tmpBase, "migrated");
+  const controller = createGatewayController({ dataDir: defaultDir, home: tmpBase });
+
+  try {
+    await controller.store.init();
+    await controller.oauthManager.load();
+    controller.store.state.gateway.port = 0;
+    await controller.store.saveState();
+    await controller.gatewayServer.start();
+
+    const { upstream } = await controller.saveUpstream({
+      name: "oauth_vendor",
+      transport: "http",
+      url: oauthMcpUrl,
+    });
+
+    // 1. Unauthenticated probe flags AUTH_REQUIRED
+    await assert.rejects(
+      () => controller.probeUpstream({ id: upstream.id }),
+      (err) => err?.code === "AUTH_REQUIRED",
+    );
+    const ovBefore = await controller.buildOverview();
+    assert.equal(ovBefore.upstreams[0].authRequired, true);
+
+    // 2. Start OAuth login & simulate browser redirect + callback
+    const started = await controller.oauthStart({ upstreamId: upstream.id });
+    assert.ok(started.authorizeUrl.includes("code_challenge_method=S256"));
+    const browserRes = await fetch(started.authorizeUrl, { redirect: "follow" });
+    assert.equal(browserRes.status, 200);
+    const st = controller.oauthStatus({ sessionId: started.sessionId });
+    assert.equal(st.state, "authorized");
+
+    // 3. Probe now succeeds automatically with OAuth Bearer token!
+    const probed = await controller.probeUpstream({ id: upstream.id });
+    assert.equal(probed.tools.length, 1);
+    assert.equal(probed.tools[0].name, "whoami");
+    assert.equal(probed.overview.oauthStatusByUpstream[upstream.id].authorized, true);
+
+    // 4. Simulate server revoking old access token -> gateway auto-refreshes via refresh_token and retries!
+    validAccessToken = "tok_refreshed_2";
+    const callRes = await controller.testTool({ toolId: `mcp:${upstream.id}:whoami`, arguments: {} });
+    assert.equal(refreshCalls, 1);
+    assert.equal(callRes.result.content[0].text, "USER:tok_refreshed_2");
+
+    // 5. Switching custom storage directory migrates oauth-tokens.json cleanly
+    await controller.setStorageLocation({ customStorageDir: migratedDir, migrate: true });
+    const migratedTokens = JSON.parse(await readFile(path.join(migratedDir, "oauth-tokens.json"), "utf8"));
+    assert.equal(migratedTokens[upstream.id].accessToken, "tok_refreshed_2");
+  } finally {
+    await controller.dispose();
+    await new Promise((r) => oauthServer.close(r));
+    await rm(tmpBase, { recursive: true, force: true });
+  }
 });

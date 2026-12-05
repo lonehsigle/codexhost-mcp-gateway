@@ -9,10 +9,20 @@
  */
 
 import { spawn } from "node:child_process";
+import { hasExplicitAuthHeader } from "./oauth.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
-const CLIENT_INFO = { name: "codexhost-mcp-gateway", version: "0.1.0" };
+const CLIENT_INFO = { name: "codexhost-mcp-gateway", version: "0.2.0" };
 const DEFAULT_TIMEOUT_MS = 20_000;
+
+export class UpstreamAuthRequiredError extends Error {
+  constructor(message, wwwAuthenticate = "") {
+    super(message);
+    this.name = "UpstreamAuthRequiredError";
+    this.code = "AUTH_REQUIRED";
+    this.wwwAuthenticate = wwwAuthenticate || "";
+  }
+}
 
 function configFingerprint(upstream) {
   return JSON.stringify({
@@ -224,15 +234,16 @@ class StdioMcpConnection {
 }
 
 class HttpMcpConnection {
-  constructor(upstream) {
+  constructor(upstream, getOAuthToken) {
     this.upstream = upstream;
+    this.getOAuthToken = getOAuthToken;
     this.fingerprint = configFingerprint(upstream);
     this.sessionId = null;
     this.initialized = false;
     this.nextId = 1;
   }
 
-  #headers() {
+  async #headers(forceRefresh = false) {
     const out = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
@@ -241,6 +252,12 @@ class HttpMcpConnection {
         ? this.upstream.headers
         : {}),
     };
+    if (!hasExplicitAuthHeader(out) && typeof this.getOAuthToken === "function") {
+      const token = await this.getOAuthToken(this.upstream.id, { forceRefresh });
+      if (token) {
+        out.Authorization = `Bearer ${token}`;
+      }
+    }
     if (this.sessionId) {
       out["mcp-session-id"] = this.sessionId;
     }
@@ -268,7 +285,7 @@ class HttpMcpConnection {
     try {
       await fetch(url, {
         method: "POST",
-        headers: this.#headers(),
+        headers: await this.#headers(false),
         body: JSON.stringify({ jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) }),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -277,13 +294,13 @@ class HttpMcpConnection {
     }
   }
 
-  async request(method, params, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  async request(method, params, timeoutMs = DEFAULT_TIMEOUT_MS, allowRetryOn401 = true) {
     const url = String(this.upstream.url ?? "").trim();
     if (!url) throw new Error("Missing HTTP MCP URL");
     const id = this.nextId++;
     const res = await fetch(url, {
       method: "POST",
-      headers: this.#headers(),
+      headers: await this.#headers(false),
       body: JSON.stringify({
         jsonrpc: "2.0",
         id,
@@ -295,6 +312,25 @@ class HttpMcpConnection {
 
     const sid = res.headers.get("mcp-session-id");
     if (sid) this.sessionId = sid;
+
+    if (res.status === 401) {
+      if (
+        allowRetryOn401 &&
+        !hasExplicitAuthHeader(this.upstream.headers) &&
+        typeof this.getOAuthToken === "function"
+      ) {
+        const refreshed = await this.getOAuthToken(this.upstream.id, { forceRefresh: true });
+        if (refreshed) {
+          this.sessionId = null;
+          return this.request(method, params, timeoutMs, false);
+        }
+      }
+      const wwwAuth = res.headers.get("www-authenticate") || "";
+      throw new UpstreamAuthRequiredError(
+        `Upstream MCP "${this.upstream.name}" requires OAuth authorization (HTTP 401). Please sign in via MCP Unified Gateway.`,
+        wwwAuth,
+      );
+    }
 
     const text = await res.text();
     if (!res.ok) {
@@ -329,7 +365,8 @@ class HttpMcpConnection {
 }
 
 export class UpstreamMcpManager {
-  constructor() {
+  constructor({ getOAuthToken } = {}) {
+    this.getOAuthToken = getOAuthToken;
     this.connections = new Map();
   }
 
@@ -346,7 +383,7 @@ export class UpstreamMcpManager {
     const conn =
       upstream.transport === "stdio"
         ? new StdioMcpConnection(upstream)
-        : new HttpMcpConnection(upstream);
+        : new HttpMcpConnection(upstream, this.getOAuthToken);
     this.connections.set(upstream.id, conn);
     return conn;
   }

@@ -10,6 +10,7 @@ export function renderCatalogTab({ state, t, actions }) {
   const upstreams = overview.upstreams || [];
   const apis = overview.apis || [];
   const allTools = overview.tools || [];
+  const oauthMap = overview.oauthStatusByUpstream || {};
   const catById = new Map(categories.map((c) => [c.id, c]));
 
   const uncategorizedCount =
@@ -247,6 +248,9 @@ export function renderCatalogTab({ state, t, actions }) {
     shownCount += 1;
 
     const cat = upstream.categoryId ? catById.get(upstream.categoryId) : null;
+    const oauthInfo = oauthMap[upstream.id] || null;
+    const isRemote = upstream.transport !== "stdio";
+    const needsAuth = isRemote && Boolean(upstream.authRequired) && !oauthInfo?.authorized;
     const expanded = state.expandedUpstreams.has(upstream.id);
     const probing = state.probingIds.has(upstream.id);
     const subtitle =
@@ -363,6 +367,16 @@ export function renderCatalogTab({ state, t, actions }) {
                 { className: `mg-badge ${upstream.enabled !== false ? "mg-badge-ok" : ""}` },
                 upstream.enabled !== false ? t("action.enabled") : t("action.disabled"),
               ),
+              needsAuth
+                ? el("span", { className: "mg-badge mg-badge-warn" }, svgIcon("lock", 11), t("oauth.required"))
+                : oauthInfo?.authorized
+                  ? el(
+                      "span",
+                      { className: `mg-badge ${oauthInfo.expired ? "mg-badge-warn" : "mg-badge-ok"}` },
+                      svgIcon("lock", 11),
+                      oauthInfo.expired ? t("oauth.expired") : t("oauth.authorized"),
+                    )
+                  : null,
             ),
             el("div", { className: "mg-card-sub mg-mono" }, subtitle),
             upstream.description ? el("div", { className: "mg-card-sub" }, upstream.description) : null,
@@ -383,6 +397,40 @@ export function renderCatalogTab({ state, t, actions }) {
           el(
             "div",
             { className: "mg-card-actions" },
+            isRemote
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mg-btn mg-btn-sm ${needsAuth || oauthInfo?.expired ? "mg-btn-primary" : ""}`,
+                    onClick: () => actions.openOAuthModal(upstream),
+                  },
+                  svgIcon("lock", 12),
+                  oauthInfo?.authorized ? t("oauth.reSignIn") : t("oauth.signIn"),
+                )
+              : null,
+            isRemote && oauthInfo?.authorized && oauthInfo?.hasRefreshToken
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm",
+                    onClick: () => actions.refreshOAuth(upstream.id),
+                  },
+                  t("oauth.refresh"),
+                )
+              : null,
+            isRemote && oauthInfo?.authorized
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm",
+                    onClick: () => actions.logoutOAuth(upstream.id),
+                  },
+                  t("oauth.logout"),
+                )
+              : null,
             el(
               "button",
               {
@@ -578,7 +626,13 @@ export function renderCatalogTab({ state, t, actions }) {
           { style: { display: "flex", justifyContent: "center", gap: "8px", flexWrap: "wrap" } },
           el(
             "button",
-            { type: "button", className: "mg-btn mg-btn-primary", onClick: () => actions.openMcpModal(null) },
+            { type: "button", className: "mg-btn mg-btn-primary", onClick: () => actions.openSmartImportModal() },
+            svgIcon("sparkles", 14),
+            t("action.smartImport"),
+          ),
+          el(
+            "button",
+            { type: "button", className: "mg-btn", onClick: () => actions.openMcpModal(null) },
             svgIcon("plus", 14),
             t("action.addMcp"),
           ),

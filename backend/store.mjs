@@ -14,6 +14,7 @@ import path from "node:path";
 const POINTER_FILE = "storage-pointer.json";
 const STATE_FILE = "gateway-state.json";
 const LOGS_FILE = "call-logs.json";
+const OAUTH_FILE = "oauth-tokens.json";
 const BACKUPS_DIR = "backups";
 const MAX_LOGS = 100;
 const MAX_BACKUPS = 40;
@@ -75,6 +76,11 @@ export function createDefaultState() {
       authEnabled: true,
       token: generateGatewayToken(),
     },
+    aiParser: {
+      baseUrl: "",
+      apiKey: "",
+      model: "",
+    },
     categories: [],
     upstreams: [],
     apis: [],
@@ -98,6 +104,8 @@ export function normalizeState(raw) {
       ? gw.serverName.trim()
       : def.gateway.serverName;
 
+  const ai = raw.aiParser && typeof raw.aiParser === "object" ? raw.aiParser : {};
+
   return {
     schemaVersion: 1,
     gateway: {
@@ -108,6 +116,11 @@ export function normalizeState(raw) {
       rootMode,
       authEnabled: gw.authEnabled !== false,
       token,
+    },
+    aiParser: {
+      baseUrl: typeof ai.baseUrl === "string" ? ai.baseUrl.trim() : "",
+      apiKey: typeof ai.apiKey === "string" ? ai.apiKey.trim() : "",
+      model: typeof ai.model === "string" ? ai.model.trim() : "",
     },
     categories: Array.isArray(raw.categories) ? raw.categories : [],
     upstreams: Array.isArray(raw.upstreams) ? raw.upstreams : [],
@@ -241,6 +254,15 @@ export class GatewayStore {
     if (migrate) {
       await atomicWriteJson(this.getStatePath(targetDir), this.state, 0o600);
       await atomicWriteJson(this.getLogsPath(targetDir), this.logs, 0o600);
+      try {
+        const prevOAuth = path.join(prevDir, OAUTH_FILE);
+        const oauthDoc = await readJsonOrNull(prevOAuth);
+        if (oauthDoc) {
+          await atomicWriteJson(path.join(targetDir, OAUTH_FILE), oauthDoc, 0o600);
+        }
+      } catch {
+        // No oauth tokens yet
+      }
       try {
         const prevBackups = this.getBackupsDir(prevDir);
         const info = await stat(prevBackups);

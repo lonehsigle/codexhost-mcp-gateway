@@ -1163,5 +1163,465 @@ export function renderModal({ state, t, actions }) {
     return backdrop;
   }
 
+  // ---------- Smart Quick Import Modal (Local Doc Extractor + User AI Gateway Fallback) ----------
+  if (modal.type === "smart-import") {
+    const aiParser = state.overview?.aiParser || {};
+    const body = el("div", { className: "mg-modal-body" });
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    body.append(
+      el("div", { className: "mg-hint" }, t("smart.hint")),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.category")),
+        makeSelect(categoryOptions(categories, t), modal.categoryId, (v) => {
+          modal.categoryId = v || null;
+        }),
+      ),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("smart.inputLabel")),
+        el("textarea", {
+          className: "mg-textarea",
+          style: { minHeight: "130px" },
+          value: modal.inputText || "",
+          placeholder: t("smart.inputPlaceholder"),
+          onInput: (e) => {
+            modal.inputText = e.target.value;
+          },
+        }),
+      ),
+      el(
+        "div",
+        { style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" } },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy),
+            onClick: () => actions.runSmartImportAnalyze(false),
+          },
+          svgIcon("search", 13),
+          modal.busy && modal.busyMode === "local" ? t("smart.analyzing") : t("smart.analyzeLocal"),
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn",
+            disabled: Boolean(modal.busy),
+            onClick: () => {
+              if (!aiParser.configured) {
+                modal.showInlineAiConfig = true;
+                modal.error = t("smart.aiNotConfigured");
+                actions.rerender();
+                return;
+              }
+              actions.runSmartImportAnalyze(true);
+            },
+          },
+          svgIcon("sparkles", 13),
+          modal.busy && modal.busyMode === "ai" ? t("smart.analyzing") : t("smart.analyzeAi"),
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-sm",
+            onClick: () => {
+              modal.showInlineAiConfig = !modal.showInlineAiConfig;
+              actions.rerender();
+            },
+          },
+          svgIcon("sliders", 12),
+          t("smart.aiConfigInline"),
+        ),
+      ),
+    );
+
+    if (modal.showInlineAiConfig) {
+      const cfg = modal.inlineAi;
+      body.append(
+        el(
+          "div",
+          { className: "mg-panel mg-stack", style: { gap: "8px", padding: "12px" } },
+          el("strong", { style: { fontSize: "12.5px" } }, t("settings.aiSection")),
+          el(
+            "div",
+            { className: "mg-grid-2" },
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("settings.aiBaseUrl")),
+              el("input", {
+                className: "mg-input mg-mono",
+                value: cfg.baseUrl,
+                placeholder: "https://api.openai.com/v1",
+                onInput: (e) => {
+                  cfg.baseUrl = e.target.value;
+                },
+              }),
+            ),
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, t("settings.aiModel")),
+              el("input", {
+                className: "mg-input mg-mono",
+                value: cfg.model,
+                placeholder: "gpt-4o-mini",
+                onInput: (e) => {
+                  cfg.model = e.target.value;
+                },
+              }),
+            ),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("settings.aiApiKey")),
+            el("input", {
+              className: "mg-input mg-mono",
+              type: "password",
+              value: cfg.apiKey,
+              placeholder: aiParser.hasApiKey ? "••••••••" : "sk-...",
+              onInput: (e) => {
+                cfg.apiKey = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { style: { display: "flex", justifyContent: "flex-end", gap: "8px" } },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary mg-btn-sm",
+                disabled: Boolean(modal.busy),
+                onClick: () => actions.saveInlineAiAndAnalyze(),
+              },
+              t("settings.aiSave"),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const res = modal.result;
+    if (res) {
+      body.append(
+        el("div", { className: "mg-panel", style: { padding: "10px 12px" } }, res.summary || ""),
+      );
+
+      // Placeholder quick-fill wizard
+      if (Array.isArray(res.placeholders) && res.placeholders.length > 0) {
+        const phBox = el(
+          "div",
+          { className: "mg-panel mg-stack", style: { gap: "8px", padding: "12px" } },
+          el("strong", { style: { fontSize: "12.5px" } }, t("smart.placeholdersTitle")),
+        );
+        for (const ph of res.placeholders) {
+          phBox.append(
+            el(
+              "div",
+              { className: "mg-field" },
+              el("label", {}, ph.label),
+              el("input", {
+                className: "mg-input mg-mono",
+                value: modal.placeholderValues[ph.id] ?? "",
+                placeholder: ph.currentValue || "Enter your API key or token...",
+                onInput: (e) => {
+                  modal.placeholderValues[ph.id] = e.target.value;
+                },
+              }),
+            ),
+          );
+        }
+        body.append(phBox);
+      }
+
+      // Extracted items selectable checklist
+      const upstreams = res.upstreams || [];
+      const apis = res.apis || [];
+      if (upstreams.length + apis.length > 0) {
+        const listBox = el(
+          "div",
+          { className: "mg-stack", style: { gap: "6px" } },
+          el("strong", { style: { fontSize: "12.5px" } }, t("smart.extractedTitle")),
+        );
+        upstreams.forEach((up, idx) => {
+          const key = `mcp:${idx}`;
+          const checked = modal.selectedKeys.has(key);
+          listBox.append(
+            el(
+              "label",
+              { className: "mg-tool-row", style: { cursor: "pointer" } },
+              el(
+                "div",
+                { style: { display: "flex", alignItems: "center", gap: "8px", flex: "1", minWidth: 0 } },
+                el("input", {
+                  type: "checkbox",
+                  checked,
+                  onChange: (e) => {
+                    if (e.target.checked) modal.selectedKeys.add(key);
+                    else modal.selectedKeys.delete(key);
+                    actions.rerender();
+                  },
+                }),
+                el(
+                  "div",
+                  { style: { minWidth: 0 } },
+                  el(
+                    "div",
+                    { className: "mg-card-title-row" },
+                    el("span", { className: "mg-tool-name" }, up.name),
+                    el("span", { className: "mg-badge mg-badge-mcp" }, `MCP · ${up.transport.toUpperCase()}`),
+                  ),
+                  el(
+                    "div",
+                    { className: "mg-tool-desc mg-mono" },
+                    up.transport === "stdio" ? `${up.command} ${(up.args || []).join(" ")}` : up.url,
+                  ),
+                ),
+              ),
+            ),
+          );
+        });
+
+        apis.forEach((apiItem, idx) => {
+          const key = `api:${idx}`;
+          const checked = modal.selectedKeys.has(key);
+          listBox.append(
+            el(
+              "label",
+              { className: "mg-tool-row", style: { cursor: "pointer" } },
+              el(
+                "div",
+                { style: { display: "flex", alignItems: "center", gap: "8px", flex: "1", minWidth: 0 } },
+                el("input", {
+                  type: "checkbox",
+                  checked,
+                  onChange: (e) => {
+                    if (e.target.checked) modal.selectedKeys.add(key);
+                    else modal.selectedKeys.delete(key);
+                    actions.rerender();
+                  },
+                }),
+                el(
+                  "div",
+                  { style: { minWidth: 0 } },
+                  el(
+                    "div",
+                    { className: "mg-card-title-row" },
+                    el("span", { className: "mg-tool-name" }, apiItem.name),
+                    el("span", { className: "mg-badge mg-badge-api" }, "API"),
+                    el("span", { className: "mg-badge mg-badge-method" }, apiItem.method),
+                  ),
+                  el("div", { className: "mg-tool-desc mg-mono" }, apiItem.url),
+                ),
+              ),
+            ),
+          );
+        });
+        body.append(listBox);
+      }
+    }
+
+    const selectedCount = modal.selectedKeys ? modal.selectedKeys.size : 0;
+    box.append(
+      header(t("smart.modalTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        selectedCount > 0
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary",
+                disabled: Boolean(modal.busy),
+                onClick: () => actions.commitSmartImport(),
+              },
+              svgIcon("check", 13),
+              t("smart.commitBtn", { count: selectedCount }),
+            )
+          : null,
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- OAuth 2.1 Real-Time Browser Authorization Modal ----------
+  if (modal.type === "oauth") {
+    const body = el("div", { className: "mg-modal-body" });
+    body.append(
+      el(
+        "div",
+        { className: "mg-card-title-row" },
+        el("strong", {}, modal.upstream.name),
+        el("span", { className: "mg-badge mg-mono" }, modal.upstream.url),
+      ),
+    );
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    if (modal.step === "waiting" && modal.authorizeUrl) {
+      body.append(
+        el("div", { className: "mg-panel", style: { padding: "12px" } }, t("oauth.waiting")),
+        el(
+          "div",
+          { style: { display: "flex", gap: "8px", flexWrap: "wrap" } },
+          el(
+            "a",
+            {
+              href: modal.authorizeUrl,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              className: "mg-btn mg-btn-primary",
+              style: { textDecoration: "none" },
+            },
+            svgIcon("lock", 13),
+            t("oauth.openBrowser"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn",
+              onClick: async () => {
+                await copyToClipboard(modal.authorizeUrl);
+                actions.toast(t("action.copied"));
+              },
+            },
+            svgIcon("copy", 13),
+            t("oauth.copyUrl"),
+          ),
+        ),
+        modal.redirectUri
+          ? el("div", { className: "mg-hint mg-mono" }, `Callback: ${modal.redirectUri}`)
+          : null,
+      );
+    } else if (modal.step === "manual-client") {
+      const fixedUri = `http://127.0.0.1:${modal.callbackPort || 43980}/oauth/callback`;
+      body.append(
+        el("div", { className: "mg-hint" }, t("oauth.dcrFallbackTitle")),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("oauth.redirectUriHint")),
+          el(
+            "div",
+            { style: { display: "flex", gap: "8px" } },
+            el("input", { className: "mg-input mg-mono", readOnly: true, value: fixedUri }),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm",
+                onClick: async () => {
+                  await copyToClipboard(fixedUri);
+                  actions.toast(t("action.copied"));
+                },
+              },
+              svgIcon("copy", 12),
+              t("action.copy"),
+            ),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("oauth.clientId")),
+            el("input", {
+              className: "mg-input mg-mono",
+              value: modal.clientId || "",
+              onInput: (e) => {
+                modal.clientId = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("oauth.callbackPort")),
+            el("input", {
+              className: "mg-input mg-mono",
+              type: "number",
+              value: String(modal.callbackPort || 43980),
+              onInput: (e) => {
+                modal.callbackPort = Number(e.target.value) || 43980;
+                actions.rerender();
+              },
+            }),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("oauth.clientSecret")),
+            el("input", {
+              className: "mg-input mg-mono",
+              type: "password",
+              value: modal.clientSecret || "",
+              onInput: (e) => {
+                modal.clientSecret = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("oauth.scope")),
+            el("input", {
+              className: "mg-input mg-mono",
+              value: modal.scope || "",
+              placeholder: "optional",
+              onInput: (e) => {
+                modal.scope = e.target.value;
+              },
+            }),
+          ),
+        ),
+      );
+    } else {
+      body.append(el("div", { className: "mg-hint" }, t("smart.analyzing")));
+    }
+
+    box.append(
+      header(t("oauth.modalTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        modal.step === "manual-client"
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary",
+                disabled: Boolean(modal.busy),
+                onClick: () => actions.startOAuthFlow(),
+              },
+              svgIcon("lock", 13),
+              t("oauth.startBtn"),
+            )
+          : null,
+      ),
+    );
+    return backdrop;
+  }
+
   return null;
 }
