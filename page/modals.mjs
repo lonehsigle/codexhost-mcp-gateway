@@ -1174,20 +1174,19 @@ export function renderModal({ state, t, actions }) {
     const body = el("div", { className: "mg-modal-body" });
     if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
 
-    const actionRowChildren = [
-      el(
-        "button",
-        {
-          type: "button",
-          className: "mg-btn mg-btn-primary",
-          disabled: Boolean(modal.busy),
-          onClick: () => actions.startSmartImportSession(),
-        },
-        svgIcon("sparkles", 13),
-        isSessionRunning ? t("smart.sessionRunning") : t("smart.analyzeSession"),
-      ),
-    ];
+    const sessionStartBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "mg-btn mg-btn-primary",
+        disabled: Boolean(modal.busy),
+        onClick: () => actions.startSmartImportSession(),
+      },
+      svgIcon("sparkles", 13),
+      isSessionRunning ? t("smart.sessionRunning") : t("smart.analyzeSession"),
+    );
 
+    const actionRowChildren = [];
     if (harnesses.length > 0) {
       const chosenHarnessId = String(modal.selectedHarnessId || sessionInfo.defaultHarnessId || harnesses[0].id || "");
       const agentSelect = el(
@@ -1212,7 +1211,9 @@ export function renderModal({ state, t, actions }) {
         ),
       );
       agentSelect.value = chosenHarnessId;
-      actionRowChildren.push(agentSelect);
+      actionRowChildren.push(el("div", { className: "mg-session-group" }, sessionStartBtn, agentSelect));
+    } else {
+      actionRowChildren.push(sessionStartBtn);
     }
 
     actionRowChildren.push(

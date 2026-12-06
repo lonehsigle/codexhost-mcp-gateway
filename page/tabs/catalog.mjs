@@ -83,48 +83,52 @@ export function renderCatalogTab({ state, t, actions }) {
         el(
           "div",
           { className: "mg-cat-actions" },
-          el("span", { className: "mg-cat-count" }, String(resourceCount)),
+          el("span", { className: "mg-cat-count is-hide-on-hover" }, String(resourceCount)),
           el(
-            "button",
-            {
-              type: "button",
-              className: "mg-icon-btn",
-              title: t("catalog.copyCategory"),
-              "aria-label": t("catalog.copyCategory"),
-              onClick: (e) => {
-                e.stopPropagation();
-                actions.openCopyModal(cat.slug);
+            "div",
+            { className: "mg-cat-hover-btns" },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-icon-btn",
+                title: t("catalog.copyCategory"),
+                "aria-label": t("catalog.copyCategory"),
+                onClick: (e) => {
+                  e.stopPropagation();
+                  actions.openCopyModal(cat.slug);
+                },
               },
-            },
-            svgIcon("copy", 13),
-          ),
-          el(
-            "button",
-            {
-              type: "button",
-              className: "mg-icon-btn",
-              title: t("action.edit"),
-              "aria-label": t("action.edit"),
-              onClick: (e) => {
-                e.stopPropagation();
-                actions.openCategoryModal(cat);
+              svgIcon("copy", 12),
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-icon-btn",
+                title: t("action.edit"),
+                "aria-label": t("action.edit"),
+                onClick: (e) => {
+                  e.stopPropagation();
+                  actions.openCategoryModal(cat);
+                },
               },
-            },
-            svgIcon("edit", 13),
-          ),
-          el(
-            "button",
-            {
-              type: "button",
-              className: "mg-icon-btn is-danger",
-              title: t("action.delete"),
-              "aria-label": t("action.delete"),
-              onClick: (e) => {
-                e.stopPropagation();
-                actions.confirmDeleteCategory(cat);
+              svgIcon("edit", 12),
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-icon-btn is-danger",
+                title: t("action.delete"),
+                "aria-label": t("action.delete"),
+                onClick: (e) => {
+                  e.stopPropagation();
+                  actions.confirmDeleteCategory(cat);
+                },
               },
-            },
-            svgIcon("trash", 13),
+              svgIcon("trash", 12),
+            ),
           ),
         ),
       ),
@@ -133,7 +137,7 @@ export function renderCatalogTab({ state, t, actions }) {
 
   const leftSidebar = el(
     "aside",
-    { className: "mg-panel" },
+    { className: "mg-panel mg-sidebar-panel" },
     el(
       "div",
       { className: "mg-panel-header" },
@@ -378,7 +382,7 @@ export function renderCatalogTab({ state, t, actions }) {
                     )
                   : null,
             ),
-            el("div", { className: "mg-card-sub mg-mono" }, subtitle),
+            el("div", { className: "mg-card-endpoint" }, subtitle),
             upstream.description ? el("div", { className: "mg-card-sub" }, upstream.description) : null,
             upstream.lastProbeError
               ? el(
@@ -402,7 +406,7 @@ export function renderCatalogTab({ state, t, actions }) {
                   "button",
                   {
                     type: "button",
-                    className: `mg-btn mg-btn-sm ${needsAuth || oauthInfo?.expired ? "mg-btn-primary" : ""}`,
+                    className: `mg-btn mg-btn-sm ${needsAuth || oauthInfo?.expired ? "mg-btn-primary" : "mg-btn-ghost"}`,
                     onClick: () => actions.openOAuthModal(upstream),
                   },
                   svgIcon("lock", 12),
@@ -414,7 +418,7 @@ export function renderCatalogTab({ state, t, actions }) {
                   "button",
                   {
                     type: "button",
-                    className: "mg-btn mg-btn-sm",
+                    className: "mg-btn mg-btn-sm mg-btn-ghost",
                     onClick: () => actions.refreshOAuth(upstream.id),
                   },
                   t("oauth.refresh"),
@@ -425,7 +429,7 @@ export function renderCatalogTab({ state, t, actions }) {
                   "button",
                   {
                     type: "button",
-                    className: "mg-btn mg-btn-sm",
+                    className: "mg-btn mg-btn-sm mg-btn-ghost",
                     onClick: () => actions.logoutOAuth(upstream.id),
                   },
                   t("oauth.logout"),
@@ -442,11 +446,12 @@ export function renderCatalogTab({ state, t, actions }) {
               svgIcon("refresh", 12),
               probing ? t("action.probing") : t("action.probe"),
             ),
+            el("span", { className: "mg-action-divider", "aria-hidden": "true" }),
             el(
               "button",
               {
                 type: "button",
-                className: "mg-btn mg-btn-sm",
+                className: "mg-btn mg-btn-sm mg-btn-ghost",
                 onClick: () => actions.toggleUpstream(upstream.id),
               },
               upstream.enabled !== false ? t("action.disable") : t("action.enable"),
@@ -455,21 +460,23 @@ export function renderCatalogTab({ state, t, actions }) {
               "button",
               {
                 type: "button",
-                className: "mg-btn mg-btn-sm",
+                className: "mg-icon-btn",
+                title: t("action.edit"),
+                "aria-label": t("action.edit"),
                 onClick: () => actions.openMcpModal(upstream),
               },
-              svgIcon("edit", 12),
-              t("action.edit"),
+              svgIcon("edit", 13),
             ),
             el(
               "button",
               {
                 type: "button",
-                className: "mg-btn mg-btn-sm mg-btn-danger",
+                className: "mg-icon-btn is-danger",
+                title: t("action.delete"),
+                "aria-label": t("action.delete"),
                 onClick: () => actions.confirmDeleteUpstream(upstream),
               },
-              svgIcon("trash", 12),
-              t("action.delete"),
+              svgIcon("trash", 13),
             ),
           ),
         ),
@@ -515,7 +522,7 @@ export function renderCatalogTab({ state, t, actions }) {
                 api.enabled !== false ? t("action.enabled") : t("action.disabled"),
               ),
             ),
-            el("div", { className: "mg-card-sub mg-mono" }, api.url),
+            el("div", { className: "mg-card-endpoint" }, api.url),
             api.description ? el("div", { className: "mg-card-sub" }, api.description) : null,
           ),
           el(
@@ -533,11 +540,12 @@ export function renderCatalogTab({ state, t, actions }) {
                   t("action.test"),
                 )
               : null,
+            el("span", { className: "mg-action-divider", "aria-hidden": "true" }),
             el(
               "button",
               {
                 type: "button",
-                className: "mg-btn mg-btn-sm",
+                className: "mg-btn mg-btn-sm mg-btn-ghost",
                 onClick: () => actions.toggleApi(api.id),
               },
               api.enabled !== false ? t("action.disable") : t("action.enable"),
@@ -546,21 +554,23 @@ export function renderCatalogTab({ state, t, actions }) {
               "button",
               {
                 type: "button",
-                className: "mg-btn mg-btn-sm",
+                className: "mg-icon-btn",
+                title: t("action.edit"),
+                "aria-label": t("action.edit"),
                 onClick: () => actions.openApiModal(api),
               },
-              svgIcon("edit", 12),
-              t("action.edit"),
+              svgIcon("edit", 13),
             ),
             el(
               "button",
               {
                 type: "button",
-                className: "mg-btn mg-btn-sm mg-btn-danger",
+                className: "mg-icon-btn is-danger",
+                title: t("action.delete"),
+                "aria-label": t("action.delete"),
                 onClick: () => actions.confirmDeleteApi(api),
               },
-              svgIcon("trash", 12),
-              t("action.delete"),
+              svgIcon("trash", 13),
             ),
           ),
         ),
@@ -576,19 +586,12 @@ export function renderCatalogTab({ state, t, actions }) {
       el(
         "div",
         {
-          className: "mg-panel",
-          style: {
-            marginBottom: "14px",
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "10px",
-          },
+          className: "mg-cat-banner",
+          style: { "--mg-cat-accent": activeCat.color || "var(--mg-accent)" },
         },
         el(
           "div",
-          {},
+          { style: { minWidth: 0, flex: "1" } },
           el(
             "div",
             { className: "mg-card-title-row" },
@@ -605,7 +608,7 @@ export function renderCatalogTab({ state, t, actions }) {
             className: "mg-btn mg-btn-primary mg-btn-sm",
             onClick: () => actions.openCopyModal(activeCat.slug),
           },
-          svgIcon("copy", 13),
+          svgIcon("copy", 12),
           t("catalog.copyCategory"),
         ),
       ),
@@ -618,7 +621,7 @@ export function renderCatalogTab({ state, t, actions }) {
       el(
         "div",
         { className: "mg-empty" },
-        svgIcon("hub", 30),
+        el("div", { className: "mg-empty-icon" }, svgIcon("hub", 22)),
         el("h3", {}, t("catalog.emptyTitle")),
         el("p", {}, t("catalog.emptyDesc")),
         el(
@@ -627,19 +630,19 @@ export function renderCatalogTab({ state, t, actions }) {
           el(
             "button",
             { type: "button", className: "mg-btn mg-btn-primary", onClick: () => actions.openSmartImportModal() },
-            svgIcon("sparkles", 14),
+            svgIcon("sparkles", 13),
             t("action.smartImport"),
           ),
           el(
             "button",
             { type: "button", className: "mg-btn", onClick: () => actions.openMcpModal(null) },
-            svgIcon("plus", 14),
+            svgIcon("plus", 13),
             t("action.addMcp"),
           ),
           el(
             "button",
             { type: "button", className: "mg-btn", onClick: () => actions.openApiModal(null) },
-            svgIcon("plus", 14),
+            svgIcon("globe", 13),
             t("action.addApi"),
           ),
         ),

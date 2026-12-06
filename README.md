@@ -34,6 +34,8 @@
 
 ![一键分发与 AI 同步](assets/preview-targets.png)
 
+![零配置 CodexHost 会话智能导入](assets/preview-smart-import.png)
+
 ![网关与自定义存储设置](assets/preview-settings.png)
 
 ## 安装与使用

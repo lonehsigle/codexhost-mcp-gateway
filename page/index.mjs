@@ -1150,7 +1150,7 @@ export async function mount(root, api) {
               overview
                 ? el(
                     "span",
-                    {},
+                    { className: "mg-meta-stat" },
                     t("status.toolsCount", {
                       enabled: overview.enabledToolCount || 0,
                       total: overview.totalToolCount || 0,
@@ -1167,10 +1167,10 @@ export async function mount(root, api) {
             "button",
             {
               type: "button",
-              className: "mg-btn",
+              className: "mg-btn mg-btn-accent-soft",
               onClick: () => actions.openSmartImportModal(),
             },
-            svgIcon("sparkles", 14),
+            svgIcon("sparkles", 13),
             t("action.smartImport"),
           ),
           el(
@@ -1180,7 +1180,7 @@ export async function mount(root, api) {
               className: "mg-btn",
               onClick: () => actions.openMcpModal(null),
             },
-            svgIcon("plus", 14),
+            svgIcon("plus", 13),
             t("action.addMcp"),
           ),
           el(
@@ -1190,7 +1190,7 @@ export async function mount(root, api) {
               className: "mg-btn",
               onClick: () => actions.openApiModal(null),
             },
-            svgIcon("globe", 14),
+            svgIcon("globe", 13),
             t("action.addApi"),
           ),
           el(
@@ -1200,41 +1200,48 @@ export async function mount(root, api) {
               className: "mg-btn mg-btn-primary",
               onClick: () => actions.openCopyModal(null),
             },
-            svgIcon("copy", 14),
+            svgIcon("copy", 13),
             t("action.copyGateway"),
           ),
         ),
       ),
     );
 
-    // Navigation
+    // Segmented Navigation
+    const resourceCount = overview ? (overview.upstreams?.length || 0) + (overview.apis?.length || 0) : 0;
+    const logsCount = overview?.logs?.length || 0;
     const navItems = [
-      { key: "catalog", label: t("nav.catalog"), icon: "folder" },
-      { key: "targets", label: t("nav.targets"), icon: "share" },
-      { key: "playground", label: t("nav.playground"), icon: "terminal" },
-      { key: "settings", label: t("nav.settings"), icon: "sliders" },
+      { key: "catalog", label: t("nav.catalog"), icon: "folder", badge: resourceCount },
+      { key: "targets", label: t("nav.targets"), icon: "share", badge: 0 },
+      { key: "playground", label: t("nav.playground"), icon: "terminal", badge: logsCount },
+      { key: "settings", label: t("nav.settings"), icon: "sliders", badge: 0 },
     ];
     children.push(
       el(
-        "nav",
-        { className: "mg-nav", "aria-label": t("app.title") },
-        navItems.map((item) =>
-          el(
-            "button",
-            {
-              type: "button",
-              className: `mg-nav-btn ${state.tab === item.key ? "is-active" : ""}`,
-              onClick: () => {
-                state.tab = item.key;
-                if (item.key === "settings") {
-                  state.gwDraft = null;
-                  state.storagePathDraft = state.overview?.storage?.customStorageDir || "";
-                }
-                render();
+        "div",
+        { className: "mg-nav-row" },
+        el(
+          "nav",
+          { className: "mg-nav", "aria-label": t("app.title") },
+          navItems.map((item) =>
+            el(
+              "button",
+              {
+                type: "button",
+                className: `mg-nav-btn ${state.tab === item.key ? "is-active" : ""}`,
+                onClick: () => {
+                  state.tab = item.key;
+                  if (item.key === "settings") {
+                    state.gwDraft = null;
+                    state.storagePathDraft = state.overview?.storage?.customStorageDir || "";
+                  }
+                  render();
+                },
               },
-            },
-            svgIcon(item.icon, 14),
-            item.label,
+              svgIcon(item.icon, 13),
+              item.label,
+              item.badge > 0 ? el("span", { className: "mg-nav-count" }, String(item.badge)) : null,
+            ),
           ),
         ),
       ),
@@ -1256,11 +1263,14 @@ export async function mount(root, api) {
       }
     }
 
+    const shellNode = el("div", { className: "mg-shell" }, ...children);
+    const topNodes = [shellNode];
+
     const modalNode = renderModal({ state, t, actions });
-    if (modalNode) children.push(modalNode);
+    if (modalNode) topNodes.push(modalNode);
 
     if (state.toasts.length > 0) {
-      children.push(
+      topNodes.push(
         el(
           "div",
           { className: "mg-toast-stack" },
@@ -1271,7 +1281,7 @@ export async function mount(root, api) {
       );
     }
 
-    rootEl.replaceChildren(...children);
+    rootEl.replaceChildren(...topNodes);
 
     if (prevModalScrollTop !== null) {
       const nextModalBody = rootEl.querySelector(".mg-modal-body");

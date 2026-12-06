@@ -172,7 +172,7 @@ export function renderTargetsTab({ state, t, actions }) {
                 "button",
                 {
                   type: "button",
-                  className: "mg-btn mg-btn-sm mg-btn-danger",
+                  className: "mg-btn mg-btn-sm mg-btn-ghost",
                   disabled: busy,
                   onClick: () =>
                     actions.syncTarget({
@@ -188,22 +188,24 @@ export function renderTargetsTab({ state, t, actions }) {
             "button",
             {
               type: "button",
-              className: "mg-btn mg-btn-sm",
+              className: "mg-icon-btn",
+              title: t("action.edit"),
+              "aria-label": t("action.edit"),
               onClick: () => actions.openTargetModal(target),
             },
-            svgIcon("edit", 12),
-            t("action.edit"),
+            svgIcon("edit", 13),
           ),
           !target.builtin
             ? el(
                 "button",
                 {
                   type: "button",
-                  className: "mg-btn mg-btn-sm mg-btn-danger",
+                  className: "mg-icon-btn is-danger",
+                  title: t("action.delete"),
+                  "aria-label": t("action.delete"),
                   onClick: () => actions.deleteTarget(target.id),
                 },
-                svgIcon("trash", 12),
-                t("action.delete"),
+                svgIcon("trash", 13),
               )
             : null,
         ),

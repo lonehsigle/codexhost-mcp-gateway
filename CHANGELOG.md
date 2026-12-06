@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 - 2026-12-06
+
+- **Refined Plugin-Native UI & Visual Hierarchy**:
+  - Derived elevated surfaces, tinted semantic badges, subtle shadows, and focus rings directly from CodexHost `--cx-page-*` host tokens via `color-mix()` so the page blends natively into both light and dark Desktop (Shadow DOM) and Web shells.
+  - Compacted header and navigation into a segmented control bar with live resource/log counts, added an accent-tinted Smart Import trigger, and wrapped Smart Import's session button + Agent selector into a unified split-pill control.
+  - Decluttered the category sidebar by revealing copy/edit/delete micro-actions on hover/active states (keeping full category names readable even inside narrow 820px embedded plugin panes) and layered resource card actions with ghost/icon buttons and subtle dividers.
+  - Added refined custom `<select>` chevrons, modal backdrop blur with smooth entrance transitions, thin embedded scrollbars, sticky sidebar positioning, and refreshed marketplace screenshots.
+
 ## 0.3.1 - 2026-12-06
 
 - **Quality & Reliability Hardening**:
