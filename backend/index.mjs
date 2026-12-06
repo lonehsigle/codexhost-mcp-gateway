@@ -114,7 +114,7 @@ export function createGatewayController({
     const catalog = buildCatalogSnapshot(store.state);
     const targets = await inspectAiTargets(store.state, { home, platform });
     const backups = await store.listBackups();
-    const codexHostSession = await smartSessionManager.getInfo();
+    const codexHostSession = await smartSessionManager.getInfo({ forceRefresh: false, timeoutMs: 2_500 });
     return {
       gateway: {
         ...store.state.gateway,
@@ -620,8 +620,8 @@ export function createGatewayController({
   }
 
   // ---------- Smart Quick Import (Local Doc Extractor + Zero-Config CodexHost Session) ----------
-  async function getCodexHostSessionInfo() {
-    return await smartSessionManager.getInfo();
+  async function getCodexHostSessionInfo({ forceRefresh = true } = {}) {
+    return await smartSessionManager.getInfo({ forceRefresh: Boolean(forceRefresh) });
   }
 
   async function startSmartImportSession({ inputText = "", docUrl = "", harnessId = "" } = {}) {
@@ -968,7 +968,7 @@ export function createGatewayController({
   }
 
   async function dispose() {
-    smartSessionManager.dispose();
+    await smartSessionManager.dispose();
     oauthManager.dispose();
     mcpManager.dispose();
     await gatewayServer.stop();
@@ -1058,7 +1058,7 @@ export async function activate(ctx) {
   ctx.handle("tools/test", wrap((p) => controller.testTool(p)));
   ctx.handle("gateway/update", wrap((p) => controller.updateGatewayConfig(p)));
   ctx.handle("storage/set", wrap((p) => controller.setStorageLocation(p)));
-  ctx.handle("smart-import/session-info", wrap(() => controller.getCodexHostSessionInfo()));
+  ctx.handle("smart-import/session-info", wrap((p) => controller.getCodexHostSessionInfo(p)));
   ctx.handle("smart-import/session-start", wrap((p) => controller.startSmartImportSession(p)));
   ctx.handle("smart-import/session-status", wrap((p) => controller.pollSmartImportSession(p)));
   ctx.handle("smart-import/session-cancel", wrap((p) => controller.cancelSmartImportSession(p)));

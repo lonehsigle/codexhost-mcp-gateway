@@ -20,17 +20,161 @@ import {
 } from "../shared/models.mjs";
 
 const MAX_FETCH_CHARS = 200_000;
+const MAX_FETCH_BYTES = 512 * 1024;
 const FETCH_TIMEOUT_MS = 15_000;
+const BINARY_CONTENT_TYPE_RE =
+  /^(?:image\/|video\/|audio\/|font\/|application\/(?:octet-stream|zip|gzip|x-tar|pdf|wasm))/i;
 
 const PLACEHOLDER_RE =
   /^(?:<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\}|YOUR_[A-Z0-9_]+|REPLACE_[A-Z0-9_]+|INSERT_[A-Z0-9_]+|ENTER_[A-Z0-9_]+|CHANGE_ME|TODO|sk-x+|xxx+|your[-_ ]?(?:api[-_ ]?key|token|secret)|Bearer\s+(?:<[^>]+>|YOUR_[A-Z0-9_]+|xxx+|sk-x+))$/i;
 
-function isPlaceholderValue(val) {
+function isNonEmptyPlaceholderValue(val) {
   const s = String(val ?? "").trim();
-  if (!s) return true;
+  if (!s) return false;
   if (PLACEHOLDER_RE.test(s)) return true;
   if (/<(?:your|api|token|key|secret)[^>]*>/i.test(s)) return true;
   return false;
+}
+
+function isPlaceholderValue(val) {
+  const s = String(val ?? "").trim();
+  if (!s) return true;
+  return isNonEmptyPlaceholderValue(s);
+}
+
+async function readBoundedResponseText(res, maxBytes = MAX_FETCH_BYTES) {
+  const ct = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (ct && BINARY_CONTENT_TYPE_RE.test(ct)) {
+    throw new Error(`Unsupported binary document content-type: ${ct}`);
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return (await res.text()).slice(0, MAX_FETCH_CHARS);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength > remaining) {
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
+        totalBytes = maxBytes;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8").slice(0, MAX_FETCH_CHARS);
+}
+
+function splitShellCommandLine(raw) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  let escaped = false;
+  for (const ch of String(raw ?? "")) {
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function normalizeStdioCommandAndArgs(rawCommand, rawArgs) {
+  let command = String(rawCommand ?? "").trim();
+  let args = Array.isArray(rawArgs) ? rawArgs.map((item) => String(item ?? "")).filter((s) => s.length > 0) : [];
+  if (command && args.length === 0 && /\s/.test(command)) {
+    const tokens = splitShellCommandLine(command);
+    const first = (tokens[0] || "").toLowerCase();
+    const looksLikeInlineInvocation =
+      tokens.length > 1 &&
+      (/^(?:npx|uvx|uv|node|nodejs|python|python3|deno|bun|bunx|docker|podman|pipx|npx\.cmd)$/.test(first) ||
+        tokens.slice(1).some((t) => t.startsWith("-")));
+    if (looksLikeInlineInvocation) {
+      command = tokens[0];
+      args = tokens.slice(1);
+    }
+  }
+  return { command, args };
+}
+
+function extractBalancedJsonObjects(text) {
+  const s = String(text ?? "");
+  const objects = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          const slice = s.slice(start, i + 1);
+          try {
+            const parsed = JSON.parse(slice);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              objects.push(parsed);
+            }
+          } catch {
+            // Not a valid JSON object (e.g. prose `{id}` placeholder)
+          }
+          start = -1;
+        }
+      }
+    }
+  }
+  return objects;
 }
 
 function htmlToReadableText(html) {
@@ -72,9 +216,9 @@ export async function fetchDocumentContent(rawUrl) {
             { signal: AbortSignal.timeout(8_000) },
           );
           if (rawRes.ok) {
-            const md = await rawRes.text();
+            const md = await readBoundedResponseText(rawRes);
             return {
-              text: md.slice(0, MAX_FETCH_CHARS),
+              text: md,
               resolvedUrl: `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${readmeName}`,
             };
           }
@@ -92,7 +236,7 @@ export async function fetchDocumentContent(rawUrl) {
   if (!res.ok) {
     throw new Error(`Failed to fetch document (HTTP ${res.status} ${res.statusText})`);
   }
-  const body = (await res.text()).slice(0, MAX_FETCH_CHARS);
+  const body = await readBoundedResponseText(res);
   const ct = (res.headers.get("content-type") || "").toLowerCase();
   const text = ct.includes("text/html") || /^\s*<!doctype\s+html/i.test(body)
     ? htmlToReadableText(body)
@@ -297,6 +441,69 @@ export function detectPlaceholders(upstreams, apis) {
         }
       }
     }
+    if (up.transport === "stdio" && Array.isArray(up.args)) {
+      up.args.forEach((rawArg, aIdx) => {
+        const argStr = String(rawArg ?? "");
+        const prev = aIdx > 0 ? String(up.args[aIdx - 1] ?? "").trim() : "";
+        const prevLabel = prev.startsWith("-") ? prev : `#${aIdx + 1}`;
+        // Check `KEY=<PLACEHOLDER>` / `--token=<PLACEHOLDER>` first so the flag prefix is preserved
+        const eqIdx = argStr.indexOf("=");
+        if (eqIdx > 0) {
+          const rhs = argStr.slice(eqIdx + 1);
+          if (isNonEmptyPlaceholderValue(rhs)) {
+            const lhs = argStr.slice(0, eqIdx + 1);
+            placeholders.push({
+              id: `up:${idx}:arg:${aIdx}`,
+              targetType: "mcp",
+              targetIndex: idx,
+              targetName: up.name,
+              fieldGroup: "arg",
+              fieldKey: String(aIdx),
+              argIndex: aIdx,
+              argPrefix: lhs,
+              label: `${up.name} · 启动参数 ${argStr.slice(0, eqIdx)}`,
+              currentValue: rhs,
+            });
+            return;
+          }
+        }
+        // Check `Header: Bearer <PLACEHOLDER>` or `Header: <PLACEHOLDER>` style args
+        const colonIdx = argStr.indexOf(":");
+        if (colonIdx > 0 && !argStr.startsWith("http://") && !argStr.startsWith("https://")) {
+          const afterColon = argStr.slice(colonIdx + 1);
+          const bearerMatch = afterColon.match(/^(\s*Bearer\s+)(.+)$/i);
+          if (bearerMatch && isNonEmptyPlaceholderValue(bearerMatch[2])) {
+            placeholders.push({
+              id: `up:${idx}:arg:${aIdx}`,
+              targetType: "mcp",
+              targetIndex: idx,
+              targetName: up.name,
+              fieldGroup: "arg",
+              fieldKey: String(aIdx),
+              argIndex: aIdx,
+              argPrefix: `${argStr.slice(0, colonIdx + 1)}${bearerMatch[1]}`,
+              label: `${up.name} · 启动参数 ${argStr.slice(0, colonIdx).trim()}`,
+              currentValue: bearerMatch[2].trim(),
+            });
+            return;
+          }
+        }
+        if (isNonEmptyPlaceholderValue(argStr)) {
+          placeholders.push({
+            id: `up:${idx}:arg:${aIdx}`,
+            targetType: "mcp",
+            targetIndex: idx,
+            targetName: up.name,
+            fieldGroup: "arg",
+            fieldKey: String(aIdx),
+            argIndex: aIdx,
+            argPrefix: "",
+            label: `${up.name} · 启动参数 ${prevLabel}`,
+            currentValue: argStr,
+          });
+        }
+      });
+    }
   });
 
   apis.forEach((api, idx) => {
@@ -465,51 +672,74 @@ export function parseAndNormalizeAiExtraction(
   rawContent,
   { mode = "codexhost-session", sourceLabel = "CodexHost 会话" } = {},
 ) {
-  let content = String(rawContent ?? "").trim();
+  const content = String(rawContent ?? "").trim();
   if (!content) throw new Error("Empty response content");
 
-  // Strip optional ```json ... ``` wrapper (prefer the last json code block if multiple exist)
-  const fencedMatches = [...content.matchAll(/```(?:json)?\r?\n([\s\S]*?)```/gi)];
-  if (fencedMatches.length > 0) {
-    const jsonCandidate =
-      [...fencedMatches].reverse().find((m) => m[1].trim().startsWith("{")) ||
-      fencedMatches[fencedMatches.length - 1];
-    content = jsonCandidate[1].trim();
-  }
-  const firstBrace = content.indexOf("{");
-  const lastBrace = content.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    content = content.slice(firstBrace, lastBrace + 1);
+  const hasExtractionShape = (obj) =>
+    obj &&
+    typeof obj === "object" &&
+    !Array.isArray(obj) &&
+    (Array.isArray(obj.upstreams) || Array.isArray(obj.apis));
+
+  let extracted = null;
+
+  // 1. Prefer fenced code blocks (reversed so the final answer wins over earlier examples)
+  const fencedMatches = [...content.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)```/gi)].reverse();
+  for (const m of fencedMatches) {
+    const candidates = extractBalancedJsonObjects(m[1]);
+    const shaped = [...candidates].reverse().find(hasExtractionShape);
+    if (shaped) {
+      extracted = shaped;
+      break;
+    }
+    if (!extracted && candidates.length > 0) {
+      extracted = candidates[candidates.length - 1];
+    }
   }
 
-  const extracted = JSON.parse(content);
+  // 2. Fallback: scan entire response using string/escape-aware balanced brace scanner
+  //    (avoids crashing on prose path placeholders like `/v1/items/{id}` before the JSON).
+  if (!hasExtractionShape(extracted)) {
+    const allObjects = extractBalancedJsonObjects(content);
+    const shaped = [...allObjects].reverse().find(hasExtractionShape);
+    if (shaped) {
+      extracted = shaped;
+    } else if (!extracted && allObjects.length > 0) {
+      extracted = allObjects[allObjects.length - 1];
+    }
+  }
+
   if (!extracted || typeof extracted !== "object" || Array.isArray(extracted)) {
-    throw new Error("Expected a JSON object containing upstreams/apis");
+    throw new Error("Expected a valid JSON object containing upstreams or apis");
   }
 
   const rawUpstreams = Array.isArray(extracted.upstreams) ? extracted.upstreams : [];
   const rawApis = Array.isArray(extracted.apis) ? extracted.apis : [];
 
   const upstreams = rawUpstreams
-    .filter((u) => u && typeof u === "object" && (u.command || u.url))
+    .filter((u) => u && typeof u === "object")
     .map((u, idx) => {
       const transport = ["stdio", "http", "sse"].includes(u.transport)
         ? u.transport
         : u.command
           ? "stdio"
           : "http";
+      const normalizedStdio =
+        transport === "stdio" ? normalizeStdioCommandAndArgs(u.command, u.args) : { command: "", args: [] };
+      const cleanUrl = transport !== "stdio" ? String(u.url || "").trim() : "";
       return {
         name: sanitizeToolName(u.name || `mcp_${idx + 1}`, `mcp_${idx + 1}`),
         description: String(u.description || "").trim(),
         transport,
-        url: transport !== "stdio" ? String(u.url || "").trim() : "",
+        url: cleanUrl,
         headers: u.headers && typeof u.headers === "object" && !Array.isArray(u.headers) ? u.headers : {},
-        command: transport === "stdio" ? String(u.command || "").trim() : "",
-        args: transport === "stdio" && Array.isArray(u.args) ? u.args.map(String) : [],
+        command: normalizedStdio.command,
+        args: normalizedStdio.args,
         cwd: "",
         env: transport === "stdio" && u.env && typeof u.env === "object" && !Array.isArray(u.env) ? u.env : {},
       };
-    });
+    })
+    .filter((u) => (u.transport === "stdio" ? Boolean(u.command) : /^https?:\/\//i.test(u.url)));
 
   const apis = rawApis
     .filter((a) => a && typeof a === "object" && typeof a.url === "string" && /^https?:\/\//i.test(a.url.trim()))

@@ -35,13 +35,15 @@ function categoryOptions(categories, t, includeInherit = false) {
 }
 
 function makeSelect(options, selected, onChange) {
+  const targetVal = String(selected ?? "");
   const select = el(
     "select",
     { className: "mg-select mg-select-full", onChange: (e) => onChange(e.target.value) },
     options.map((opt) =>
-      el("option", { value: opt.value, selected: String(opt.value) === String(selected ?? "") }, opt.label),
+      el("option", { value: opt.value, selected: String(opt.value) === targetVal }, opt.label),
     ),
   );
+  select.value = targetVal;
   return select;
 }
 
@@ -1187,29 +1189,30 @@ export function renderModal({ state, t, actions }) {
     ];
 
     if (harnesses.length > 0) {
-      actionRowChildren.push(
-        el(
-          "select",
-          {
-            className: "mg-select",
-            "aria-label": t("smart.sessionAgentLabel"),
-            disabled: Boolean(modal.busy),
-            onChange: (e) => {
-              modal.selectedHarnessId = e.target.value;
-            },
+      const chosenHarnessId = String(modal.selectedHarnessId || sessionInfo.defaultHarnessId || harnesses[0].id || "");
+      const agentSelect = el(
+        "select",
+        {
+          className: "mg-select",
+          "aria-label": t("smart.sessionAgentLabel"),
+          disabled: Boolean(modal.busy),
+          onChange: (e) => {
+            modal.selectedHarnessId = e.target.value;
           },
-          harnesses.map((h) =>
-            el(
-              "option",
-              {
-                value: h.id,
-                selected: String(h.id) === String(modal.selectedHarnessId || sessionInfo.defaultHarnessId || ""),
-              },
-              h.name || h.id,
-            ),
+        },
+        harnesses.map((h) =>
+          el(
+            "option",
+            {
+              value: h.id,
+              selected: String(h.id) === chosenHarnessId,
+            },
+            h.name || h.id,
           ),
         ),
       );
+      agentSelect.value = chosenHarnessId;
+      actionRowChildren.push(agentSelect);
     }
 
     actionRowChildren.push(
@@ -1245,6 +1248,7 @@ export function renderModal({ state, t, actions }) {
           style: { minHeight: "130px" },
           value: modal.inputText || "",
           disabled: Boolean(modal.busy),
+          dataset: { preserveFocus: "smart-import-input" },
           placeholder: t("smart.inputPlaceholder"),
           onInput: (e) => {
             modal.inputText = e.target.value;
@@ -1403,6 +1407,7 @@ export function renderModal({ state, t, actions }) {
               el("input", {
                 className: "mg-input mg-mono",
                 value: modal.placeholderValues[ph.id] ?? "",
+                dataset: { preserveFocus: `smart-ph-${ph.id}` },
                 placeholder: ph.currentValue || "Enter your API key or token...",
                 onInput: (e) => {
                   modal.placeholderValues[ph.id] = e.target.value;
@@ -1417,6 +1422,9 @@ export function renderModal({ state, t, actions }) {
       // Extracted items selectable checklist
       const upstreams = res.upstreams || [];
       const apis = res.apis || [];
+      if (upstreams.length + apis.length === 0) {
+        body.append(el("div", { className: "mg-hint" }, t("smart.emptyResultHint")));
+      }
       if (upstreams.length + apis.length > 0) {
         const listBox = el(
           "div",

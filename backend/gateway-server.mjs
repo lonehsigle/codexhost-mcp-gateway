@@ -11,9 +11,10 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { buildCatalogSnapshot } from "../shared/models.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
-const SERVER_INFO = { name: "codexhost-mcp-gateway", version: "0.1.0" };
+const SERVER_INFO = { name: "codexhost-mcp-gateway", version: PLUGIN_VERSION };
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 const PROGRESSIVE_META_TOOLS = [

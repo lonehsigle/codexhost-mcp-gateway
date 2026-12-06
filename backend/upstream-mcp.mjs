@@ -10,9 +10,10 @@
 
 import { spawn } from "node:child_process";
 import { hasExplicitAuthHeader } from "./oauth.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
-const CLIENT_INFO = { name: "codexhost-mcp-gateway", version: "0.2.0" };
+const CLIENT_INFO = { name: "codexhost-mcp-gateway", version: PLUGIN_VERSION };
 const DEFAULT_TIMEOUT_MS = 20_000;
 
 export class UpstreamAuthRequiredError extends Error {

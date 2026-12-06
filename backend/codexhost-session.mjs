@@ -11,7 +11,7 @@
 
 import crypto from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { mkdir, open, readFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fetchDocumentContent, parseAndNormalizeAiExtraction } from "./smart-import.mjs";
@@ -19,6 +19,8 @@ import { fetchDocumentContent, parseAndNormalizeAiExtraction } from "./smart-imp
 const MAX_CREDENTIAL_BYTES = 4096;
 const MAX_DOC_CHARS_FOR_SESSION = 36_000;
 const HTTP_TIMEOUT_MS = 15_000;
+const INFO_CACHE_TTL_MS = 15_000;
+const MAX_SESSION_DURATION_MS = 10 * 60_000;
 const JOB_TTL_MS = 30 * 60_000;
 const MAX_STORED_JOBS = 20;
 
@@ -334,7 +336,11 @@ export class SmartImportSessionManager {
     this.describeHarness = typeof describeHarness === "function" ? describeHarness : null;
     this.getPreferredHarnessId = typeof getPreferredHarnessId === "function" ? getPreferredHarnessId : () => "";
     this.setPreferredHarnessId = typeof setPreferredHarnessId === "function" ? setPreferredHarnessId : null;
-    this.parserWorkDir = parserWorkDir || path.join(os.tmpdir(), "codexhost-mcp-gateway-parser");
+    this.customParserWorkDir = parserWorkDir || "";
+    this.ephemeralWorkDir = "";
+    this.workDirPromise = null;
+    this.infoCache = null;
+    this.infoInFlight = null;
     this.jobs = new Map();
   }
 
@@ -349,8 +355,24 @@ export class SmartImportSessionManager {
   }
 
   async #ensureParserWorkDir() {
-    await mkdir(this.parserWorkDir, { recursive: true, mode: 0o700 });
-    return this.parserWorkDir;
+    if (this.customParserWorkDir) {
+      await mkdir(this.customParserWorkDir, { recursive: true, mode: 0o700 });
+      return this.customParserWorkDir;
+    }
+    if (this.ephemeralWorkDir) return this.ephemeralWorkDir;
+    if (!this.workDirPromise) {
+      this.workDirPromise = (async () => {
+        const dir = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-parser-"));
+        if (this.platform !== "win32") {
+          await chmod(dir, 0o700).catch(() => {});
+        }
+        this.ephemeralWorkDir = dir;
+        return dir;
+      })().finally(() => {
+        this.workDirPromise = null;
+      });
+    }
+    return await this.workDirPromise;
   }
 
   async #decorateHarnesses(ids) {
@@ -399,13 +421,37 @@ export class SmartImportSessionManager {
 
   /**
    * Checks whether CodexHost's local session bridge is currently reachable and returns
-   * the list of available Harnesses. Never throws for routine unavailability.
+   * the list of available Harnesses. Uses a short TTL cache for fast `overview` reads
+   * and supports `forceRefresh: true` when opening Smart Import or clicking Re-detect.
    */
-  async getInfo() {
+  async getInfo({ forceRefresh = false, timeoutMs = 6_000 } = {}) {
+    const now = Date.now();
+    if (!forceRefresh && this.infoCache && now - this.infoCache.fetchedAt < INFO_CACHE_TTL_MS) {
+      const harnesses = this.infoCache.value.harnesses || [];
+      const defaultHarnessId = this.#pickDefaultHarness(harnesses);
+      return {
+        ...this.infoCache.value,
+        defaultHarnessId,
+        preferredHarnessId: defaultHarnessId || String(this.getPreferredHarnessId() || "").trim(),
+      };
+    }
+
+    if (!forceRefresh && this.infoInFlight) {
+      return await this.infoInFlight;
+    }
+
+    const fetchTask = this.#probeInfo(timeoutMs).finally(() => {
+      if (this.infoInFlight === fetchTask) this.infoInFlight = null;
+    });
+    this.infoInFlight = fetchTask;
+    return await fetchTask;
+  }
+
+  async #probeInfo(timeoutMs) {
     const preferredHarnessId = String(this.getPreferredHarnessId() || "").trim();
     const connection = await this.#getConnection();
     if (!connection) {
-      return {
+      const result = {
         available: false,
         reason: "CREDENTIALS_NOT_FOUND",
         message:
@@ -414,32 +460,36 @@ export class SmartImportSessionManager {
         defaultHarnessId: "",
         preferredHarnessId,
       };
+      this.infoCache = { fetchedAt: Date.now(), value: result };
+      return result;
     }
 
     try {
-      const listRes = await postCodexHostJson(connection, "/v1/harness/list", {}, 8_000);
+      const listRes = await postCodexHostJson(connection, "/v1/harness/list", {}, timeoutMs);
       const harnesses = await this.#decorateHarnesses(listRes?.harnesses || []);
       const defaultHarnessId = this.#pickDefaultHarness(harnesses);
-      if (harnesses.length === 0) {
-        return {
-          available: false,
-          reason: "NO_HARNESS_AVAILABLE",
-          message: "CodexHost 当前没有可用的会话 Agent（Harness），请先在 CodexHost 中配置至少一个 Agent。",
-          harnesses: [],
-          defaultHarnessId: "",
-          preferredHarnessId,
-        };
-      }
-      return {
-        available: true,
-        reason: null,
-        message: "",
-        harnesses,
-        defaultHarnessId,
-        preferredHarnessId: defaultHarnessId,
-      };
+      const result =
+        harnesses.length === 0
+          ? {
+              available: false,
+              reason: "NO_HARNESS_AVAILABLE",
+              message: "CodexHost 当前没有可用的会话 Agent（Harness），请先在 CodexHost 中配置至少一个 Agent。",
+              harnesses: [],
+              defaultHarnessId: "",
+              preferredHarnessId,
+            }
+          : {
+              available: true,
+              reason: null,
+              message: "",
+              harnesses,
+              defaultHarnessId,
+              preferredHarnessId: defaultHarnessId,
+            };
+      this.infoCache = { fetchedAt: Date.now(), value: result };
+      return result;
     } catch (err) {
-      return {
+      const result = {
         available: false,
         reason: err?.code || "HOST_UNREACHABLE",
         message: err instanceof Error ? err.message : String(err),
@@ -447,6 +497,8 @@ export class SmartImportSessionManager {
         defaultHarnessId: "",
         preferredHarnessId,
       };
+      this.infoCache = { fetchedAt: Date.now(), value: result };
+      return result;
     }
   }
 
@@ -483,6 +535,7 @@ export class SmartImportSessionManager {
 
     const connection = await this.#getConnection();
     if (!connection) {
+      this.infoCache = null;
       const err = new Error(
         "未检测到运行中的 CodexHost 本地会话接口（cli-credentials.json）。请确认 CodexHost 正在运行且外部本地监听未关闭。",
       );
@@ -493,6 +546,7 @@ export class SmartImportSessionManager {
     const listRes = await postCodexHostJson(connection, "/v1/harness/list", {}, 8_000);
     const harnesses = await this.#decorateHarnesses(listRes?.harnesses || []);
     if (harnesses.length === 0) {
+      this.infoCache = null;
       const err = new Error("CodexHost 当前没有可用的会话 Agent（Harness），请先在 CodexHost 中启用一个 Agent。");
       err.code = "NO_HARNESS_AVAILABLE";
       throw err;
@@ -516,18 +570,30 @@ export class SmartImportSessionManager {
     const jobId = `smj_${crypto.randomBytes(6).toString("hex")}`;
     const task = buildDocParserPrompt({ rawText: docBody, sourceUrl: resolvedUrl, fetchWarning });
 
-    const started = await postCodexHostJson(
-      connection,
-      "/v1/delegate/start",
-      {
-        harnessId: chosen.id,
-        cwd,
-        taskName: "MCP 网关文档智能解析",
-        task,
-        requestId: jobId,
-      },
-      20_000,
-    );
+    let started;
+    try {
+      started = await postCodexHostJson(
+        connection,
+        "/v1/delegate/start",
+        {
+          harnessId: chosen.id,
+          cwd,
+          taskName: "MCP 网关文档智能解析",
+          task,
+          requestId: jobId,
+        },
+        20_000,
+      );
+    } catch (err) {
+      if (err?.code === "PARENT_THREAD_AMBIGUOUS") {
+        const wrapped = new Error(
+          `无法唯一路由到本机 CodexHost 会话（${err.message}）。请确认本机仅开启一个活跃 CodexHost 运行时后重试，或先使用「本地极速解析」。`,
+        );
+        wrapped.code = err.code;
+        throw wrapped;
+      }
+      throw err;
+    }
 
     const threadId = String(started?.threadId ?? "").trim();
     if (!threadId) {
@@ -551,13 +617,15 @@ export class SmartImportSessionManager {
       createdAt: now,
       updatedAt: now,
       connection,
+      pollPromise: null,
     };
     this.jobs.set(jobId, job);
     return this.#serializeJob(job);
   }
 
   /**
-   * Polls a running CodexHost session job once and parses the structured JSON result once completed.
+   * Polls a running CodexHost session job once (coalescing concurrent polls and guarding
+   * against cancel races) and parses the structured JSON result once completed.
    */
   async poll({ jobId } = {}) {
     const job = this.jobs.get(String(jobId ?? "").trim());
@@ -569,14 +637,47 @@ export class SmartImportSessionManager {
     if (job.state !== "running") {
       return this.#serializeJob(job);
     }
+    if (job.pollPromise) {
+      return await job.pollPromise;
+    }
 
-    const connection = (await this.#getConnection()) || job.connection;
+    const p = this.#pollRunningJob(job).finally(() => {
+      if (job.pollPromise === p) job.pollPromise = null;
+    });
+    job.pollPromise = p;
+    return await p;
+  }
+
+  async #pollRunningJob(job) {
+    if (Date.now() - job.createdAt > MAX_SESSION_DURATION_MS) {
+      await this.cancel({ jobId: job.id });
+      job.state = "error";
+      job.error = "CodexHost 解析会话已超时（超过 10 分钟），已自动取消。请尝试精简文档内容或重试。";
+      return this.#serializeJob(job);
+    }
+
+    const latestConn = await this.#getConnection();
+    if (latestConn) {
+      job.connection = latestConn;
+    }
+    const connection = job.connection;
+    if (!connection) {
+      job.state = "error";
+      job.error = "CodexHost 本地会话连接已断开，请确认 CodexHost 仍在运行后重试。";
+      return this.#serializeJob(job);
+    }
+
     const snapshot = await postCodexHostJson(
       connection,
       "/v1/thread/read",
       { threadId: job.threadId, view: "result" },
       15_000,
     );
+
+    // Re-check terminal state in case cancel() ran while /v1/thread/read was in flight
+    if (job.state !== "running") {
+      return this.#serializeJob(job);
+    }
 
     job.updatedAt = Date.now();
     job.threadStatus = String(snapshot?.status || job.threadStatus || "running");
@@ -598,10 +699,17 @@ export class SmartImportSessionManager {
             { threadId: job.threadId, view: "messages" },
             15_000,
           );
+          if (job.state !== "running") {
+            return this.#serializeJob(job);
+          }
           rawContent = extractAgentTextFromMessagesSnapshot(msgSnap);
         } catch {
           // Handled below if still empty
         }
+      }
+
+      if (job.state !== "running") {
+        return this.#serializeJob(job);
       }
 
       if (!rawContent) {
@@ -684,13 +792,21 @@ export class SmartImportSessionManager {
     throw new Error("CodexHost session analysis timed out");
   }
 
-  dispose() {
+  async dispose() {
+    const cancellations = [];
     for (const job of this.jobs.values()) {
       if (job.state === "running") {
-        void this.cancel({ jobId: job.id }).catch(() => {});
+        cancellations.push(this.cancel({ jobId: job.id }).catch(() => {}));
       }
     }
+    await Promise.allSettled(cancellations);
     this.jobs.clear();
+    this.infoCache = null;
+    if (this.ephemeralWorkDir) {
+      const dir = this.ephemeralWorkDir;
+      this.ephemeralWorkDir = "";
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   #serializeJob(job) {

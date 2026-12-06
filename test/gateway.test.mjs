@@ -21,7 +21,8 @@ import { fileURLToPath } from "node:url";
 import { patchCodexToml } from "../backend/ai-targets.mjs";
 import { readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { createGatewayController } from "../backend/index.mjs";
-import { extractFromDocumentLocal } from "../backend/smart-import.mjs";
+import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../backend/smart-import.mjs";
+import { PLUGIN_VERSION } from "../backend/version.mjs";
 import { parseCurlCommand, parseMcpServersJson, parseOpenApiSpec } from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -476,6 +477,7 @@ test("packed extension ZIP exists and satisfies CodexHost manifestVersion 2 limi
   const manifest = JSON.parse(await readFile(path.join(repoRoot, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "mcp-gateway");
+  assert.equal(PLUGIN_VERSION, manifest.version);
 
   const zipPath = path.join(repoRoot, "dist", `${manifest.id}-${manifest.version}.zip`);
   const info = await stat(zipPath);
@@ -777,6 +779,177 @@ curl -X GET "https://api.vendor.example/v1/status?project=demo" -H "Authorizatio
   } finally {
     await controller.dispose();
     await new Promise((r) => mockHostServer.close(r));
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("hardening: balanced JSON extractor, inline stdio command splitting, arg placeholders, info cache, poll/cancel race, and ephemeral parser dir cleanup", async () => {
+  // 1. Prose containing `{orderId}` path placeholders before JSON must still parse cleanly;
+  //    invalid non-http remote MCP URLs are dropped; inline stdio command splits cleanly with arg placeholders.
+  const messyAgentReply = `
+分析完成：发现接口路径 /v1/orders/{orderId} 以及本地 MCP 命令，最终结构化配置如下：
+{
+  "summary": "提取出 1 个本地 stdio MCP 与 1 个 REST API",
+  "upstreams": [
+    {
+      "name": "bad_remote",
+      "transport": "http",
+      "url": "file:///etc/passwd"
+    },
+    {
+      "name": "inline_cli_mcp",
+      "transport": "stdio",
+      "command": "npx -y @acme/cli-mcp --token=<YOUR_CLI_TOKEN> --api-key <YOUR_FLAG_KEY>",
+      "args": []
+    }
+  ],
+  "apis": [
+    {
+      "name": "get_order",
+      "method": "GET",
+      "url": "https://api.acme.example/v1/orders/{orderId}",
+      "auth": { "type": "bearer", "token": "<YOUR_API_TOKEN>" }
+    }
+  ]
+}
+`;
+
+  const parsed = parseAndNormalizeAiExtraction(messyAgentReply);
+  assert.equal(parsed.upstreams.length, 1);
+  assert.equal(parsed.upstreams[0].name, "inline_cli_mcp");
+  assert.equal(parsed.upstreams[0].command, "npx");
+  assert.deepEqual(parsed.upstreams[0].args, [
+    "-y",
+    "@acme/cli-mcp",
+    "--token=<YOUR_CLI_TOKEN>",
+    "--api-key",
+    "<YOUR_FLAG_KEY>",
+  ]);
+  const argPhs = parsed.placeholders.filter((p) => p.fieldGroup === "arg");
+  assert.equal(argPhs.length, 2);
+  assert.equal(argPhs[0].argPrefix, "--token=");
+  assert.equal(argPhs[1].argPrefix, "");
+
+  // 2. Verify TTL cache on getInfo(), poll-vs-cancel race guard, and ephemeral parser dir cleanup on dispose()
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-race-test-"));
+  const codexHostDataDir = path.join(tmpBase, "codexhost-data");
+  const extensionDataDir = path.join(codexHostDataDir, "host-extension-data", "mcp-gateway");
+  await mkdir(extensionDataDir, { recursive: true });
+
+  const mockToken = "chc_racetoken_0123456789abcdefghijklmnopqrstuvwxyz";
+  let harnessListCalls = 0;
+  let capturedCwd = "";
+  let releaseDelayedRead = null;
+  const readReached = new Promise((resolve) => {
+    releaseDelayedRead = resolve;
+  });
+  let finishDelayedRead = null;
+
+  const raceServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+
+    if (req.url === "/v1/harness/list") {
+      harnessListCalls += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ harnesses: ["codex"] }));
+      return;
+    }
+    if (req.url === "/v1/delegate/start") {
+      capturedCwd = body.cwd;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          delegationId: "del_race",
+          threadId: "thr_race",
+          turnId: "turn_race",
+          harnessId: "codex",
+          deepLink: "codex://threads/thr_race",
+          status: "running",
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v1/thread/read") {
+      releaseDelayedRead();
+      await new Promise((resolve) => {
+        finishDelayedRead = resolve;
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          threadId: "thr_race",
+          harnessId: "codex",
+          status: "completed",
+          turn: { turnId: "turn_race", status: "completed" },
+          progress: [],
+          result: { availability: "available", text: '{"summary":"late","upstreams":[],"apis":[]}' },
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v1/thread/cancel") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ threadId: "thr_race", turnId: null, harnessId: "codex", cancelled: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => raceServer.listen(0, "127.0.0.1", r));
+  const credsPath = path.join(codexHostDataDir, "cli-credentials.json");
+  await writeFile(
+    credsPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      endpoint: `http://127.0.0.1:${raceServer.address().port}/`,
+      token: mockToken,
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+    }),
+    { encoding: "utf8", mode: 0o600 },
+  );
+  if (process.platform !== "win32") await chmod(credsPath, 0o600);
+
+  const controller = createGatewayController({
+    dataDir: extensionDataDir,
+    home: tmpBase,
+    codexHostEnv: {},
+  });
+
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.enabled = false;
+    await controller.store.saveState();
+
+    // Cached getInfo avoids hitting /v1/harness/list on consecutive overview calls
+    await controller.getCodexHostSessionInfo({ forceRefresh: false });
+    await controller.getCodexHostSessionInfo({ forceRefresh: false });
+    assert.equal(harnessListCalls, 1);
+    await controller.getCodexHostSessionInfo({ forceRefresh: true });
+    assert.equal(harnessListCalls, 2);
+
+    // Start session -> poll starts and blocks -> cancel runs before poll finishes -> state must stay cancelled!
+    const started = await controller.startSmartImportSession({ inputText: "Some API spec" });
+    assert.ok(capturedCwd && path.basename(capturedCwd).startsWith("mcp-gw-parser-"));
+    const cwdInfo = await stat(capturedCwd);
+    assert.equal(cwdInfo.isDirectory(), true);
+
+    const pollPromise = controller.pollSmartImportSession({ jobId: started.jobId });
+    await readReached;
+    await controller.cancelSmartImportSession({ jobId: started.jobId });
+    finishDelayedRead();
+    const afterRace = await pollPromise;
+    assert.equal(afterRace.state, "cancelled");
+  } finally {
+    await controller.dispose();
+    await new Promise((r) => raceServer.close(r));
+    // Ephemeral parser scratch directory must be deleted on dispose()
+    if (capturedCwd) {
+      await assert.rejects(() => stat(capturedCwd), (err) => err?.code === "ENOENT");
+    }
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

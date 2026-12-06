@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { atomicWriteJson } from "./store.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
 
 export const OAUTH_TOKENS_FILE = "oauth-tokens.json";
 const SESSION_TTL_MS = 240_000;
@@ -137,7 +138,7 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
           params: {
             protocolVersion: "2025-03-26",
             capabilities: {},
-            clientInfo: { name: "codexhost-mcp-gateway", version: "0.2.0" },
+            clientInfo: { name: "codexhost-mcp-gateway", version: PLUGIN_VERSION },
           },
         }),
         signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),

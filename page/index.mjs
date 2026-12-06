@@ -73,7 +73,7 @@ export async function mount(root, api) {
 
   const stopSmartSessionPolling = () => {
     if (state.smartSessionPollTimer) {
-      clearInterval(state.smartSessionPollTimer);
+      clearTimeout(state.smartSessionPollTimer);
       state.smartSessionPollTimer = null;
     }
   };
@@ -348,7 +348,7 @@ export async function mount(root, api) {
       modal.sessionInfoLoading = true;
       render();
       try {
-        const res = await invoke("smart-import/session-info");
+        const res = await invoke("smart-import/session-info", { forceRefresh: true });
         if (state.modal !== modal) return;
         const info = {
           available: Boolean(res.available),
@@ -453,6 +453,22 @@ export async function mount(root, api) {
         modal.selectedHarnessId = started.harnessId || modal.selectedHarnessId;
         render();
 
+        const TERMINAL_POLL_CODES = new Set([
+          "JOB_NOT_FOUND",
+          "THREAD_NOT_FOUND",
+          "UNAUTHORIZED",
+          "FORBIDDEN",
+          "CODEXHOST_UNAVAILABLE",
+        ]);
+        let consecutiveErrors = 0;
+
+        const scheduleNextPoll = () => {
+          stopSmartSessionPolling();
+          state.smartSessionPollTimer = setTimeout(() => {
+            void pollOnce();
+          }, 1200);
+        };
+
         const pollOnce = async () => {
           if (state.modal !== modal || !modal.sessionJob || modal.sessionJob.jobId !== started.jobId) {
             stopSmartSessionPolling();
@@ -460,6 +476,7 @@ export async function mount(root, api) {
           }
           try {
             const st = await invoke("smart-import/session-status", { jobId: started.jobId });
+            consecutiveErrors = 0;
             if (state.modal !== modal || modal.sessionJob?.jobId !== started.jobId) {
               stopSmartSessionPolling();
               return;
@@ -486,15 +503,31 @@ export async function mount(root, api) {
               render();
             } else {
               render();
+              scheduleNextPoll();
             }
-          } catch {
-            // Keep polling on transient IPC hiccup
+          } catch (err) {
+            if (state.modal !== modal || modal.sessionJob?.jobId !== started.jobId) {
+              stopSmartSessionPolling();
+              return;
+            }
+            consecutiveErrors += 1;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (TERMINAL_POLL_CODES.has(err?.code) || consecutiveErrors >= 3) {
+              stopSmartSessionPolling();
+              modal.busy = false;
+              modal.busyMode = null;
+              modal.error = t("smart.pollFailed", { error: errMsg });
+              if (err?.code === "UNAUTHORIZED" || err?.code === "CODEXHOST_UNAVAILABLE") {
+                void actions.refreshSmartSessionInfo();
+              }
+              render();
+              return;
+            }
+            scheduleNextPoll();
           }
         };
 
-        state.smartSessionPollTimer = setInterval(() => {
-          void pollOnce();
-        }, 1200);
+        scheduleNextPoll();
       } catch (err) {
         if (state.modal === modal) {
           modal.busy = false;
@@ -548,6 +581,10 @@ export async function mount(root, api) {
               target.env = { ...(target.env || {}), [ph.fieldKey]: val };
             } else if (ph.fieldGroup === "headers") {
               target.headers = { ...(target.headers || {}), [ph.fieldKey]: val };
+            } else if (ph.fieldGroup === "arg" && Array.isArray(target.args) && Number.isInteger(ph.argIndex)) {
+              if (ph.argIndex >= 0 && ph.argIndex < target.args.length) {
+                target.args[ph.argIndex] = `${ph.argPrefix || ""}${val}`;
+              }
             }
           } else if (ph.targetType === "api" && apis[ph.targetIndex]) {
             const target = apis[ph.targetIndex];
@@ -1050,11 +1087,13 @@ export async function mount(root, api) {
   };
 
   function render() {
-    // Preserve search input focus/caret across re-renders
+    // Preserve input/textarea focus, caret, and modal scroll across re-renders
     const active = root.activeElement || document.activeElement;
     const preserveKey = active?.dataset?.preserveFocus || null;
     const selStart = preserveKey ? active.selectionStart : null;
     const selEnd = preserveKey ? active.selectionEnd : null;
+    const prevModalBody = rootEl.querySelector(".mg-modal-body");
+    const prevModalScrollTop = prevModalBody ? prevModalBody.scrollTop : null;
 
     rootEl.className = `mg-root ${state.colorScheme === "dark" ? "is-dark" : ""}`;
     rootEl.lang = state.locale;
@@ -1234,8 +1273,15 @@ export async function mount(root, api) {
 
     rootEl.replaceChildren(...children);
 
+    if (prevModalScrollTop !== null) {
+      const nextModalBody = rootEl.querySelector(".mg-modal-body");
+      if (nextModalBody) nextModalBody.scrollTop = prevModalScrollTop;
+    }
+
     if (preserveKey) {
-      const target = rootEl.querySelector(`[data-preserve-focus="${preserveKey}"]`);
+      const target = [...rootEl.querySelectorAll("[data-preserve-focus]")].find(
+        (node) => node.dataset.preserveFocus === preserveKey,
+      );
       if (target && typeof target.focus === "function") {
         target.focus();
         if (selStart !== null && selEnd !== null && typeof target.setSelectionRange === "function") {
@@ -1245,9 +1291,9 @@ export async function mount(root, api) {
     }
   }
 
-  // Keyboard shortcut: Escape closes open modal
+  // Keyboard shortcut: Escape closes open modal (ignoring IME composition)
   const onKeyDown = (e) => {
-    if (e.key === "Escape" && state.modal) {
+    if (e.key === "Escape" && !e.isComposing && state.modal) {
       e.preventDefault();
       actions.closeModal();
     }

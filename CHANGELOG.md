@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1 - 2026-12-06
+
+- **Quality & Reliability Hardening**:
+  - Added a 15-second TTL cache and in-flight coalescing for CodexHost session discovery in `overview` reads so routine CRUD actions are never blocked by host listener latency, while Smart Import opening and Re-detect still force-refresh live harnesses.
+  - Replaced naive `{...}` slicing with a string/escape-aware balanced JSON object scanner so prose path placeholders like `/v1/orders/{orderId}` before the JSON payload never break parsing.
+  - Added strict `http(s)://` validation for extracted remote MCPs, smart inline `stdio` command/args splitting (`npx -y ...`), and `stdio` CLI arg placeholder detection & fill-back.
+  - Replaced `setInterval` polling with non-reentrant chained `setTimeout` + bounded consecutive error cutoff and terminal error short-circuiting so the UI never hangs indefinitely if a session or host exits.
+  - Hardened backend `poll()` against `cancel()` races, enforced a 10-minute session timeout, switched parser isolation workspace to per-instance `0700` `mkdtemp` with automatic cleanup on `dispose()`, bounded HTTP doc fetch streams to 512 KiB while rejecting binary MIME types, preserved modal input focus & scroll across re-renders (plus IME-safe `Escape`), and unified backend `PLUGIN_VERSION` from `manifest.json`.
+
 ## 0.3.0 - 2026-12-06
 
 - **Zero-Config CodexHost Session Parsing for Smart Import**: Removed the redundant custom OpenAI-compatible AI gateway settings (Base URL / API Key / Model) from both Settings and Smart Import. The plugin now automatically discovers the running CodexHost local session bridge (`cli-credentials.json`), lists available CodexHost Harnesses, and lets users click **Parse with CodexHost Session** directly to dispatch a read-only parsing session with live progress, thread link copy, cancellation, and automatic candidate + secret placeholder fill-back.
