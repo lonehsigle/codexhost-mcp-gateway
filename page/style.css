@@ -178,6 +178,10 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: 6px;
   border: 1px solid var(--mg-border);

@@ -109,13 +109,61 @@ function textToolResult(value, isError = false) {
   };
 }
 
-function safeArgsPreview(args) {
+const SENSITIVE_KEY_RE = /(?:pass(?:word)?|token|secret|api[-_]?key|authorization|cookie|credential|private[-_]?key)/i;
+
+function redactSensitiveValue(val, depth = 0) {
+  if (depth > 4 || val === null || val === undefined) return val;
+  if (Array.isArray(val)) return val.slice(0, 20).map((item) => redactSensitiveValue(item, depth + 1));
+  if (typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (SENSITIVE_KEY_RE.test(k)) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = redactSensitiveValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+export function safeArgsPreview(args) {
   try {
-    const raw = JSON.stringify(args ?? {});
+    const raw = JSON.stringify(redactSensitiveValue(args ?? {}));
     return raw.length > 240 ? `${raw.slice(0, 240)}...` : raw;
   } catch {
     return "{}";
   }
+}
+
+function resolveAllowedCorsOrigin(req) {
+  const origin = String(req?.headers?.origin ?? "").trim();
+  if (!origin) return null;
+  if (origin === "app://-") return origin;
+  try {
+    const u = new URL(origin);
+    if (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]")
+    ) {
+      return origin;
+    }
+  } catch {
+    // Untrusted origin
+  }
+  return null;
+}
+
+function buildCorsHeaders(req) {
+  const allowed = resolveAllowedCorsOrigin(req);
+  if (!allowed) return {};
+  return {
+    "Access-Control-Allow-Origin": allowed,
+    Vary: "Origin",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  };
 }
 
 function timingSafeTokenMatch(expected, actual) {
@@ -182,7 +230,18 @@ export class LocalMcpGatewayServer {
     }
 
     const server = http.createServer((req, res) => {
-      void this.#handleHttpRequest(req, res);
+      void this.#handleHttpRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          this.#sendJson(
+            req,
+            res,
+            500,
+            jsonRpcError(null, -32603, err instanceof Error ? err.message : "Internal gateway error"),
+          );
+        } else {
+          res.end();
+        }
+      });
     });
     server.on("connection", (socket) => {
       this.sockets.add(socket);
@@ -252,14 +311,12 @@ export class LocalMcpGatewayServer {
     };
   }
 
-  #sendJson(res, statusCode, payload, extraHeaders = {}) {
+  #sendJson(req, res, statusCode, payload, extraHeaders = {}) {
     const body = JSON.stringify(payload);
     res.writeHead(statusCode, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
-      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      ...buildCorsHeaders(req),
       ...extraHeaders,
     });
     res.end(body);
@@ -279,22 +336,24 @@ export class LocalMcpGatewayServer {
   }
 
   async #handleHttpRequest(req, res) {
-    const parsedUrl = new URL(req.url || "/", `http://${this.status.host}:${this.status.port}`);
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || "/", `http://${this.status.host}:${this.status.port}`);
+    } catch {
+      this.#sendJson(req, res, 400, jsonRpcError(null, -32600, "Malformed request URL"));
+      return;
+    }
     const pathname = parsedUrl.pathname.replace(/\/+$/, "") || "/";
 
     if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
-        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      });
+      res.writeHead(204, buildCorsHeaders(req));
       res.end();
       return;
     }
 
     if (pathname === "/health" && req.method === "GET") {
       const catalog = buildCatalogSnapshot(this.getState());
-      this.#sendJson(res, 200, {
+      this.#sendJson(req, res, 200, {
         ok: true,
         name: SERVER_INFO.name,
         version: SERVER_INFO.version,
@@ -310,18 +369,24 @@ export class LocalMcpGatewayServer {
     if (pathname === "/mcp") {
       categorySlug = null;
     } else if (pathname.startsWith("/mcp/c/")) {
-      categorySlug = decodeURIComponent(pathname.slice("/mcp/c/".length)).trim();
+      try {
+        categorySlug = decodeURIComponent(pathname.slice("/mcp/c/".length)).trim();
+      } catch {
+        this.#sendJson(req, res, 400, jsonRpcError(null, -32600, "Malformed category slug encoding"));
+        return;
+      }
       if (!categorySlug) {
-        this.#sendJson(res, 404, jsonRpcError(null, -32004, "Category slug is required"));
+        this.#sendJson(req, res, 404, jsonRpcError(null, -32004, "Category slug is required"));
         return;
       }
     } else {
-      this.#sendJson(res, 404, { error: "Not Found. Use /mcp or /mcp/c/<category-slug>" });
+      this.#sendJson(req, res, 404, { error: "Not Found. Use /mcp or /mcp/c/<category-slug>" });
       return;
     }
 
     if (!this.#checkAuth(req, parsedUrl)) {
       this.#sendJson(
+        req,
         res,
         401,
         jsonRpcError(null, -32001, "Unauthorized: invalid or missing Bearer token"),
@@ -331,18 +396,18 @@ export class LocalMcpGatewayServer {
     }
 
     if (req.method === "DELETE") {
-      res.writeHead(204, { "Access-Control-Allow-Origin": "*" });
+      res.writeHead(204, buildCorsHeaders(req));
       res.end();
       return;
     }
 
     if (req.method === "GET") {
-      this.#sendJson(res, 405, jsonRpcError(null, -32000, "Use HTTP POST for JSON-RPC MCP requests"));
+      this.#sendJson(req, res, 405, jsonRpcError(null, -32000, "Use HTTP POST for JSON-RPC MCP requests"));
       return;
     }
 
     if (req.method !== "POST") {
-      this.#sendJson(res, 405, jsonRpcError(null, -32000, "Method Not Allowed"));
+      this.#sendJson(req, res, 405, jsonRpcError(null, -32000, "Method Not Allowed"));
       return;
     }
 
@@ -350,7 +415,7 @@ export class LocalMcpGatewayServer {
     try {
       rawBody = await readRequestBody(req);
     } catch (err) {
-      this.#sendJson(res, 413, jsonRpcError(null, -32000, err instanceof Error ? err.message : String(err)));
+      this.#sendJson(req, res, 413, jsonRpcError(null, -32000, err instanceof Error ? err.message : String(err)));
       return;
     }
 
@@ -358,7 +423,7 @@ export class LocalMcpGatewayServer {
     try {
       parsed = JSON.parse(rawBody);
     } catch {
-      this.#sendJson(res, 400, jsonRpcError(null, -32700, "Parse error: invalid JSON"));
+      this.#sendJson(req, res, 400, jsonRpcError(null, -32700, "Parse error: invalid JSON"));
       return;
     }
 
@@ -372,26 +437,26 @@ export class LocalMcpGatewayServer {
       }
       if (responses.length === 0) {
         res.writeHead(202, {
-          "Access-Control-Allow-Origin": "*",
+          ...buildCorsHeaders(req),
           "mcp-session-id": sessionId,
         });
         res.end();
         return;
       }
-      this.#sendJson(res, 200, responses, { "mcp-session-id": sessionId });
+      this.#sendJson(req, res, 200, responses, { "mcp-session-id": sessionId });
       return;
     }
 
     const response = await this.#handleRpcMessage(parsed, categorySlug);
     if (response === null) {
       res.writeHead(202, {
-        "Access-Control-Allow-Origin": "*",
+        ...buildCorsHeaders(req),
         "mcp-session-id": sessionId,
       });
       res.end();
       return;
     }
-    this.#sendJson(res, 200, response, { "mcp-session-id": sessionId });
+    this.#sendJson(req, res, 200, response, { "mcp-session-id": sessionId });
   }
 
   async #handleRpcMessage(msg, categorySlug) {

@@ -20,8 +20,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { patchCodexToml } from "../backend/ai-targets.mjs";
 import { readCliCredentialsFile } from "../backend/codexhost-session.mjs";
+import { safeArgsPreview } from "../backend/gateway-server.mjs";
 import { createGatewayController } from "../backend/index.mjs";
 import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../backend/smart-import.mjs";
+import { applyJsonBodyTemplate } from "../backend/upstream-api.mjs";
 import { PLUGIN_VERSION } from "../backend/version.mjs";
 import { parseCurlCommand, parseMcpServersJson, parseOpenApiSpec } from "../shared/models.mjs";
 
@@ -1141,6 +1143,112 @@ test("OAuth 2.1 browser flow: 401 discovery, DCR + PKCE S256 token exchange, too
   } finally {
     await controller.dispose();
     await new Promise((r) => oauthServer.close(r));
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("security & protocol hardening: loopback-only CORS, malformed URL guard, log redaction, JSON body escaping, JSONC string safety, and upstream auth reset", async () => {
+  // 1. Sensitive log redaction
+  const redacted = JSON.parse(
+    safeArgsPreview({
+      query: "codexhost",
+      apiKey: "sk-live-secret",
+      nested: { password: "p@ss", authorization: "Bearer xyz", keep: 42 },
+    }),
+  );
+  assert.equal(redacted.query, "codexhost");
+  assert.equal(redacted.apiKey, "[REDACTED]");
+  assert.equal(redacted.nested.password, "[REDACTED]");
+  assert.equal(redacted.nested.authorization, "[REDACTED]");
+  assert.equal(redacted.nested.keep, 42);
+
+  // 2. JSON body template safe escaping (quotes & newlines inside string literals)
+  const renderedJson = applyJsonBodyTemplate('{"msg": "{text}", "count": {count}, "tags": {tags}}', {
+    text: 'Line 1 "quoted"\nLine 2',
+    count: 7,
+    tags: ["a", "b"],
+  });
+  const reparsed = JSON.parse(renderedJson);
+  assert.equal(reparsed.msg, 'Line 1 "quoted"\nLine 2');
+  assert.equal(reparsed.count, 7);
+  assert.deepEqual(reparsed.tags, ["a", "b"]);
+
+  // 3. Live gateway CORS isolation + malformed category percent-encoding + JSONC string preservation + auth reset
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-sec-test-"));
+  const controller = createGatewayController({ dataDir: path.join(tmpBase, "data"), home: tmpBase, codexHostEnv: {} });
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.port = 0;
+    await controller.store.saveState();
+    await controller.gatewayServer.start();
+
+    const ov = await controller.buildOverview();
+    const endpoint = ov.gateway.status.endpointUrl;
+    const token = ov.gateway.token;
+
+    // Cross-site evil Origin must NOT receive Access-Control-Allow-Origin
+    const evilCors = await fetch(endpoint, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    });
+    assert.equal(evilCors.status, 204);
+    assert.equal(evilCors.headers.get("access-control-allow-origin"), null);
+
+    // Localhost loopback Origin is allowed
+    const localCors = await fetch(endpoint, {
+      method: "OPTIONS",
+      headers: { Origin: "http://127.0.0.1:3000" },
+    });
+    assert.equal(localCors.status, 204);
+    assert.equal(localCors.headers.get("access-control-allow-origin"), "http://127.0.0.1:3000");
+
+    // Malformed percent-encoding in /mcp/c/<slug> returns clean 400 instead of unhandled rejection
+    const badSlugRes = await fetch(`${endpoint}/c/%E0%A4%A`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(badSlugRes.status, 400);
+
+    // JSONC sync preserves literal `, }` inside string values while stripping real trailing commas
+    const jsoncPath = path.join(tmpBase, "jsonc-target.json");
+    await writeFile(
+      jsoncPath,
+      `{\n  // user comment\n  "pattern": "keep, } and , ] literally",\n  "mcpServers": {\n    "keep": { "url": "https://keep.example/mcp", },\n  },\n}\n`,
+      "utf8",
+    );
+    const { target } = await controller.saveCustomTarget({
+      name: "JSONC Client",
+      path: jsoncPath,
+      format: "json-mcp-servers",
+      serverName: "mcp-gateway",
+    });
+    await controller.syncTarget({ targetId: target.id });
+    const syncedDoc = JSON.parse(await readFile(jsoncPath, "utf8"));
+    assert.equal(syncedDoc.pattern, "keep, } and , ] literally");
+    assert.equal(syncedDoc.mcpServers["mcp-gateway"].url, endpoint);
+
+    // Editing upstream URL clears stale authRequired & lastProbeError
+    const { upstream } = await controller.saveUpstream({
+      name: "auth_reset_mcp",
+      transport: "http",
+      url: "https://old.example/mcp",
+    });
+    const live = controller.store.state.upstreams.find((u) => u.id === upstream.id);
+    live.authRequired = true;
+    live.lastProbeError = "HTTP 401";
+    await controller.store.saveState();
+
+    const { upstream: updated } = await controller.saveUpstream({
+      id: upstream.id,
+      name: "auth_reset_mcp",
+      transport: "http",
+      url: "https://new.example/mcp",
+    });
+    assert.equal(updated.authRequired, false);
+    assert.equal(updated.lastProbeError, null);
+  } finally {
+    await controller.dispose();
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

@@ -6,9 +6,15 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
+  let deferredValue;
+  const hasDeferredValue = tag === "select" && attrs && typeof attrs === "object" && "value" in attrs;
   if (attrs && typeof attrs === "object") {
     for (const [key, val] of Object.entries(attrs)) {
       if (val === undefined || val === null || val === false) continue;
+      if (hasDeferredValue && key === "value") {
+        deferredValue = val;
+        continue;
+      }
       if (key === "className") {
         node.className = String(val);
       } else if (key === "style" && typeof val === "object") {
@@ -45,6 +51,9 @@ export function el(tag, attrs = {}, ...children) {
     node.appendChild(child);
   };
   for (const child of children) appendChild(child);
+  if (hasDeferredValue && deferredValue !== undefined && deferredValue !== null) {
+    node.value = String(deferredValue);
+  }
   return node;
 }
 

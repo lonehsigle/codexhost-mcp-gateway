@@ -353,54 +353,56 @@ export class OAuthManager {
     let resolvedClientSecret = String(clientSecret || "").trim() || saved.clientSecret || "";
 
     if (!resolvedClientId) {
-      if (!meta.registrationEndpoint) {
-        callbackServer.close();
-        throw new OAuthError(
-          "DCR_UNSUPPORTED",
-          "Authorization server does not support Dynamic Client Registration (RFC 7591). Please provide a Client ID and fixed callback port.",
-          {
-            issuer: meta.issuer,
-            suggestedCallbackPort: 43980,
-            suggestedRedirectUri: "http://127.0.0.1:43980/oauth/callback",
-          },
-        );
-      }
+      try {
+        if (!meta.registrationEndpoint) {
+          throw new OAuthError(
+            "DCR_UNSUPPORTED",
+            "Authorization server does not support Dynamic Client Registration (RFC 7591). Please provide a Client ID and fixed callback port.",
+            {
+              issuer: meta.issuer,
+              suggestedCallbackPort: 43980,
+              suggestedRedirectUri: "http://127.0.0.1:43980/oauth/callback",
+            },
+          );
+        }
 
-      const dcrRes = await fetch(meta.registrationEndpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          client_name: "CodexHost MCP Unified Gateway",
-          redirect_uris: [redirectUri],
-          grant_types: ["authorization_code", "refresh_token"],
-          response_types: ["code"],
-          token_endpoint_auth_method: "none",
-        }),
-        signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
-      });
+        const dcrRes = await fetch(meta.registrationEndpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            client_name: "CodexHost MCP Unified Gateway",
+            redirect_uris: [redirectUri],
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+            token_endpoint_auth_method: "none",
+          }),
+          signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+        });
 
-      if (!dcrRes.ok) {
-        const body = await dcrRes.text().catch(() => "");
-        callbackServer.close();
-        throw new OAuthError(
-          "DCR_UNSUPPORTED",
-          `Dynamic Client Registration failed (HTTP ${dcrRes.status}). Provide a Client ID manually if this provider requires pre-registered apps. ${body.slice(0, 160)}`,
-          {
-            issuer: meta.issuer,
-            suggestedCallbackPort: 43980,
-            suggestedRedirectUri: "http://127.0.0.1:43980/oauth/callback",
-          },
-        );
-      }
+        if (!dcrRes.ok) {
+          const body = await dcrRes.text().catch(() => "");
+          throw new OAuthError(
+            "DCR_UNSUPPORTED",
+            `Dynamic Client Registration failed (HTTP ${dcrRes.status}). Provide a Client ID manually if this provider requires pre-registered apps. ${body.slice(0, 160)}`,
+            {
+              issuer: meta.issuer,
+              suggestedCallbackPort: 43980,
+              suggestedRedirectUri: "http://127.0.0.1:43980/oauth/callback",
+            },
+          );
+        }
 
-      const dcrData = await dcrRes.json();
-      if (!dcrData?.client_id) {
-        callbackServer.close();
-        throw new OAuthError("DCR_UNSUPPORTED", "DCR response missing client_id");
-      }
-      resolvedClientId = String(dcrData.client_id);
-      if (typeof dcrData.client_secret === "string" && dcrData.client_secret) {
-        resolvedClientSecret = dcrData.client_secret;
+        const dcrData = await dcrRes.json();
+        if (!dcrData?.client_id) {
+          throw new OAuthError("DCR_UNSUPPORTED", "DCR response missing client_id");
+        }
+        resolvedClientId = String(dcrData.client_id);
+        if (typeof dcrData.client_secret === "string" && dcrData.client_secret) {
+          resolvedClientSecret = dcrData.client_secret;
+        }
+      } catch (err) {
+        this.#closeSessionServer(session);
+        throw err;
       }
     }
 
@@ -429,6 +431,7 @@ export class OAuthManager {
     }, SESSION_TTL_MS);
     session.timer.unref?.();
 
+    this.#pruneFinishedSessions();
     this.sessions.set(sessionId, session);
     return {
       sessionId,
@@ -561,6 +564,15 @@ export class OAuthManager {
     }
   }
 
+  #pruneFinishedSessions() {
+    const cutoff = Date.now() - SESSION_TTL_MS * 2;
+    for (const [sid, sess] of this.sessions.entries()) {
+      if (sess.state !== "pending" && sess.createdAt < cutoff) {
+        this.sessions.delete(sid);
+      }
+    }
+  }
+
   #closeSessionServer(session) {
     if (session.timer) {
       clearTimeout(session.timer);
@@ -571,6 +583,7 @@ export class OAuthManager {
       session.server = null;
       try {
         srv.close();
+        srv.closeAllConnections?.();
       } catch {
         // Ignore
       }

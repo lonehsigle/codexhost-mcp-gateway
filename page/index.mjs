@@ -66,7 +66,7 @@ export async function mount(root, api) {
 
   const stopOAuthPolling = () => {
     if (state.oauthPollTimer) {
-      clearInterval(state.oauthPollTimer);
+      clearTimeout(state.oauthPollTimer);
       state.oauthPollTimer = null;
     }
   };
@@ -663,13 +663,25 @@ export async function mount(root, api) {
         }
 
         stopOAuthPolling();
-        state.oauthPollTimer = setInterval(async () => {
+        let oauthConsecutiveErrors = 0;
+        const scheduleOAuthPoll = () => {
+          stopOAuthPolling();
+          state.oauthPollTimer = setTimeout(() => {
+            void pollOAuthOnce();
+          }, 1200);
+        };
+        const pollOAuthOnce = async () => {
           if (!state.modal || state.modal.type !== "oauth" || state.modal.sessionId !== res.sessionId) {
             stopOAuthPolling();
             return;
           }
           try {
             const st = await invoke("oauth/status", { sessionId: res.sessionId });
+            oauthConsecutiveErrors = 0;
+            if (!state.modal || state.modal.type !== "oauth" || state.modal.sessionId !== res.sessionId) {
+              stopOAuthPolling();
+              return;
+            }
             if (st.state === "authorized") {
               stopOAuthPolling();
               const uid = modal.upstream.id;
@@ -677,16 +689,27 @@ export async function mount(root, api) {
               toast(t("toast.oauthAuthorized"));
               await refresh();
               void actions.probeUpstream(uid);
-            } else if (st.state === "error" || st.state === "expired") {
+            } else if (st.state === "error" || st.state === "expired" || st.found === false) {
               stopOAuthPolling();
               modal.error = st.error || "Authorization failed";
               modal.step = "manual-client";
               render();
+            } else {
+              scheduleOAuthPoll();
             }
-          } catch {
-            // Keep polling briefly on transient IPC hiccup
+          } catch (err) {
+            oauthConsecutiveErrors += 1;
+            if (oauthConsecutiveErrors >= 3) {
+              stopOAuthPolling();
+              modal.error = err instanceof Error ? err.message : String(err);
+              modal.step = "manual-client";
+              render();
+              return;
+            }
+            scheduleOAuthPoll();
           }
-        }, 1200);
+        };
+        scheduleOAuthPoll();
       } catch (err) {
         modal.busy = false;
         modal.error = err instanceof Error ? err.message : String(err);
@@ -1087,8 +1110,12 @@ export async function mount(root, api) {
   };
 
   function render() {
-    // Preserve input/textarea focus, caret, and modal scroll across re-renders
-    const active = root.activeElement || document.activeElement;
+    // Preserve input/textarea focus, caret, and modal scroll across re-renders (Shadow DOM safe)
+    const rootNode = typeof root.getRootNode === "function" ? root.getRootNode() : null;
+    const active =
+      (rootNode && "activeElement" in rootNode ? rootNode.activeElement : null) ||
+      root.activeElement ||
+      document.activeElement;
     const preserveKey = active?.dataset?.preserveFocus || null;
     const selStart = preserveKey ? active.selectionStart : null;
     const selEnd = preserveKey ? active.selectionEnd : null;

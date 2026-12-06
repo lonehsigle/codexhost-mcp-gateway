@@ -141,7 +141,35 @@ function stripJsonc(text) {
     }
     out += ch;
   }
-  return out.replace(/,\s*([}\]])/g, "$1");
+
+  // Remove trailing commas ONLY outside JSON string literals
+  let cleaned = "";
+  inString = false;
+  escape = false;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+    if (inString) {
+      cleaned += ch;
+      if (escape) escape = false;
+      else if (ch === "\\") escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j += 1;
+      if (out[j] === "}" || out[j] === "]") {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+  return cleaned;
 }
 
 async function fileExists(filePath) {
@@ -392,6 +420,6 @@ export async function syncGatewayToTarget({
     nextText = `${JSON.stringify(parsed, null, 2)}\n`;
   }
 
-  await atomicWriteText(target.path, nextText);
+  await atomicWriteText(target.path, nextText, exists ? undefined : 0o600);
   return { targetId: target.id, targetPath: target.path, serverName: safeName, removed: remove };
 }

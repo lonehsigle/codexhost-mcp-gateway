@@ -9,12 +9,111 @@ import { extractPathParams } from "../shared/models.mjs";
 
 const DEFAULT_API_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_CHARS = 120_000;
+const MAX_RESPONSE_BYTES = 512 * 1024;
 
 function applyTemplate(template, args) {
   return String(template).replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_, key) => {
     const val = args[key];
     return val === undefined || val === null ? "" : String(val);
   });
+}
+
+/**
+ * Interpolates a JSON body template safely:
+ * - Inside JSON string literals (`"q": "{query}"`), values are JSON-string-escaped so quotes/newlines never corrupt JSON.
+ * - Outside string literals (`"count": {count}`), values are serialized via JSON.stringify (primitives/objects/arrays).
+ */
+export function applyJsonBodyTemplate(template, args) {
+  const src = String(template ?? "");
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "{") {
+        const m = src.slice(i).match(/^\{([a-zA-Z0-9_.-]+)\}/);
+        if (m) {
+          const val = args[m[1]];
+          const rawStr = val === undefined || val === null ? "" : typeof val === "object" ? JSON.stringify(val) : String(val);
+          out += JSON.stringify(rawStr).slice(1, -1);
+          i += m[0].length - 1;
+          continue;
+        }
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "{") {
+      const m = src.slice(i).match(/^\{([a-zA-Z0-9_.-]+)\}/);
+      if (m) {
+        const val = args[m[1]];
+        out += val === undefined ? "null" : JSON.stringify(val);
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+async function readBoundedApiText(res) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const full = await res.text();
+    return { text: full.slice(0, MAX_RESPONSE_CHARS), truncated: full.length > MAX_RESPONSE_CHARS };
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  let byteTruncated = false;
+  try {
+    while (totalBytes < MAX_RESPONSE_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = MAX_RESPONSE_BYTES - totalBytes;
+      if (value.byteLength > remaining) {
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
+        totalBytes = MAX_RESPONSE_BYTES;
+        byteTruncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const decoded = Buffer.concat(chunks, totalBytes).toString("utf8");
+  const charTruncated = decoded.length > MAX_RESPONSE_CHARS;
+  return {
+    text: charTruncated ? decoded.slice(0, MAX_RESPONSE_CHARS) : decoded,
+    truncated: byteTruncated || charTruncated,
+  };
 }
 
 export async function executeCustomApi(apiDef, rawArgs = {}) {
@@ -92,9 +191,10 @@ export async function executeCustomApi(apiDef, rawArgs = {}) {
     }
     const template = typeof apiDef.bodyTemplate === "string" ? apiDef.bodyTemplate.trim() : "";
     if (template) {
-      body = applyTemplate(template, args);
+      const looksLikeJson = template.startsWith("{") || template.startsWith("[");
+      body = looksLikeJson ? applyJsonBodyTemplate(template, args) : applyTemplate(template, args);
       if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
-        headers["Content-Type"] = "application/json";
+        headers["Content-Type"] = looksLikeJson ? "application/json" : "text/plain; charset=utf-8";
       }
     } else if (Object.keys(remaining).length > 0) {
       body = JSON.stringify(remaining);
@@ -113,9 +213,8 @@ export async function executeCustomApi(apiDef, rawArgs = {}) {
   });
   const durationMs = Date.now() - startedAt;
 
-  const rawText = await res.text();
-  const truncated = rawText.length > MAX_RESPONSE_CHARS;
-  let formattedBody = truncated ? `${rawText.slice(0, MAX_RESPONSE_CHARS)}\n...[truncated]` : rawText;
+  const { text: rawText, truncated } = await readBoundedApiText(res);
+  let formattedBody = truncated ? `${rawText}\n...[truncated]` : rawText;
 
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
   if (!truncated && (contentType.includes("application/json") || /^[\s]*[{[]/.test(rawText))) {

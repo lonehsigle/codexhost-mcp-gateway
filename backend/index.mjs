@@ -22,7 +22,7 @@ import {
 } from "../shared/models.mjs";
 import { inspectAiTargets, listAllTargets, syncGatewayToTarget } from "./ai-targets.mjs";
 import { SmartImportSessionManager } from "./codexhost-session.mjs";
-import { LocalMcpGatewayServer } from "./gateway-server.mjs";
+import { LocalMcpGatewayServer, safeArgsPreview } from "./gateway-server.mjs";
 import { OAuthManager } from "./oauth.mjs";
 import { extractFromDocumentLocal, fetchDocumentContent } from "./smart-import.mjs";
 import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
@@ -219,6 +219,19 @@ export function createGatewayController({
           ? params.categoryId
           : null;
 
+      const nextArgs = transport === "stdio" && Array.isArray(params.args) ? params.args.map(String) : [];
+      const nextEnv = transport === "stdio" ? cleanStringRecord(params.env) : {};
+      const nextUrl = transport !== "stdio" ? url : "";
+      const nextHeaders = transport !== "stdio" ? cleanStringRecord(params.headers) : {};
+      const connectionChanged =
+        Boolean(existing) &&
+        (existing.transport !== transport ||
+          existing.command !== (transport === "stdio" ? command : "") ||
+          existing.url !== nextUrl ||
+          JSON.stringify(existing.args || []) !== JSON.stringify(nextArgs) ||
+          JSON.stringify(existing.env || {}) !== JSON.stringify(nextEnv) ||
+          JSON.stringify(existing.headers || {}) !== JSON.stringify(nextHeaders));
+
       const record = {
         id: existing?.id || generateId("mcp"),
         name,
@@ -226,16 +239,18 @@ export function createGatewayController({
         categoryId,
         transport,
         command: transport === "stdio" ? command : "",
-        args: transport === "stdio" && Array.isArray(params.args) ? params.args.map(String) : [],
+        args: nextArgs,
         cwd: transport === "stdio" ? String(params.cwd ?? "").trim() : "",
-        env: transport === "stdio" ? cleanStringRecord(params.env) : {},
-        url: transport !== "stdio" ? url : "",
-        headers: transport !== "stdio" ? cleanStringRecord(params.headers) : {},
+        env: nextEnv,
+        url: nextUrl,
+        headers: nextHeaders,
         timeoutMs: Math.min(Math.max(Number(params.timeoutMs) || 20_000, 1000), 120_000),
         enabled: params.enabled !== false,
         discoveredTools: existing?.discoveredTools || [],
         lastProbedAt: existing?.lastProbedAt || null,
-        lastProbeError: existing?.lastProbeError || null,
+        lastProbeError: connectionChanged ? null : existing?.lastProbeError || null,
+        authRequired: connectionChanged ? false : Boolean(existing?.authRequired),
+        lastWwwAuthenticate: connectionChanged ? "" : existing?.lastWwwAuthenticate || "",
         createdAt: existing?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -538,7 +553,7 @@ export function createGatewayController({
         sourceType: tool.sourceType,
         sourceName: tool.sourceName,
         categorySlug: tool.categorySlug,
-        argsPreview: JSON.stringify(args ?? {}).slice(0, 240),
+        argsPreview: safeArgsPreview(args),
         ok: !result?.isError,
         durationMs,
         error: result?.isError ? String(result?.content?.[0]?.text || "").slice(0, 200) : null,
@@ -554,7 +569,7 @@ export function createGatewayController({
         sourceType: tool.sourceType,
         sourceName: tool.sourceName,
         categorySlug: tool.categorySlug,
-        argsPreview: JSON.stringify(args ?? {}).slice(0, 240),
+        argsPreview: safeArgsPreview(args),
         ok: false,
         durationMs,
         error: errMsg.slice(0, 300),
