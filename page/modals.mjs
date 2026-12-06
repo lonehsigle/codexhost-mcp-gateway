@@ -12,6 +12,7 @@
 import {
   AUTH_TYPES,
   buildClientSnippets,
+  buildGatewayBaseUrl,
   CATEGORY_COLORS,
   formatKeyValueLines,
   HTTP_METHODS,
@@ -27,7 +28,7 @@ import { codeEditor, copyToClipboard, el, formatShortTime, pathText, svgIcon } f
 function categoryOptions(categories, t, includeInherit = false) {
   const opts = [];
   if (includeInherit) {
-    opts.push({ value: "__inherit__", label: `(${t("catalog.allCategories")} / Inherit)` });
+    opts.push({ value: "__inherit__", label: t("field.categoryInherit") });
   }
   opts.push({ value: "", label: t("catalog.uncategorized") });
   for (const cat of categories) {
@@ -36,11 +37,11 @@ function categoryOptions(categories, t, includeInherit = false) {
   return opts;
 }
 
-function makeSelect(options, selected, onChange) {
+function makeSelect(options, selected, onChange, disabled = false) {
   const targetVal = String(selected ?? "");
   const select = el(
     "select",
-    { className: "mg-select mg-select-full", onChange: (e) => onChange(e.target.value) },
+    { className: "mg-select mg-select-full", disabled: Boolean(disabled), onChange: (e) => onChange(e.target.value) },
     options.map((opt) =>
       el("option", { value: opt.value, selected: String(opt.value) === targetVal }, opt.label),
     ),
@@ -85,7 +86,7 @@ export function renderModal({ state, t, actions }) {
 
   const categories = state.overview?.categories || [];
 
-  // ---------- Confirm Delete ----------
+  // ---------- Confirm Action ----------
   if (modal.type === "confirm") {
     box.append(
       header(modal.title || t("action.confirm")),
@@ -98,13 +99,14 @@ export function renderModal({ state, t, actions }) {
           "button",
           {
             type: "button",
-            className: "mg-btn mg-btn-danger",
+            className: `mg-btn ${modal.confirmClass || "mg-btn-danger"}`,
             onClick: async () => {
-              await modal.onConfirm?.();
+              const fn = modal.onConfirm;
               close();
+              await fn?.();
             },
           },
-          t("action.delete"),
+          modal.confirmLabel || t("action.delete"),
         ),
       ),
     );
@@ -279,18 +281,6 @@ export function renderModal({ state, t, actions }) {
     if (mode === "search") {
       const isZh = String(state.locale ?? "").toLowerCase().startsWith("zh");
       const allPresets = Array.isArray(state.overview?.presets) ? state.overview.presets : [];
-      const q = String(modal.searchQuery ?? "").trim();
-      const ql = q.toLowerCase();
-      const filteredPresets = !ql
-        ? allPresets
-        : allPresets.filter((p) => {
-            const desc = `${p.description?.en || ""} ${p.description?.["zh-CN"] || ""}`;
-            const cmd = p.transport === "stdio" ? `${p.command || ""} ${(p.args || []).join(" ")}` : p.url || "";
-            return `${p.id} ${p.name} ${p.category || ""} ${desc} ${cmd}`.toLowerCase().includes(ql);
-          });
-
-      const remoteItems = Array.isArray(modal.registryItems) ? modal.registryItems : [];
-      const smartMatch = modal.registrySmartMatch || null;
       const hotQueries = ["context7", "playwright", "deepwiki", "github", "notion", "stripe", "postgres", "tavily"];
 
       const itemNeedsSecrets = (item) => {
@@ -787,7 +777,7 @@ export function renderModal({ state, t, actions }) {
               el("input", {
                 className: "mg-input mg-mono",
                 value: draft.command,
-                placeholder: "npx / node / uvx（支持直接粘贴整行命令自动拆解）",
+                placeholder: t("field.commandPlaceholder"),
                 onPaste: (e) => {
                   const pasted = e.clipboardData?.getData("text") || "";
                   const parsed = parseSingleLineStdioCommand(pasted);
@@ -1417,7 +1407,7 @@ export function renderModal({ state, t, actions }) {
     const cat = modal.categorySlug
       ? categories.find((c) => c.slug === modal.categorySlug) ?? null
       : null;
-    const baseUrl = status.endpointUrl || `http://${gw.host || "127.0.0.1"}:${gw.port || 4399}/mcp`;
+    const baseUrl = status.endpointUrl || buildGatewayBaseUrl(gw.host, gw.port);
     const endpointUrl = cat ? `${baseUrl}/c/${encodeURIComponent(cat.slug)}` : baseUrl;
     const snippets = buildClientSnippets({
       endpointUrl,
@@ -1575,6 +1565,7 @@ export function renderModal({ state, t, actions }) {
             (v) => {
               draft.format = v;
             },
+            Boolean(draft.builtin),
           ),
         ),
         el(
@@ -2043,7 +2034,12 @@ export function renderModal({ state, t, actions }) {
           : null,
       );
     } else if (modal.step === "manual-client") {
-      const fixedUri = `http://127.0.0.1:${modal.callbackPort || 43980}/oauth/callback`;
+      const formatFixedUri = (port) => `http://127.0.0.1:${port || 43980}/oauth/callback`;
+      const fixedUriInput = el("input", {
+        className: "mg-input mg-mono",
+        readOnly: true,
+        value: formatFixedUri(modal.callbackPort),
+      });
       body.append(
         el("div", { className: "mg-hint" }, t("oauth.dcrFallbackTitle")),
         el(
@@ -2053,14 +2049,14 @@ export function renderModal({ state, t, actions }) {
           el(
             "div",
             { style: { display: "flex", gap: "8px" } },
-            el("input", { className: "mg-input mg-mono", readOnly: true, value: fixedUri }),
+            fixedUriInput,
             el(
               "button",
               {
                 type: "button",
                 className: "mg-btn mg-btn-sm",
                 onClick: async () => {
-                  await copyToClipboard(fixedUri);
+                  await copyToClipboard(fixedUriInput.value);
                   actions.toast(t("action.copied"));
                 },
               },
@@ -2094,7 +2090,7 @@ export function renderModal({ state, t, actions }) {
               value: String(modal.callbackPort || 43980),
               onInput: (e) => {
                 modal.callbackPort = Number(e.target.value) || 43980;
-                actions.rerender();
+                fixedUriInput.value = formatFixedUri(modal.callbackPort);
               },
             }),
           ),
@@ -2452,10 +2448,12 @@ export function renderModal({ state, t, actions }) {
           {
             type: "button",
             className: "mg-btn mg-btn-primary",
-            onClick: async () => {
-              const id = modal.backupId;
-              actions.closeModal();
-              await actions.restoreBackup(id);
+            onClick: () => {
+              actions.confirmRestoreBackup({
+                id: modal.backupId,
+                targetName: modal.targetName,
+                targetPath: modal.targetPath,
+              });
             },
           },
           t("modal.backupRestoreNow"),

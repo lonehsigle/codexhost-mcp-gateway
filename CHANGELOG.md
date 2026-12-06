@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.5.1 - 2026-12-06
+
+- **运行期 `${ENV_VAR}` 真实展开与 OAuth 占位符兼容**：
+  - 上游 `stdio` MCP（`command`、`args`、`cwd`、`env`）、远程 `HTTP/SSE` MCP（`url`、`headers`）以及自定义 HTTP API（`url`、`headers`、`auth`）在运行期真正展开系统环境变量中的 `${ENV_VAR}`（不干扰 `${userHome}` 与 REST 路径模板 `{param}`），避免内置预设中的 `TAVILY_API_KEY: "${TAVILY_API_KEY}"` 或 `Bearer ${GITHUB_TOKEN}` 将真实环境变量覆盖为字面量。
+  - 远程 MCP 鉴权识别（`hasExplicitAuthHeader`）自动忽略未展开的 `${VAR}` / `<REDACTED>` 占位符，未配置环境变量时可顺畅交由 OAuth 2.1 浏览器授权接管。
+- **全链路安全加固与协议边界修复**：
+  - 新增纯 Node 有界 HTTP 响应流读取（`backend/http-utils.mjs`），为上游 HTTP MCP（4 MiB）、官方 MCP Registry（2 MiB）、OAuth 2.1 元数据/令牌接口（512 KiB）与 CodexHost 本地会话接口（4 MiB）统一加上响应体体积上限并及时释放未消费响应流；为 `stdio` 子进程标准输出缓冲增加 16 MiB 防护上限与 `stdin.write` 断管保护。
+  - 修复 IPv6 监听地址（如 `::1`）在本地网关与前端拼接 URL 时缺少方括号导致的请求解析失败；按 JSON-RPC 2.0 规范对空批量请求 `[]` 返回 `-32600 Invalid Request`，并对非对象数组 `arguments` 增加类型校验。
+  - 加固原子文件写入（`atomicWriteJson` / `atomicWriteText`）失败时自动清理 `.tmp` 临时文件；全面清洗 `bundle/import` 外部配置导入并过滤 `__proto__` / `constructor` / `prototype` 原型污染键，支持合并重映射 `toolOverrides` 与 `customTargets`，并统计提示含 `<REDACTED>` 的脱敏字段数量。
+  - 修复 Codex TOML 单引号表头 `[mcp_servers.'name']` 局部更新、Hermes YAML 同级注释保留与单行 `{ k: v }` 请求头解析，并移除 `backend/index.mjs` 内的重复函数声明。
+- **前端交互、CodexHost Web 侧边栏与移动端窄屏优化**：
+  - 修复「网关与存储」手动粘贴 JSON 到导入框后「导入配置」按钮未即时解锁的问题；修复「调试与日志」在选中工具被删除后未自动回退到可用首项的问题。
+  - 修复 CodexHost Web 左侧一级侧边栏深色模式在缺少 `--cx-page-*` 宿主变量时未回退深色底的问题，补全 `html[data-ds-dark-theme]` 监听与信号中止自动清理；加固全局快捷键（`/`、`N`、`R`、`Esc`）可见性与宿主焦点隔离，防止面板隐藏或焦点在宿主控件时误触发。
+  - 为备份快照恢复补充二次确认弹窗，修复 OAuth 回调端口输入框敲键失焦与内置目标格式下拉框状态，消除右侧抽屉滑入半透明透影，补齐剩余双语词条并加固 390px 移动窄屏防横向溢出。
+
 ## 0.5.0 - 2026-12-06
 
 - **「添加 MCP」内置搜索、22 款精选预设与官方 MCP Registry 在线检索**：

@@ -272,6 +272,17 @@ export function renderSettingsTab({ state, t, actions }) {
   );
 
   // Section 3: Full Bundle Export / Import
+  const importBtn = el(
+    "button",
+    {
+      type: "button",
+      className: "mg-btn mg-btn-primary",
+      disabled: !state.importBundleText.trim(),
+      onClick: () => actions.importBundle(),
+    },
+    t("action.importConfig"),
+  );
+
   const transferPanel = el(
     "section",
     { className: "mg-panel mg-stack" },
@@ -313,23 +324,11 @@ export function renderSettingsTab({ state, t, actions }) {
         value: state.importBundleText,
         onInput: (e) => {
           state.importBundleText = e.target.value;
+          importBtn.disabled = !state.importBundleText.trim();
         },
       }),
     ),
-    el(
-      "div",
-      { style: { display: "flex", justifyContent: "flex-end" } },
-      el(
-        "button",
-        {
-          type: "button",
-          className: "mg-btn mg-btn-primary",
-          disabled: !state.importBundleText.trim(),
-          onClick: () => actions.importBundle(),
-        },
-        t("action.importConfig"),
-      ),
-    ),
+    el("div", { style: { display: "flex", justifyContent: "flex-end" } }, importBtn),
   );
 
   return el("div", { className: "mg-stack" }, gatewayPanel, storagePanel, transferPanel);

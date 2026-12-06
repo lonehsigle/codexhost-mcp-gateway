@@ -14,9 +14,11 @@ import { constants as fsConstants } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { readBoundedText } from "./http-utils.mjs";
 import { fetchDocumentContent, parseAndNormalizeAiExtraction } from "./smart-import.mjs";
 
 const MAX_CREDENTIAL_BYTES = 4096;
+const MAX_CODEXHOST_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_DOC_CHARS_FOR_SESSION = 36_000;
 const HTTP_TIMEOUT_MS = 15_000;
 const INFO_CACHE_TTL_MS = 15_000;
@@ -218,7 +220,10 @@ async function postCodexHostJson(connection, route, body = {}, timeoutMs = HTTP_
     body: JSON.stringify(body ?? {}),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const text = await res.text();
+  const { text } = await readBoundedText(res, {
+    maxBytes: MAX_CODEXHOST_RESPONSE_BYTES,
+    throwOnOverflow: true,
+  });
   let parsed = null;
   try {
     parsed = text ? JSON.parse(text) : null;

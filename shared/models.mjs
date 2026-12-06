@@ -18,6 +18,23 @@ export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 
 export const AUTH_TYPES = ["none", "bearer", "apikey", "basic"];
 
+export const FORBIDDEN_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Format hostnames for URLs, wrapping bare IPv6 literals (e.g. `::1`) in brackets.
+ */
+export function formatHostForUrl(host) {
+  const clean = String(host ?? "127.0.0.1").trim() || "127.0.0.1";
+  if (clean.includes(":") && !clean.startsWith("[") && !clean.endsWith("]")) {
+    return `[${clean}]`;
+  }
+  return clean;
+}
+
+export function buildGatewayBaseUrl(host = "127.0.0.1", port = 4399) {
+  return `http://${formatHostForUrl(host)}:${port || 4399}/mcp`;
+}
+
 export function slugify(raw, fallback = "item") {
   const text = String(raw ?? "")
     .trim()
@@ -69,7 +86,7 @@ export function parseKeyValueLines(raw, separator = "=") {
     if (idx <= 0) continue;
     const key = trimmed.slice(0, idx).trim();
     const val = trimmed.slice(idx + 1).trim();
-    if (key) result[key] = val;
+    if (key && !FORBIDDEN_OBJ_KEYS.has(key)) result[key] = val;
   }
   return result;
 }
@@ -103,8 +120,11 @@ export function parseArgsInput(raw) {
 export function extractPathParams(urlTemplate) {
   const found = [];
   const seen = new Set();
-  const matches = String(urlTemplate ?? "").matchAll(/\{([a-zA-Z0-9_.-]+)\}/g);
+  const str = String(urlTemplate ?? "");
+  const matches = str.matchAll(/\{([a-zA-Z0-9_.-]+)\}/g);
   for (const match of matches) {
+    // Skip `${ENV_VAR}` placeholders so runtime env references are never treated as path params
+    if (match.index > 0 && str[match.index - 1] === "$") continue;
     const name = match[1];
     if (!seen.has(name)) {
       seen.add(name);
@@ -259,6 +279,22 @@ const ENV_VAR_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const IGNORED_PLACEHOLDER_VARS = new Set(["userHome", "workspaceFolder", "workspaceFolderBasename", "env"]);
 
 /**
+ * Expand `${ENV_VAR}` placeholders using `runtimeEnv` while leaving editor variables
+ * (such as `${userHome}`) and undefined variables intact.
+ */
+export function resolveEnvPlaceholders(value, runtimeEnv = {}) {
+  const str = String(value ?? "");
+  if (!str.includes("${")) return str;
+  return str.replace(ENV_VAR_REF_RE, (full, name) => {
+    if (IGNORED_PLACEHOLDER_VARS.has(name)) return full;
+    if (!runtimeEnv || !Object.prototype.hasOwnProperty.call(runtimeEnv, name)) return full;
+    const resolved = runtimeEnv[name];
+    if (resolved === undefined || resolved === null || String(resolved).trim() === "") return full;
+    return String(resolved);
+  });
+}
+
+/**
  * Scan an upstream MCP or HTTP API config for `${ENV_VAR}` references missing in the runtime environment.
  */
 export function findMissingEnvVars(resource, runtimeEnv = {}) {
@@ -311,6 +347,7 @@ export function redactSecretMap(map) {
   if (!map || typeof map !== "object" || Array.isArray(map)) return {};
   const out = {};
   for (const [k, v] of Object.entries(map)) {
+    if (FORBIDDEN_OBJ_KEYS.has(k)) continue;
     const str = String(v ?? "");
     if (isSensitiveSecret(k, str)) {
       out[k] = /^Bearer\s+/i.test(str) ? "Bearer <REDACTED>" : "<REDACTED>";
@@ -566,7 +603,7 @@ export function normalizeUpstreamConfig(name, cfg, { homeDir = "" } = {}) {
     if (rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)) {
       for (const [k, v] of Object.entries(rawEnv)) {
         const key = String(k).trim();
-        if (key && v !== undefined && v !== null) env[key] = expand(v);
+        if (key && !FORBIDDEN_OBJ_KEYS.has(key) && v !== undefined && v !== null) env[key] = expand(v);
       }
     }
     return {
@@ -600,7 +637,7 @@ export function normalizeUpstreamConfig(name, cfg, { homeDir = "" } = {}) {
     if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
       for (const [k, v] of Object.entries(rawHeaders)) {
         const key = String(k).trim();
-        if (key && v !== undefined && v !== null) headers[key] = expand(v);
+        if (key && !FORBIDDEN_OBJ_KEYS.has(key) && v !== undefined && v !== null) headers[key] = expand(v);
       }
     }
     if (typeof cfg.bearerToken === "string" && cfg.bearerToken.trim() && !headers.Authorization) {
@@ -626,7 +663,7 @@ export function normalizeUpstreamConfig(name, cfg, { homeDir = "" } = {}) {
     if (rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)) {
       for (const [k, v] of Object.entries(rawEnv)) {
         const key = String(k).trim();
-        if (key && v !== undefined && v !== null) env[key] = expand(v);
+        if (key && !FORBIDDEN_OBJ_KEYS.has(key) && v !== undefined && v !== null) env[key] = expand(v);
       }
     }
     return {

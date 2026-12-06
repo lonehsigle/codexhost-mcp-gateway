@@ -10,7 +10,7 @@
 
 import crypto from "node:crypto";
 import http from "node:http";
-import { buildCatalogSnapshot } from "../shared/models.mjs";
+import { buildCatalogSnapshot, buildGatewayBaseUrl, formatHostForUrl } from "../shared/models.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
@@ -209,7 +209,7 @@ export class LocalMcpGatewayServer {
   }
 
   getEndpointUrl(categorySlug = null) {
-    const base = `http://${this.status.host}:${this.status.port}/mcp`;
+    const base = buildGatewayBaseUrl(this.status.host, this.status.port);
     if (categorySlug) return `${base}/c/${encodeURIComponent(categorySlug)}`;
     return base;
   }
@@ -222,7 +222,7 @@ export class LocalMcpGatewayServer {
         running: false,
         host: gw.host,
         port: gw.port,
-        endpointUrl: `http://${gw.host}:${gw.port}/mcp`,
+        endpointUrl: buildGatewayBaseUrl(gw.host, gw.port),
         error: null,
         startedAt: null,
       };
@@ -264,7 +264,7 @@ export class LocalMcpGatewayServer {
         running: true,
         host: gw.host,
         port: boundPort,
-        endpointUrl: `http://${gw.host}:${boundPort}/mcp`,
+        endpointUrl: buildGatewayBaseUrl(gw.host, boundPort),
         error: null,
         startedAt: new Date().toISOString(),
       };
@@ -280,7 +280,7 @@ export class LocalMcpGatewayServer {
         running: false,
         host: gw.host,
         port: gw.port,
-        endpointUrl: `http://${gw.host}:${gw.port}/mcp`,
+        endpointUrl: buildGatewayBaseUrl(gw.host, gw.port),
         error: err instanceof Error ? err.message : String(err),
         startedAt: null,
       };
@@ -338,7 +338,7 @@ export class LocalMcpGatewayServer {
   async #handleHttpRequest(req, res) {
     let parsedUrl;
     try {
-      parsedUrl = new URL(req.url || "/", `http://${this.status.host}:${this.status.port}`);
+      parsedUrl = new URL(req.url || "/", `http://${formatHostForUrl(this.status.host)}:${this.status.port}`);
     } catch {
       this.#sendJson(req, res, 400, jsonRpcError(null, -32600, "Malformed request URL"));
       return;
@@ -430,6 +430,10 @@ export class LocalMcpGatewayServer {
     const sessionId = String(req.headers["mcp-session-id"] || "").trim() || `mgw-sess-${crypto.randomBytes(6).toString("hex")}`;
 
     if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        this.#sendJson(req, res, 400, jsonRpcError(null, -32600, "Invalid Request: empty batch"));
+        return;
+      }
       const responses = [];
       for (const msg of parsed) {
         const resp = await this.#handleRpcMessage(msg, categorySlug);
@@ -507,7 +511,10 @@ export class LocalMcpGatewayServer {
 
     if (method === "tools/call") {
       const name = String(params.name ?? "").trim();
-      const toolArgs = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+      const toolArgs =
+        params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+          ? params.arguments
+          : {};
       if (!name) {
         return jsonRpcError(id, -32602, "Missing tool name");
       }
@@ -623,7 +630,10 @@ export class LocalMcpGatewayServer {
 
       if (name === "hub_call_tool") {
         const key = String(args.toolId ?? "").trim();
-        const toolArgs = args.arguments && typeof args.arguments === "object" ? args.arguments : {};
+        const toolArgs =
+          args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
+            ? args.arguments
+            : {};
         const tool = catalog.enabledTools.find((t) => t.toolId === key || t.exposedName === key);
         if (!tool) {
           return textToolResult({ error: `Tool not found or disabled: ${key}` }, true);

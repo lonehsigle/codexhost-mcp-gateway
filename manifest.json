@@ -5,7 +5,7 @@
     "en": "MCP Unified Gateway",
     "zh-CN": "MCP 聚合网关"
   },
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": "lonehsigle",
   "repository": "https://github.com/lonehsigle/codexhost-mcp-gateway",
   "description": {

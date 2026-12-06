@@ -14,6 +14,7 @@ import {
   CATEGORY_COLORS,
   ensureObjectSchema,
   findMissingEnvVars,
+  FORBIDDEN_OBJ_KEYS,
   HTTP_METHODS,
   parseCurlCommand,
   parseMcpServersJson,
@@ -44,9 +45,123 @@ function cleanStringRecord(obj) {
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
     const key = String(k).trim();
-    if (key) out[key] = String(v ?? "");
+    if (key && !FORBIDDEN_OBJ_KEYS.has(key)) out[key] = String(v ?? "");
   }
   return out;
+}
+
+const REDACTED_MARKER_RE = /^(?:Bearer\s+)?<REDACTED>$/i;
+
+function countRedactedValues(record) {
+  if (!record || typeof record !== "object") return 0;
+  let count = 0;
+  for (const val of Object.values(record)) {
+    if (REDACTED_MARKER_RE.test(String(val ?? "").trim())) count += 1;
+  }
+  return count;
+}
+
+function sanitizeImportedUpstream(raw, { id, categoryId }) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = String(raw.name ?? "").trim();
+  if (!name) return null;
+  const transport = ["stdio", "http", "sse"].includes(raw.transport) ? raw.transport : "http";
+  const command = transport === "stdio" ? String(raw.command ?? "").trim() : "";
+  const url = transport !== "stdio" ? String(raw.url ?? "").trim() : "";
+  if (transport === "stdio" && !command) return null;
+  if (transport !== "stdio" && !/^https?:\/\//i.test(url)) return null;
+  const env = transport === "stdio" ? cleanStringRecord(raw.env) : {};
+  const headers = transport !== "stdio" ? cleanStringRecord(raw.headers) : {};
+  const discoveredTools = Array.isArray(raw.discoveredTools)
+    ? raw.discoveredTools
+        .filter((item) => item && typeof item.name === "string" && item.name.trim())
+        .map((item) => ({
+          name: item.name.trim(),
+          description: typeof item.description === "string" ? item.description : "",
+          inputSchema: ensureObjectSchema(item.inputSchema),
+        }))
+    : [];
+  const nowIso = new Date().toISOString();
+  return {
+    record: {
+      id,
+      name,
+      description: String(raw.description ?? "").trim(),
+      categoryId,
+      transport,
+      command,
+      args: transport === "stdio" && Array.isArray(raw.args) ? raw.args.map(String) : [],
+      cwd: transport === "stdio" ? String(raw.cwd ?? "").trim() : "",
+      env,
+      url,
+      headers,
+      timeoutMs: Math.min(Math.max(Number(raw.timeoutMs) || 20_000, 1000), 120_000),
+      enabled: raw.enabled !== false,
+      discoveredTools,
+      lastProbedAt: typeof raw.lastProbedAt === "string" ? raw.lastProbedAt : null,
+      lastProbeError: null,
+      authRequired: false,
+      lastWwwAuthenticate: "",
+      createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso,
+      updatedAt: nowIso,
+    },
+    redactedCount: countRedactedValues(env) + countRedactedValues(headers),
+  };
+}
+
+function sanitizeImportedApi(raw, { id, categoryId }) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = sanitizeToolName(raw.name, "");
+  const url = String(raw.url ?? "").trim();
+  if (!name || !/^https?:\/\//i.test(url)) return null;
+  const method = HTTP_METHODS.includes(String(raw.method || "GET").toUpperCase())
+    ? String(raw.method || "GET").toUpperCase()
+    : "GET";
+  const rawAuth = raw.auth && typeof raw.auth === "object" ? raw.auth : { type: "none" };
+  const authType = AUTH_TYPES.includes(rawAuth.type) ? rawAuth.type : "none";
+  const auth =
+    authType === "bearer"
+      ? { type: "bearer", token: String(rawAuth.token ?? "").trim() }
+      : authType === "apikey"
+        ? {
+            type: "apikey",
+            headerName: String(rawAuth.headerName || "X-API-Key").trim() || "X-API-Key",
+            token: String(rawAuth.token ?? "").trim(),
+          }
+        : authType === "basic"
+          ? {
+              type: "basic",
+              username: String(rawAuth.username ?? ""),
+              password: String(rawAuth.password ?? ""),
+            }
+          : { type: "none" };
+  const headers = cleanStringRecord(raw.headers);
+  let redactedCount = countRedactedValues(headers);
+  if (auth.token && REDACTED_MARKER_RE.test(auth.token)) redactedCount += 1;
+  if (auth.password && REDACTED_MARKER_RE.test(auth.password)) redactedCount += 1;
+  const nowIso = new Date().toISOString();
+  return {
+    record: {
+      id,
+      name,
+      description: String(raw.description ?? "").trim() || `${method} ${url}`,
+      categoryId,
+      method,
+      url,
+      headers,
+      auth,
+      queryParams: Array.isArray(raw.queryParams)
+        ? raw.queryParams.map((k) => String(k).trim()).filter(Boolean)
+        : [],
+      bodyTemplate: String(raw.bodyTemplate ?? ""),
+      inputSchema: ensureObjectSchema(raw.inputSchema),
+      timeoutMs: Math.min(Math.max(Number(raw.timeoutMs) || 25_000, 1000), 120_000),
+      enabled: raw.enabled !== false,
+      createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso,
+      updatedAt: nowIso,
+    },
+    redactedCount,
+  };
 }
 
 export function createGatewayController({
@@ -64,6 +179,7 @@ export function createGatewayController({
   });
   const mcpManager = new UpstreamMcpManager({
     getOAuthToken: (upstreamId, opts) => oauthManager.getValidAccessToken(upstreamId, opts),
+    runtimeEnv: codexHostEnv || process.env,
   });
   let mutex = Promise.resolve();
   const serialize = (fn) => {
@@ -103,7 +219,7 @@ export function createGatewayController({
     if (tool.sourceType === "api") {
       const apiDef = store.state.apis.find((a) => a.id === tool.sourceId);
       if (!apiDef) throw new Error(`HTTP API tool not found: ${tool.sourceId}`);
-      return await executeCustomApi(apiDef, args);
+      return await executeCustomApi(apiDef, args, { runtimeEnv: codexHostEnv || process.env });
     }
     throw new Error(`Unsupported tool source: ${tool.sourceType}`);
   }
@@ -1067,32 +1183,6 @@ export function createGatewayController({
     });
   }
 
-  async function enableAllUpstreamTools({ upstreamId } = {}) {
-    return serialize(async () => {
-      const id = String(upstreamId ?? "").trim();
-      if (!id) throw new Error("upstreamId is required");
-      const prefix = `mcp:${id}:`;
-      for (const [key, ov] of Object.entries(store.state.toolOverrides)) {
-        if (!key.startsWith(prefix) || !ov) continue;
-        if (ov.enabled === false) {
-          delete ov.enabled;
-          if (Object.keys(ov).length === 0) {
-            delete store.state.toolOverrides[key];
-          }
-        }
-      }
-      await store.saveState();
-      return { overview: await buildOverview() };
-    });
-  }
-
-  async function searchRegistry({ query = "", limit = 18, includeRemote = true } = {}) {
-    return await searchMcpCatalog(query, {
-      limit: Number.isFinite(Number(limit)) ? Number(limit) : 18,
-      includeRemote: includeRemote !== false,
-    });
-  }
-
   async function readTargetRaw({ targetId } = {}) {
     const targets = listAllTargets(store.state, { home, platform });
     const target = targets.find((t) => t.id === targetId);
@@ -1201,75 +1291,134 @@ export function createGatewayController({
   async function importBundle({ jsonText, replace = false } = {}) {
     return serialize(async () => {
       const parsed = JSON.parse(String(jsonText ?? ""));
-      if (!parsed || typeof parsed !== "object") throw new Error("Invalid bundle JSON");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Invalid bundle JSON");
+      }
+
+      const nowIso = new Date().toISOString();
+      const catIdMap = new Map();
+      const upstreamIdMap = new Map();
+      const apiIdMap = new Map();
+      let redactedCount = 0;
+
+      const nextCategories = replace ? [] : [...store.state.categories];
+      const existingCatSlugs = new Set(nextCategories.map((c) => c.slug));
+
+      for (const cat of Array.isArray(parsed.categories) ? parsed.categories : []) {
+        if (!cat || typeof cat !== "object") continue;
+        const name = String(cat.name ?? "").trim();
+        if (!name) continue;
+        let slug = slugify(cat.slug || name, "cat");
+        if (slug === "uncategorized") slug = "general";
+        const existing = nextCategories.find((c) => c.slug === slug);
+        if (existing) {
+          if (cat.id) catIdMap.set(String(cat.id), existing.id);
+        } else if (!existingCatSlugs.has(slug)) {
+          const newId = generateId("cat");
+          if (cat.id) catIdMap.set(String(cat.id), newId);
+          existingCatSlugs.add(slug);
+          const color =
+            typeof cat.color === "string" && /^#[0-9a-fA-F]{6}$/.test(cat.color.trim())
+              ? cat.color.trim()
+              : CATEGORY_COLORS[nextCategories.length % CATEGORY_COLORS.length];
+          nextCategories.push({
+            id: newId,
+            name,
+            slug,
+            description: String(cat.description ?? "").trim(),
+            color,
+            enabled: cat.enabled !== false,
+            createdAt: typeof cat.createdAt === "string" ? cat.createdAt : nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      }
+
+      const nextUpstreams = replace ? [] : [...store.state.upstreams];
+      for (const up of Array.isArray(parsed.upstreams) ? parsed.upstreams : []) {
+        const newId = generateId("mcp");
+        const mappedCat = up?.categoryId ? catIdMap.get(String(up.categoryId)) ?? null : null;
+        const sanitized = sanitizeImportedUpstream(up, { id: newId, categoryId: mappedCat });
+        if (!sanitized) continue;
+        if (up.id) upstreamIdMap.set(String(up.id), newId);
+        redactedCount += sanitized.redactedCount;
+        nextUpstreams.push(sanitized.record);
+      }
+
+      const nextApis = replace ? [] : [...store.state.apis];
+      for (const api of Array.isArray(parsed.apis) ? parsed.apis : []) {
+        const newId = generateId("api");
+        const mappedCat = api?.categoryId ? catIdMap.get(String(api.categoryId)) ?? null : null;
+        const sanitized = sanitizeImportedApi(api, { id: newId, categoryId: mappedCat });
+        if (!sanitized) continue;
+        if (api.id) apiIdMap.set(String(api.id), newId);
+        redactedCount += sanitized.redactedCount;
+        nextApis.push(sanitized.record);
+      }
+
+      const nextToolOverrides = replace ? {} : { ...store.state.toolOverrides };
+      if (parsed.toolOverrides && typeof parsed.toolOverrides === "object" && !Array.isArray(parsed.toolOverrides)) {
+        for (const [rawKey, rawOv] of Object.entries(parsed.toolOverrides)) {
+          if (FORBIDDEN_OBJ_KEYS.has(rawKey) || !rawOv || typeof rawOv !== "object" || Array.isArray(rawOv)) {
+            continue;
+          }
+          let mappedKey = null;
+          if (rawKey.startsWith("mcp:")) {
+            const parts = rawKey.split(":");
+            const oldUpId = parts[1];
+            const toolName = parts.slice(2).join(":");
+            const newUpId = upstreamIdMap.get(oldUpId);
+            if (newUpId && toolName) mappedKey = `mcp:${newUpId}:${toolName}`;
+          } else if (rawKey.startsWith("api:")) {
+            const oldApiId = rawKey.slice(4);
+            const newApiId = apiIdMap.get(oldApiId);
+            if (newApiId) mappedKey = `api:${newApiId}`;
+          }
+          if (!mappedKey) continue;
+          const cleanOv = {};
+          if (typeof rawOv.enabled === "boolean") cleanOv.enabled = rawOv.enabled;
+          if (typeof rawOv.alias === "string" && rawOv.alias.trim()) cleanOv.alias = sanitizeToolName(rawOv.alias.trim());
+          if (typeof rawOv.description === "string" && rawOv.description.trim()) cleanOv.description = rawOv.description.trim();
+          if (rawOv.categoryId === null) cleanOv.categoryId = null;
+          else if (typeof rawOv.categoryId === "string" && catIdMap.has(rawOv.categoryId)) {
+            cleanOv.categoryId = catIdMap.get(rawOv.categoryId);
+          }
+          if (Object.keys(cleanOv).length > 0) nextToolOverrides[mappedKey] = cleanOv;
+        }
+      }
+
+      const nextCustomTargets = replace ? [] : [...store.state.customTargets];
+      const existingTargetPaths = new Set(nextCustomTargets.map((t) => `${t.format}:${t.path}`));
+      for (const tgt of Array.isArray(parsed.customTargets) ? parsed.customTargets : []) {
+        if (!tgt || typeof tgt !== "object") continue;
+        const name = String(tgt.name ?? "").trim();
+        const targetPath = String(tgt.path ?? "").trim();
+        if (!name || !targetPath) continue;
+        const format = ALLOWED_TARGET_FORMATS.includes(tgt.format) ? tgt.format : "json-mcp-servers";
+        const dedup = `${format}:${targetPath}`;
+        if (existingTargetPaths.has(dedup)) continue;
+        existingTargetPaths.add(dedup);
+        nextCustomTargets.push({
+          id: generateId("tgt"),
+          name,
+          path: targetPath,
+          format,
+          serverName: sanitizeToolName(tgt.serverName || store.state.gateway.serverName, "mcp-gateway"),
+          categorySlug: typeof tgt.categorySlug === "string" && tgt.categorySlug.trim() ? tgt.categorySlug.trim() : null,
+        });
+      }
+
       if (replace) {
-        const next = normalizeState({ ...parsed, gateway: store.state.gateway });
-        store.state.categories = next.categories;
-        store.state.upstreams = next.upstreams;
-        store.state.apis = next.apis;
-        store.state.toolOverrides = next.toolOverrides;
-        store.state.customTargets = next.customTargets;
-      } else {
-        const existingCatSlugs = new Set(store.state.categories.map((c) => c.slug));
-        const catIdMap = new Map();
-        for (const cat of Array.isArray(parsed.categories) ? parsed.categories : []) {
-          if (!cat?.name) continue;
-          const slug = slugify(cat.slug || cat.name, "cat");
-          const existing = store.state.categories.find((c) => c.slug === slug);
-          if (existing) {
-            catIdMap.set(cat.id, existing.id);
-          } else if (!existingCatSlugs.has(slug)) {
-            const newId = generateId("cat");
-            catIdMap.set(cat.id, newId);
-            existingCatSlugs.add(slug);
-            store.state.categories.push({ ...cat, id: newId, slug });
-          }
-        }
-        for (const up of Array.isArray(parsed.upstreams) ? parsed.upstreams : []) {
-          if (!up?.name) continue;
-          store.state.upstreams.push({
-            ...up,
-            id: generateId("mcp"),
-            categoryId: up.categoryId ? catIdMap.get(up.categoryId) ?? null : null,
-          });
-        }
-        for (const api of Array.isArray(parsed.apis) ? parsed.apis : []) {
-          if (!api?.name || !api?.url) continue;
-          store.state.apis.push({
-            ...api,
-            id: generateId("api"),
-            categoryId: api.categoryId ? catIdMap.get(api.categoryId) ?? null : null,
-          });
-        }
+        for (const oldUp of store.state.upstreams) mcpManager.evict(oldUp.id);
       }
-      await store.saveState();
-      return { overview: await buildOverview() };
-    });
-  }
+      store.state.categories = nextCategories;
+      store.state.upstreams = nextUpstreams;
+      store.state.apis = nextApis;
+      store.state.toolOverrides = nextToolOverrides;
+      store.state.customTargets = nextCustomTargets;
 
-  async function enableAllUpstreamTools({ upstreamId } = {}) {
-    return serialize(async () => {
-      const id = String(upstreamId ?? "").trim();
-      if (!id) throw new Error("upstreamId is required");
-      const prefix = `mcp:${id}:`;
-      for (const [key, ov] of Object.entries(store.state.toolOverrides)) {
-        if (!key.startsWith(prefix) || !ov) continue;
-        if (ov.enabled === false) {
-          delete ov.enabled;
-          if (Object.keys(ov).length === 0) {
-            delete store.state.toolOverrides[key];
-          }
-        }
-      }
       await store.saveState();
-      return { overview: await buildOverview() };
-    });
-  }
-
-  async function searchRegistry({ query = "", limit = 18, includeRemote = true } = {}) {
-    return await searchMcpCatalog(query, {
-      limit: Number.isFinite(Number(limit)) ? Number(limit) : 18,
-      includeRemote: includeRemote !== false,
+      return { redactedCount, overview: await buildOverview() };
     });
   }
 

@@ -12,13 +12,16 @@ import { spawn } from "node:child_process";
 import { access, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expandUserHomePlaceholder } from "../shared/models.mjs";
+import { expandUserHomePlaceholder, resolveEnvPlaceholders } from "../shared/models.mjs";
+import { readBoundedText } from "./http-utils.mjs";
 import { hasExplicitAuthHeader } from "./oauth.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const CLIENT_INFO = { name: "codexhost-mcp-gateway", version: PLUGIN_VERSION };
 const DEFAULT_TIMEOUT_MS = 20_000;
+const MAX_HTTP_MCP_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_STDIO_BUFFER_BYTES = 16 * 1024 * 1024;
 
 function isLocalAbsoluteFilePath(value) {
   const s = String(value ?? "").trim();
@@ -34,19 +37,18 @@ function isLocalAbsoluteFilePath(value) {
  * - Validates absolute executable path, optional `cwd`, and referenced absolute script/config paths in `args`
  *   so users see clear, actionable diagnostics instead of cryptic spawn ENOENT errors.
  */
-export async function preflightStdioConfig(upstream, homeDir = os.homedir()) {
-  const cmd = expandUserHomePlaceholder(String(upstream?.command ?? "").trim(), homeDir);
+export async function preflightStdioConfig(upstream, homeDir = os.homedir(), runtimeEnv = process.env) {
+  const resolveVal = (v) => resolveEnvPlaceholders(expandUserHomePlaceholder(String(v ?? ""), homeDir), runtimeEnv);
+  const cmd = resolveVal(upstream?.command).trim();
   if (!cmd) {
     throw new Error("Missing stdio command");
   }
-  const args = (Array.isArray(upstream?.args) ? upstream.args : []).map((a) =>
-    expandUserHomePlaceholder(String(a), homeDir),
-  );
-  const cwd = upstream?.cwd ? expandUserHomePlaceholder(String(upstream.cwd).trim(), homeDir) : "";
+  const args = (Array.isArray(upstream?.args) ? upstream.args : []).map((a) => resolveVal(a));
+  const cwd = upstream?.cwd ? resolveVal(upstream.cwd).trim() : "";
   const env = {};
   if (upstream?.env && typeof upstream.env === "object" && !Array.isArray(upstream.env)) {
     for (const [k, v] of Object.entries(upstream.env)) {
-      env[k] = expandUserHomePlaceholder(String(v ?? ""), homeDir);
+      env[k] = resolveVal(v);
     }
   }
 
@@ -133,8 +135,9 @@ function parseSseDataBlocks(rawText) {
 }
 
 class StdioMcpConnection {
-  constructor(upstream) {
+  constructor(upstream, runtimeEnv = process.env) {
     this.upstream = upstream;
+    this.runtimeEnv = runtimeEnv || process.env;
     this.fingerprint = configFingerprint(upstream);
     this.proc = null;
     this.nextId = 1;
@@ -158,11 +161,11 @@ class StdioMcpConnection {
   }
 
   async #startAndInit(timeoutMs) {
-    const preflight = await preflightStdioConfig(this.upstream);
+    const preflight = await preflightStdioConfig(this.upstream, os.homedir(), this.runtimeEnv);
     const cmd = preflight.cmd;
     const args = preflight.args;
     const env = {
-      ...process.env,
+      ...this.runtimeEnv,
       ...preflight.env,
     };
     const spawnOpts = {
@@ -202,6 +205,12 @@ class StdioMcpConnection {
   }
 
   #onStdout(chunk) {
+    if (this.stdoutBuf.length + chunk.length > MAX_STDIO_BUFFER_BYTES) {
+      this.stdoutBuf = Buffer.alloc(0);
+      this.#rejectAll(new Error(`stdio MCP stdout buffer exceeded ${MAX_STDIO_BUFFER_BYTES} byte limit`));
+      this.dispose();
+      return;
+    }
     this.stdoutBuf = Buffer.concat([this.stdoutBuf, chunk]);
     while (this.stdoutBuf.length > 0) {
       const asStr = this.stdoutBuf.toString("utf8");
@@ -250,7 +259,11 @@ class StdioMcpConnection {
   notify(method, params) {
     if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) return;
     const payload = JSON.stringify({ jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) });
-    this.proc.stdin.write(`${payload}\n`);
+    try {
+      this.proc.stdin.write(`${payload}\n`);
+    } catch {
+      // Ignore broken pipe during shutdown
+    }
   }
 
   request(method, params, timeoutMs = DEFAULT_TIMEOUT_MS) {
@@ -270,7 +283,13 @@ class StdioMcpConnection {
         reject(new Error(`stdio MCP request "${method}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       this.pending.set(String(id), { resolve, reject, timer });
-      this.proc.stdin.write(`${payload}\n`);
+      try {
+        this.proc.stdin.write(`${payload}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(String(id));
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -308,27 +327,45 @@ class StdioMcpConnection {
 }
 
 class HttpMcpConnection {
-  constructor(upstream, getOAuthToken) {
+  constructor(upstream, getOAuthToken, runtimeEnv = process.env) {
     this.upstream = upstream;
     this.getOAuthToken = getOAuthToken;
+    this.runtimeEnv = runtimeEnv || process.env;
     this.fingerprint = configFingerprint(upstream);
     this.sessionId = null;
     this.initialized = false;
     this.nextId = 1;
   }
 
+  #resolvedUrl() {
+    return resolveEnvPlaceholders(String(this.upstream.url ?? "").trim(), this.runtimeEnv);
+  }
+
+  #resolvedConfiguredHeaders() {
+    const out = {};
+    if (this.upstream.headers && typeof this.upstream.headers === "object") {
+      for (const [k, v] of Object.entries(this.upstream.headers)) {
+        out[k] = resolveEnvPlaceholders(String(v ?? ""), this.runtimeEnv);
+      }
+    }
+    return out;
+  }
+
   async #headers(forceRefresh = false) {
+    const configured = this.#resolvedConfiguredHeaders();
     const out = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": PROTOCOL_VERSION,
-      ...(this.upstream.headers && typeof this.upstream.headers === "object"
-        ? this.upstream.headers
-        : {}),
+      ...configured,
     };
-    if (!hasExplicitAuthHeader(out) && typeof this.getOAuthToken === "function") {
+    if (!hasExplicitAuthHeader(configured) && typeof this.getOAuthToken === "function") {
       const token = await this.getOAuthToken(this.upstream.id, { forceRefresh });
       if (token) {
+        // Remove any unresolved placeholder Authorization header before applying OAuth Bearer token
+        for (const k of Object.keys(out)) {
+          if (k.toLowerCase() === "authorization") delete out[k];
+        }
         out.Authorization = `Bearer ${token}`;
       }
     }
@@ -354,22 +391,23 @@ class HttpMcpConnection {
   }
 
   async notify(method, params, timeoutMs = 5000) {
-    const url = String(this.upstream.url ?? "").trim();
+    const url = this.#resolvedUrl();
     if (!url) return;
     try {
-      await fetch(url, {
+      const res = await fetch(url, {
         method: "POST",
         headers: await this.#headers(false),
         body: JSON.stringify({ jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) }),
         signal: AbortSignal.timeout(timeoutMs),
       });
+      res.body?.cancel?.().catch(() => {});
     } catch {
       // Best-effort notification
     }
   }
 
   async request(method, params, timeoutMs = DEFAULT_TIMEOUT_MS, allowRetryOn401 = true) {
-    const url = String(this.upstream.url ?? "").trim();
+    const url = this.#resolvedUrl();
     if (!url) throw new Error("Missing HTTP MCP URL");
     const id = this.nextId++;
     const res = await fetch(url, {
@@ -388,9 +426,10 @@ class HttpMcpConnection {
     if (sid) this.sessionId = sid;
 
     if (res.status === 401) {
+      res.body?.cancel?.().catch(() => {});
       if (
         allowRetryOn401 &&
-        !hasExplicitAuthHeader(this.upstream.headers) &&
+        !hasExplicitAuthHeader(this.#resolvedConfiguredHeaders()) &&
         typeof this.getOAuthToken === "function"
       ) {
         const refreshed = await this.getOAuthToken(this.upstream.id, { forceRefresh: true });
@@ -406,7 +445,10 @@ class HttpMcpConnection {
       );
     }
 
-    const text = await res.text();
+    const { text } = await readBoundedText(res, {
+      maxBytes: MAX_HTTP_MCP_RESPONSE_BYTES,
+      throwOnOverflow: true,
+    });
 
     // Legacy SSE endpoints sometimes reject POST /sse with 404/405; probe GET to surface 401 auth hints accurately
     if (method === "initialize" && (res.status === 404 || res.status === 405)) {
@@ -465,8 +507,9 @@ class HttpMcpConnection {
 }
 
 export class UpstreamMcpManager {
-  constructor({ getOAuthToken } = {}) {
+  constructor({ getOAuthToken, runtimeEnv = process.env } = {}) {
     this.getOAuthToken = getOAuthToken;
+    this.runtimeEnv = runtimeEnv || process.env;
     this.connections = new Map();
   }
 
@@ -482,8 +525,8 @@ export class UpstreamMcpManager {
     }
     const conn =
       upstream.transport === "stdio"
-        ? new StdioMcpConnection(upstream)
-        : new HttpMcpConnection(upstream, this.getOAuthToken);
+        ? new StdioMcpConnection(upstream, this.runtimeEnv)
+        : new HttpMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv);
     this.connections.set(upstream.id, conn);
     return conn;
   }

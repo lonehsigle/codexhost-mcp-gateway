@@ -5,7 +5,7 @@
  * templates, Bearer / API-Key / Basic / Custom Header auth, timeouts, and bounded output.
  */
 
-import { extractPathParams } from "../shared/models.mjs";
+import { extractPathParams, resolveEnvPlaceholders } from "../shared/models.mjs";
 
 const DEFAULT_API_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_CHARS = 120_000;
@@ -116,12 +116,13 @@ async function readBoundedApiText(res) {
   };
 }
 
-export async function executeCustomApi(apiDef, rawArgs = {}) {
+export async function executeCustomApi(apiDef, rawArgs = {}, { runtimeEnv = process.env } = {}) {
   const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
   const method = String(apiDef.method || "GET").toUpperCase();
   const timeoutMs = Number(apiDef.timeoutMs) > 0 ? Number(apiDef.timeoutMs) : DEFAULT_API_TIMEOUT_MS;
+  const resolveEnv = (val) => resolveEnvPlaceholders(String(val ?? ""), runtimeEnv);
 
-  let rawUrl = String(apiDef.url ?? "").trim();
+  let rawUrl = resolveEnv(String(apiDef.url ?? "").trim());
   if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
     throw new Error(`Invalid HTTP API URL: ${rawUrl}`);
   }
@@ -164,19 +165,21 @@ export async function executeCustomApi(apiDef, rawArgs = {}) {
   if (apiDef.headers && typeof apiDef.headers === "object") {
     for (const [k, v] of Object.entries(apiDef.headers)) {
       if (k && v !== undefined && v !== null) {
-        headers[k] = applyTemplate(String(v), args);
+        headers[k] = applyTemplate(resolveEnv(v), args);
       }
     }
   }
 
   const auth = apiDef.auth && typeof apiDef.auth === "object" ? apiDef.auth : { type: "none" };
   if (auth.type === "bearer" && auth.token) {
-    headers.Authorization = `Bearer ${String(auth.token).trim()}`;
+    headers.Authorization = `Bearer ${resolveEnv(auth.token).trim()}`;
   } else if (auth.type === "apikey" && auth.token) {
     const hdrName = String(auth.headerName || "X-API-Key").trim() || "X-API-Key";
-    headers[hdrName] = String(auth.token).trim();
+    headers[hdrName] = resolveEnv(auth.token).trim();
   } else if (auth.type === "basic" && (auth.username || auth.password)) {
-    const encoded = Buffer.from(`${auth.username ?? ""}:${auth.password ?? ""}`, "utf8").toString("base64");
+    const user = resolveEnv(auth.username ?? "");
+    const pass = resolveEnv(auth.password ?? "");
+    const encoded = Buffer.from(`${user}:${pass}`, "utf8").toString("base64");
     headers.Authorization = `Basic ${encoded}`;
   }
 

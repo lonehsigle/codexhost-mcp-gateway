@@ -5,7 +5,7 @@
  * per-client native MCP preview with one-click gateway consolidation, and automatic backups.
  */
 
-import { buildClientSnippets } from "../../shared/models.mjs";
+import { buildClientSnippets, buildGatewayBaseUrl } from "../../shared/models.mjs";
 import { copyToClipboard, el, formatShortTime, pathText, svgIcon } from "../dom.mjs";
 
 function formatBadgeLabel(format) {
@@ -25,7 +25,7 @@ export function renderTargetsTab({ state, t, actions }) {
   const activeCategory = state.copyScopeSlug
     ? categories.find((c) => c.slug === state.copyScopeSlug) ?? null
     : null;
-  const baseUrl = gw.status?.endpointUrl || `http://${gw.host || "127.0.0.1"}:${gw.port || 4399}/mcp`;
+  const baseUrl = gw.status?.endpointUrl || buildGatewayBaseUrl(gw.host, gw.port);
   const endpointUrl = activeCategory ? `${baseUrl}/c/${encodeURIComponent(activeCategory.slug)}` : baseUrl;
 
   const snippets = buildClientSnippets({
@@ -283,7 +283,7 @@ export function renderTargetsTab({ state, t, actions }) {
           el("span", { className: `mg-avatar mg-avatar-lg ${tg.synced ? "is-synced" : ""}` }, (tg.shortName || tg.name).charAt(0).toUpperCase()),
           el(
             "div",
-            {},
+            { style: { minWidth: 0, flex: "1" } },
             el(
               "div",
               { className: "mg-card-title-row" },
@@ -576,7 +576,7 @@ export function renderTargetsTab({ state, t, actions }) {
                   {
                     type: "button",
                     className: "mg-btn mg-btn-sm",
-                    onClick: () => actions.restoreBackup(b.id),
+                    onClick: () => actions.confirmRestoreBackup(b),
                   },
                   t("action.restoreBackup"),
                 ),

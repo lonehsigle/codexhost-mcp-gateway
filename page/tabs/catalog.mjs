@@ -3,6 +3,7 @@
  * Includes Needs Attention status filter, local MCP discovery pill, batch probe, and tools drawer entry.
  */
 
+import { buildGatewayBaseUrl } from "../../shared/models.mjs";
 import { el, formatShortTime, svgIcon } from "../dom.mjs";
 
 function upstreamNeedsAttention(upstream, oauthMap, missingEnvMap) {
@@ -734,7 +735,9 @@ export function renderCatalogTab({ state, t, actions }) {
 
   const rightMain = el("div", {});
   if (activeCat) {
-    const baseUrl = overview.gateway?.status?.endpointUrl || `http://127.0.0.1:${overview.gateway?.port || 4399}/mcp`;
+    const baseUrl =
+      overview.gateway?.status?.endpointUrl ||
+      buildGatewayBaseUrl(overview.gateway?.host, overview.gateway?.port);
     const catUrl = `${baseUrl}/c/${encodeURIComponent(activeCat.slug)}`;
     rightMain.append(
       el(

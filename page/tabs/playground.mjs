@@ -9,9 +9,12 @@ export function renderPlaygroundTab({ state, t, actions }) {
   const tools = overview.tools || [];
   const logs = overview.logs || [];
 
-  if (!state.playgroundToolId && tools.length > 0) {
+  if (tools.length === 0) {
+    state.playgroundToolId = "";
+  } else if (!state.playgroundToolId || !tools.some((item) => item.toolId === state.playgroundToolId)) {
     state.playgroundToolId = tools[0].toolId;
     state.playgroundArgsText = buildSampleArgsFromSchema(tools[0].inputSchema);
+    state.playgroundResult = null;
   }
   const selectedTool = tools.find((item) => item.toolId === state.playgroundToolId) || null;
 

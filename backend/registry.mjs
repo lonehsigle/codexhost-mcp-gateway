@@ -9,12 +9,14 @@
  * - Smart resolver for pasted remote MCP URLs, `@scope/pkg`, npmjs.com, PyPI, or GitHub `owner/repo`.
  */
 
+import { readBoundedJson } from "./http-utils.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 const OFFICIAL_REGISTRY_BASE = "https://registry.modelcontextprotocol.io/v0/servers";
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 6_500;
 const MAX_CACHE_ENTRIES = 40;
+const MAX_REGISTRY_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 const searchCache = new Map();
 
@@ -745,9 +747,10 @@ export async function searchMcpCatalog(
     });
 
     if (!res.ok) {
+      res.body?.cancel?.().catch(() => {});
       throw new Error(`Registry HTTP ${res.status}`);
     }
-    const json = await res.json();
+    const json = await readBoundedJson(res, MAX_REGISTRY_RESPONSE_BYTES);
     const rawList = Array.isArray(json?.servers)
       ? json.servers
       : Array.isArray(json?.items)

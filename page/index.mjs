@@ -4,7 +4,7 @@
  */
 
 import { createTranslator } from "../shared/i18n.mjs";
-import { CATEGORY_COLORS, formatKeyValueLines } from "../shared/models.mjs";
+import { buildGatewayBaseUrl, CATEGORY_COLORS, formatKeyValueLines } from "../shared/models.mjs";
 import { buildSampleArgsFromSchema, copyToClipboard, el, svgIcon } from "./dom.mjs";
 import { renderModal } from "./modals.mjs";
 import { renderCatalogTab } from "./tabs/catalog.mjs";
@@ -322,6 +322,7 @@ export async function mount(root, api) {
       draft.transport = item.transport === "stdio" ? "stdio" : item.transport === "sse" ? "sse" : "http";
       draft.command = item.transport === "stdio" ? item.command || "" : "";
       draft.argsText = item.transport === "stdio" && Array.isArray(item.args) ? item.args.join("\n") : "";
+      draft.cwd = "";
       draft.envText = item.transport === "stdio" ? formatKeyValueLines(item.env, "=") : "";
       draft.url = item.transport !== "stdio" ? item.url || "" : "";
       draft.headersText = item.transport !== "stdio" ? formatKeyValueLines(item.headers, ":") : "";
@@ -1270,6 +1271,24 @@ export async function mount(root, api) {
       }
     },
 
+    confirmRestoreBackup: (backup) => {
+      if (!backup?.id) return;
+      state.modal = {
+        type: "confirm",
+        title: t("action.restoreBackup"),
+        confirmLabel: t("modal.backupRestoreNow"),
+        confirmClass: "mg-btn-primary",
+        message: t("modal.confirmRestoreBackup", {
+          name: backup.targetName || backup.targetId || "",
+          path: backup.targetPath || "",
+        }),
+        onConfirm: async () => {
+          await actions.restoreBackup(backup.id);
+        },
+      };
+      render();
+    },
+
     restoreBackup: async (backupId) => {
       try {
         const res = await invoke("backups/restore", { backupId });
@@ -1349,7 +1368,12 @@ export async function mount(root, api) {
         });
         applyOverview(res.overview);
         state.gwDraft = null;
-        toast(t("toast.saved"));
+        const bindErr = res.overview?.gateway?.status?.error;
+        if (bindErr) {
+          toast(bindErr, true);
+        } else {
+          toast(t("toast.saved"));
+        }
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), true);
       }
@@ -1371,7 +1395,12 @@ export async function mount(root, api) {
       try {
         const res = await invoke("gateway/update", { restart: true });
         applyOverview(res.overview);
-        toast(t("toast.restarted"));
+        const bindErr = res.overview?.gateway?.status?.error;
+        if (bindErr) {
+          toast(bindErr, true);
+        } else {
+          toast(t("toast.restarted"));
+        }
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), true);
       }
@@ -1421,7 +1450,11 @@ export async function mount(root, api) {
         const res = await invoke("bundle/import", { jsonText: state.importBundleText });
         applyOverview(res.overview);
         state.importBundleText = "";
-        toast(t("toast.saved"));
+        if (Number(res.redactedCount) > 0) {
+          toast(t("toast.importedWithRedacted", { count: res.redactedCount }));
+        } else {
+          toast(t("toast.saved"));
+        }
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), true);
       }
@@ -1449,7 +1482,7 @@ export async function mount(root, api) {
     const overview = state.overview;
     const gw = overview?.gateway || {};
     const status = gw.status || {};
-    const endpointUrl = status.endpointUrl || `http://${gw.host || "127.0.0.1"}:${gw.port || 4399}/mcp`;
+    const endpointUrl = status.endpointUrl || buildGatewayBaseUrl(gw.host, gw.port);
 
     // Header
     const statusClass = status.error ? "is-error" : status.running ? "" : "is-stopped";
@@ -1603,7 +1636,7 @@ export async function mount(root, api) {
     );
 
     if (state.loading) {
-      children.push(el("div", { className: "mg-panel" }, "Loading..."));
+      children.push(el("div", { className: "mg-panel" }, t("status.loading")));
     } else if (state.loadError) {
       children.push(el("div", { className: "mg-error-box" }, state.loadError));
     } else if (overview) {
@@ -1657,8 +1690,16 @@ export async function mount(root, api) {
   }
 
   // Keyboard shortcuts: Escape closes modal; `/` focuses search, `N` adds MCP, `R` refreshes
+  const isPanelVisible = () => {
+    if (!rootEl.isConnected) return false;
+    if (typeof rootEl.getClientRects === "function" && rootEl.getClientRects().length === 0) return false;
+    const win = rootEl.ownerDocument?.defaultView || window;
+    if (win?.getComputedStyle && win.getComputedStyle(rootEl).visibility === "hidden") return false;
+    return true;
+  };
+
   const onKeyDown = (e) => {
-    if (e.isComposing) return;
+    if (e.isComposing || !isPanelVisible()) return;
     if (e.key === "Escape" && state.modal) {
       e.preventDefault();
       actions.closeModal();
@@ -1668,8 +1709,22 @@ export async function mount(root, api) {
     const path = typeof e.composedPath === "function" ? e.composedPath() : [e.target];
     const topTarget = path[0] || e.target;
     const tag = String(topTarget?.tagName || "").toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || topTarget?.isContentEditable) {
+    const role = typeof topTarget?.getAttribute === "function" ? topTarget.getAttribute("role") : "";
+    if (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      topTarget?.isContentEditable ||
+      role === "textbox" ||
+      role === "combobox"
+    ) {
       return;
+    }
+    // When mounted inside CodexHost Web sidebar, never hijack shortcuts from external host controls
+    if (api.hostTarget === "web") {
+      const insidePlugin = path.includes(rootEl);
+      const isNeutralBody = topTarget === document.body || topTarget === document.documentElement || !topTarget;
+      if (!insidePlugin && !isNeutralBody) return;
     }
     if (e.key === "/") {
       e.preventDefault();
@@ -1703,6 +1758,7 @@ export async function mount(root, api) {
   await refresh();
 
   return () => {
+    window.removeEventListener("keydown", onKeyDown);
     stopOAuthPolling();
     stopSmartSessionPolling();
     stopRegistrySearchTimer();

@@ -687,11 +687,12 @@ export function parseCodexTomlServers(rawText, { homeDir = "" } = {}) {
  * preserving all comments and unrelated sections.
  */
 export function patchCodexToml(rawText, serverName, entryOrNull) {
+  const escaped = escapeRegExp(serverName);
   const headerRe = new RegExp(
-    `^\\s*\\[mcp_servers\\.(?:${escapeRegExp(serverName)}|"${escapeRegExp(serverName)}")\\]\\s*(?:#.*)?$`,
+    `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')\\]\\s*(?:#.*)?$`,
   );
   const subHeaderRe = new RegExp(
-    `^\\s*\\[mcp_servers\\.(?:${escapeRegExp(serverName)}|"${escapeRegExp(serverName)}")\\.`,
+    `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')\\.`,
   );
   const anyTableRe = /^\s*\[[^\]]+\]\s*(?:#.*)?$/;
 
@@ -817,6 +818,21 @@ function parseYamlInlineArray(val) {
   return splitTomlTopLevel(inner, ",").map((item) => String(unquoteYamlScalar(item)));
 }
 
+function parseYamlInlineObject(val) {
+  const s = val.trim();
+  if (!s.startsWith("{") || !s.endsWith("}")) return null;
+  const inner = s.slice(1, -1).trim();
+  const obj = {};
+  if (!inner) return obj;
+  for (const part of splitTomlTopLevel(inner, ",")) {
+    const kv = splitYamlKv(part.trim());
+    if (kv && kv.key && kv.key !== "__proto__" && kv.key !== "constructor" && kv.key !== "prototype") {
+      obj[kv.key] = String(unquoteYamlScalar(kv.val) ?? "");
+    }
+  }
+  return obj;
+}
+
 function findHermesMcpSectionBounds(lines) {
   let start = -1;
   let end = -1;
@@ -888,8 +904,8 @@ export function parseHermesYamlServers(rawText, { homeDir = "" } = {}) {
         else if (kv.key === "env" || kv.key === "headers") serversRaw[currentServer][kv.key] = {};
       } else if (kv.key === "args" && kv.val.startsWith("[")) {
         serversRaw[currentServer].args = parseYamlInlineArray(kv.val) || [];
-      } else if ((kv.key === "env" || kv.key === "headers") && kv.val === "{}") {
-        serversRaw[currentServer][kv.key] = {};
+      } else if ((kv.key === "env" || kv.key === "headers") && kv.val.startsWith("{")) {
+        serversRaw[currentServer][kv.key] = parseYamlInlineObject(kv.val) || {};
       } else {
         serversRaw[currentServer][kv.key] = unquoteYamlScalar(kv.val);
       }
@@ -986,9 +1002,13 @@ export function patchHermesYaml(rawText, serverName, entryOrNull) {
   const keptBody = [];
   let skipping = false;
   for (const line of sectionBody) {
+    const rawTrimmed = line.trim();
     const trimmed = stripYamlComment(line).trim();
     const ind = yamlIndent(line);
-    if (trimmed && ind <= itemIndent) {
+    if (!trimmed && rawTrimmed.startsWith("#") && ind <= itemIndent) {
+      // Preserve sibling/top-level comments inside `mcp_servers:` when removing a server block
+      skipping = false;
+    } else if (trimmed && ind <= itemIndent) {
       const kv = splitYamlKv(trimmed);
       if (kv && kv.key === serverName) {
         skipping = true;

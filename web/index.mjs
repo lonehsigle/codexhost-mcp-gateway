@@ -76,7 +76,7 @@ export async function activate(api) {
       if (doc?.documentElement) {
         observer.observe(doc.documentElement, {
           attributes: true,
-          attributeFilter: ["lang", "data-theme", "class"],
+          attributeFilter: ["lang", "data-theme", "data-ds-dark-theme", "class"],
         });
       }
 
@@ -85,6 +85,18 @@ export async function activate(api) {
 
       let unmountFn = null;
       let disposed = false;
+
+      const cleanup = () => {
+        if (disposed) return;
+        disposed = true;
+        observer.disconnect();
+        schemeListeners.clear();
+        localeListeners.clear();
+        const fn = unmountFn;
+        unmountFn = null;
+        fn?.();
+      };
+      panelSignal?.addEventListener?.("abort", cleanup, { once: true });
 
       const pageApi = {
         id: "mcp-gateway",
@@ -112,11 +124,7 @@ export async function activate(api) {
         }
       });
 
-      return () => {
-        disposed = true;
-        observer.disconnect();
-        unmountFn?.();
-      };
+      return cleanup;
     },
   });
 

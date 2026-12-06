@@ -42,16 +42,26 @@ export async function atomicWriteJson(filePath, value, mode = 0o600) {
   await mkdir(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const text = `${JSON.stringify(value, null, 2)}\n`;
-  await writeFile(tmp, text, { encoding: "utf8", mode });
-  await rename(tmp, filePath);
+  try {
+    await writeFile(tmp, text, { encoding: "utf8", mode });
+    await rename(tmp, filePath);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 export async function atomicWriteText(filePath, text, mode) {
   const dir = path.dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmp, text, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
-  await rename(tmp, filePath);
+  try {
+    await writeFile(tmp, text, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
+    await rename(tmp, filePath);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 async function readJsonOrNull(filePath) {
@@ -89,6 +99,16 @@ export function createDefaultState() {
   };
 }
 
+function safePlainRecord(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export function normalizeState(raw) {
   const def = createDefaultState();
   if (!raw || typeof raw !== "object") return def;
@@ -121,14 +141,10 @@ export function normalizeState(raw) {
     categories: Array.isArray(raw.categories) ? raw.categories : [],
     upstreams: Array.isArray(raw.upstreams) ? raw.upstreams : [],
     apis: Array.isArray(raw.apis) ? raw.apis : [],
-    toolOverrides: raw.toolOverrides && typeof raw.toolOverrides === "object" ? raw.toolOverrides : {},
+    toolOverrides: safePlainRecord(raw.toolOverrides),
     customTargets: Array.isArray(raw.customTargets) ? raw.customTargets : [],
-    targetPathOverrides:
-      raw.targetPathOverrides && typeof raw.targetPathOverrides === "object"
-        ? raw.targetPathOverrides
-        : {},
-    targetSyncMeta:
-      raw.targetSyncMeta && typeof raw.targetSyncMeta === "object" ? raw.targetSyncMeta : {},
+    targetPathOverrides: safePlainRecord(raw.targetPathOverrides),
+    targetSyncMeta: safePlainRecord(raw.targetSyncMeta),
   };
 }
 

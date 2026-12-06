@@ -14,10 +14,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import { readBoundedJson, readBoundedText } from "./http-utils.mjs";
 import { atomicWriteJson } from "./store.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 export const OAUTH_TOKENS_FILE = "oauth-tokens.json";
+const MAX_OAUTH_RESPONSE_BYTES = 512 * 1024;
 const SESSION_TTL_MS = 240_000;
 const TOKEN_SKEW_MS = 60_000;
 const AUTO_REFRESH_THRESHOLD_MS = 5 * 60_000;
@@ -33,10 +35,16 @@ export class OAuthError extends Error {
   }
 }
 
+const UNRESOLVED_AUTH_PLACEHOLDER_RE =
+  /^(?:(?:Bearer|Basic)\s+)?(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|<[A-Z0-9_ -]+>|YOUR_[A-Z0-9_]+)$/i;
+
 export function hasExplicitAuthHeader(headers) {
   if (!headers || typeof headers !== "object") return false;
   for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === "authorization" && String(v ?? "").trim()) return true;
+    if (k.toLowerCase() === "authorization") {
+      const val = String(v ?? "").trim();
+      if (val && !UNRESOLVED_AUTH_PLACEHOLDER_RE.test(val)) return true;
+    }
   }
   return false;
 }
@@ -107,8 +115,11 @@ async function fetchJsonOptional(url, timeoutMs = DISCOVERY_TIMEOUT_MS) {
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) return null;
-    const data = await res.json();
+    if (!res.ok) {
+      res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    const data = await readBoundedJson(res, MAX_OAUTH_RESPONSE_BYTES);
     return data && typeof data === "object" ? data : null;
   } catch {
     return null;
@@ -145,6 +156,7 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
       });
       const h = probe.headers.get("www-authenticate");
       if (h) parsedWww = parseWwwAuthenticate(h);
+      probe.body?.cancel?.().catch(() => {});
     } catch {
       // Proceed to well-known probes
     }
@@ -380,7 +392,7 @@ export class OAuthManager {
         });
 
         if (!dcrRes.ok) {
-          const body = await dcrRes.text().catch(() => "");
+          const body = (await readBoundedText(dcrRes, { maxBytes: 16 * 1024 }).catch(() => ({ text: "" }))).text;
           throw new OAuthError(
             "DCR_UNSUPPORTED",
             `Dynamic Client Registration failed (HTTP ${dcrRes.status}). Provide a Client ID manually if this provider requires pre-registered apps. ${body.slice(0, 160)}`,
@@ -392,7 +404,7 @@ export class OAuthManager {
           );
         }
 
-        const dcrData = await dcrRes.json();
+        const dcrData = await readBoundedJson(dcrRes, MAX_OAUTH_RESPONSE_BYTES);
         if (!dcrData?.client_id) {
           throw new OAuthError("DCR_UNSUPPORTED", "DCR response missing client_id");
         }
@@ -505,7 +517,10 @@ export class OAuthManager {
         signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
       });
 
-      const tokenText = await tokenRes.text();
+      const { text: tokenText } = await readBoundedText(tokenRes, {
+        maxBytes: MAX_OAUTH_RESPONSE_BYTES,
+        throwOnOverflow: true,
+      });
       if (!tokenRes.ok) {
         throw new Error(`Token exchange failed (HTTP ${tokenRes.status}): ${tokenText.slice(0, 220)}`);
       }
@@ -648,7 +663,10 @@ export class OAuthManager {
         body: form.toString(),
         signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
       });
-      const text = await res.text();
+      const { text } = await readBoundedText(res, {
+        maxBytes: MAX_OAUTH_RESPONSE_BYTES,
+        throwOnOverflow: true,
+      });
       if (!res.ok) {
         rec.lastError = `Refresh failed (HTTP ${res.status})`;
         await this.#save();

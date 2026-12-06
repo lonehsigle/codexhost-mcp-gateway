@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -27,19 +27,26 @@ import {
 } from "../backend/ai-targets.mjs";
 import { readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { safeArgsPreview } from "../backend/gateway-server.mjs";
+import { readBoundedJson, readBoundedText } from "../backend/http-utils.mjs";
 import { createGatewayController } from "../backend/index.mjs";
+import { hasExplicitAuthHeader } from "../backend/oauth.mjs";
 import { clearRegistryCache, MCP_PRESETS, resolveSmartMcpInput, searchMcpCatalog } from "../backend/registry.mjs";
 import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../backend/smart-import.mjs";
-import { applyJsonBodyTemplate } from "../backend/upstream-api.mjs";
+import { atomicWriteJson } from "../backend/store.mjs";
+import { applyJsonBodyTemplate, executeCustomApi } from "../backend/upstream-api.mjs";
 import { preflightStdioConfig } from "../backend/upstream-mcp.mjs";
 import { PLUGIN_VERSION } from "../backend/version.mjs";
 import { MESSAGES } from "../shared/i18n.mjs";
 import {
+  buildGatewayBaseUrl,
+  extractPathParams,
   findMissingEnvVars,
+  formatHostForUrl,
   parseCurlCommand,
   parseMcpServersJson,
   parseOpenApiSpec,
   parseSingleLineStdioCommand,
+  resolveEnvPlaceholders,
 } from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1676,6 +1683,246 @@ test("v0.5.0 registry search & ranking, smart resolver, stdio command splitter, 
   } finally {
     await controller.dispose();
     await mock.close();
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.5.1 QA hardening: runtime ${ENV_VAR} expansion, bounded HTTP reads, IPv6 URLs, empty RPC batch, import sanitization & YAML/TOML edges", async () => {
+  // 1. Runtime ${ENV_VAR} resolution (without touching ${userHome} or path {id})
+  assert.equal(
+    resolveEnvPlaceholders("Bearer ${API_TOKEN} ${userHome} ${UNSET_VAR}", { API_TOKEN: "tok_real_42" }),
+    "Bearer tok_real_42 ${userHome} ${UNSET_VAR}",
+  );
+  assert.deepEqual(extractPathParams("${API_HOST}/v1/items/{itemId}/sub/{subId}"), ["itemId", "subId"]);
+
+  // Unresolved placeholders in Authorization do NOT block OAuth fallback, while real tokens do
+  assert.equal(hasExplicitAuthHeader({ Authorization: "Bearer ${GITHUB_TOKEN}" }), false);
+  assert.equal(hasExplicitAuthHeader({ Authorization: "Bearer <REDACTED>" }), false);
+  assert.equal(hasExplicitAuthHeader({ Authorization: "Bearer ghp_real_token_123" }), true);
+
+  // Stdio preflight expands both ${userHome} and ${ENV_VAR}
+  const stdioResolved = await preflightStdioConfig(
+    {
+      command: process.execPath,
+      args: [mockStdioPath, "--key=${DEMO_KEY}"],
+      env: { DEMO_KEY: "${DEMO_KEY}", UNSET: "${NOT_SET}" },
+    },
+    "/tmp/fake-home",
+    { DEMO_KEY: "secret_from_env" },
+  );
+  assert.equal(stdioResolved.args[1], "--key=secret_from_env");
+  assert.equal(stdioResolved.env.DEMO_KEY, "secret_from_env");
+  assert.equal(stdioResolved.env.UNSET, "${NOT_SET}");
+
+  // 2. IPv6 URL formatting
+  assert.equal(formatHostForUrl("::1"), "[::1]");
+  assert.equal(formatHostForUrl("[::1]"), "[::1]");
+  assert.equal(buildGatewayBaseUrl("::1", 4399), "http://[::1]:4399/mcp");
+
+  // 3. Bounded HTTP text/json readers reject oversized payloads
+  const makeStreamResponse = (payload) => ({
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from(payload, "utf8"));
+        controller.close();
+      },
+    }),
+  });
+  const trunc = await readBoundedText(makeStreamResponse("0123456789abcdef"), { maxBytes: 8 });
+  assert.equal(trunc.text, "01234567");
+  assert.equal(trunc.truncated, true);
+  await assert.rejects(
+    () => readBoundedJson(makeStreamResponse(JSON.stringify({ big: "x".repeat(200) })), 64),
+    /exceeds 64 byte limit/,
+  );
+
+  // 4. TOML single-quoted header & Hermes YAML sibling comment preservation + inline flow mapping
+  const singleQuotedToml = `[mcp_servers.'mcp-gateway']\nurl = "http://127.0.0.1:4399/mcp"\n`;
+  const patchedSingleToml = patchCodexToml(singleQuotedToml, "mcp-gateway", null);
+  assert.equal(patchedSingleToml, "");
+
+  const hermesWithCommentsAndInline = [
+    "mcp_servers:",
+    "  mcp-gateway:",
+    '    url: "http://127.0.0.1:4399/mcp"',
+    "    enabled: true",
+    "  # Keep this sibling comment",
+    "  inline_srv:",
+    '    url: "https://inline.example/mcp"',
+    '    headers: { Authorization: "Bearer inline_tok" }',
+  ].join("\n");
+  const hermesParsed = parseHermesYamlServers(hermesWithCommentsAndInline);
+  assert.equal(hermesParsed.inline_srv.headers.Authorization, "Bearer inline_tok");
+  const hermesAfterRemove = patchHermesYaml(hermesWithCommentsAndInline, "mcp-gateway", null);
+  assert.match(hermesAfterRemove, /# Keep this sibling comment/);
+  assert.ok(parseHermesYamlServers(hermesAfterRemove).inline_srv);
+
+  // 5. Real HTTP MCP + HTTP API runtime ${ENV_VAR} expansion, empty JSON-RPC batch, atomic write cleanup & sanitized bundle import
+  let receivedMcpAuth = "";
+  let receivedApiAuth = "";
+  let receivedApiPath = "";
+  const envTestServer = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/mcp") {
+      receivedMcpAuth = req.headers.authorization || "";
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (msg.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "env-mcp", version: "1.0.0" } },
+          }),
+        );
+        return;
+      }
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === "tools/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { tools: [{ name: "ping_auth", description: "Check auth", inputSchema: { type: "object", properties: {} } }] },
+          }),
+        );
+        return;
+      }
+    }
+    if (u.pathname.startsWith("/items/")) {
+      receivedApiAuth = req.headers.authorization || "";
+      receivedApiPath = u.pathname;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, path: u.pathname }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => envTestServer.listen(0, "127.0.0.1", r));
+  const srvBase = `http://127.0.0.1:${envTestServer.address().port}`;
+
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-v051-test-"));
+  const controller = createGatewayController({
+    dataDir: path.join(tmpBase, "data"),
+    home: tmpBase,
+    codexHostEnv: {
+      TEST_MCP_TOKEN: "mcp_secret_resolved",
+      TEST_API_HOST: srvBase,
+      TEST_API_TOKEN: "api_secret_resolved",
+    },
+  });
+
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.port = 0;
+    await controller.store.saveState();
+    await controller.gatewayServer.start();
+
+    // HTTP MCP with ${TEST_MCP_TOKEN} resolves at runtime and passes auth
+    const { upstream } = await controller.saveUpstream({
+      name: "env_http_mcp",
+      transport: "http",
+      url: `${srvBase}/mcp`,
+      headers: { Authorization: "Bearer ${TEST_MCP_TOKEN}" },
+    });
+    const probeRes = await controller.probeUpstream({ id: upstream.id });
+    assert.equal(probeRes.tools.length, 1);
+    assert.equal(receivedMcpAuth, "Bearer mcp_secret_resolved");
+
+    // HTTP API with ${TEST_API_HOST} + {id} + Bearer ${TEST_API_TOKEN}
+    const apiRes = await executeCustomApi(
+      {
+        method: "GET",
+        url: "${TEST_API_HOST}/items/{id}",
+        auth: { type: "bearer", token: "${TEST_API_TOKEN}" },
+      },
+      { id: "abc-99" },
+      { runtimeEnv: { TEST_API_HOST: srvBase, TEST_API_TOKEN: "api_secret_resolved" } },
+    );
+    assert.equal(apiRes.isError, false);
+    assert.equal(receivedApiPath, "/items/abc-99");
+    assert.equal(receivedApiAuth, "Bearer api_secret_resolved");
+
+    // Empty JSON-RPC batch [] returns HTTP 400 Invalid Request (-32600)
+    const gwOv = await controller.buildOverview();
+    const emptyBatchRes = await fetch(gwOv.gateway.status.endpointUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${gwOv.gateway.token}`,
+      },
+      body: "[]",
+    });
+    assert.equal(emptyBatchRes.status, 400);
+    const emptyBatchJson = await emptyBatchRes.json();
+    assert.equal(emptyBatchJson.error.code, -32600);
+
+    // Atomic write failure cleans up .tmp file
+    const dirCollision = path.join(tmpBase, "is-a-dir");
+    await mkdir(dirCollision, { recursive: true });
+    await assert.rejects(() => atomicWriteJson(dirCollision, { a: 1 }));
+    const leftover = (await readdir(tmpBase)).filter((name) => name.endsWith(".tmp"));
+    assert.deepEqual(leftover, []);
+
+    // Bundle import sanitizes hostile keys, maps toolOverrides, and counts <REDACTED> fields
+    const bundleText = JSON.stringify({
+      categories: [{ id: "old_cat", name: "Ops", slug: "ops" }],
+      upstreams: [
+        {
+          id: "old_up",
+          name: "sanitized_mcp",
+          transport: "http",
+          url: "https://safe.example/mcp",
+          headers: JSON.parse('{"Authorization":"Bearer <REDACTED>","__proto__":{"polluted":true}}'),
+          categoryId: "old_cat",
+          discoveredTools: [{ name: "deploy", description: "Deploy app" }],
+        },
+        {
+          id: "bad_up",
+          name: "invalid_protocol",
+          transport: "http",
+          url: "javascript:alert(1)",
+        },
+      ],
+      apis: [
+        {
+          id: "old_api",
+          name: "safe_api",
+          method: "POST",
+          url: "https://api.safe.example/run",
+          auth: { type: "bearer", token: "<REDACTED>" },
+          categoryId: "old_cat",
+        },
+      ],
+      toolOverrides: {
+        "mcp:old_up:deploy": { enabled: false, alias: "ops_deploy" },
+      },
+      customTargets: [
+        { name: "My Custom IDE", path: path.join(tmpBase, "ide.json"), format: "json-mcp-servers" },
+      ],
+    });
+    const imp = await controller.importBundle({ jsonText: bundleText });
+    assert.equal(imp.redactedCount, 2);
+    assert.equal(({}).polluted, undefined);
+    const importedUp = imp.overview.upstreams.find((u) => u.name === "sanitized_mcp");
+    assert.ok(importedUp);
+    assert.equal(imp.overview.upstreams.some((u) => u.name === "invalid_protocol"), false);
+    const mappedTool = imp.overview.tools.find((t) => t.sourceId === importedUp.id && t.originalName === "deploy");
+    assert.ok(mappedTool);
+    assert.equal(mappedTool.exposedName, "ops_deploy");
+    assert.equal(mappedTool.overrideEnabled, false);
+    assert.ok(imp.overview.targets.some((t) => t.name === "My Custom IDE"));
+  } finally {
+    await controller.dispose();
+    await new Promise((r) => envTestServer.close(r));
     await rm(tmpBase, { recursive: true, force: true });
   }
 });
