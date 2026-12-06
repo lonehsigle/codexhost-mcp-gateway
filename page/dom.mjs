@@ -137,6 +137,27 @@ export function svgIcon(name, size = 15) {
       "M7 11V7a5 5 0 0 1 10 0v4",
       "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z",
     ],
+    shield: [
+      "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
+      "M9 12l2 2 4-4",
+    ],
+    fileCode: [
+      "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z",
+      "M14 2v6h6",
+      "M10 13l-2 2 2 2",
+      "M14 13l2 2-2 2",
+    ],
+    radar: [
+      "M12 2a10 10 0 1 0 10 10",
+      "M12 6a6 6 0 1 0 6 6",
+      "M12 12l7-7",
+      "M12 12h.01",
+    ],
+    externalLink: [
+      "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
+      "M15 3h6v6",
+      "M10 14L21 3",
+    ],
   };
 
   for (const d of paths[name] || paths.hub) {
@@ -183,6 +204,52 @@ export function formatShortTime(iso) {
   } catch {
     return "";
   }
+}
+
+export function pathText(value) {
+  const parts = String(value ?? "").split(/([/\\])/);
+  const nodes = [];
+  for (const part of parts) {
+    if (!part) continue;
+    nodes.push(document.createTextNode(part));
+    if (part === "/" || part === "\\") {
+      nodes.push(document.createElement("wbr"));
+    }
+  }
+  return nodes;
+}
+
+/**
+ * Lightweight zero-dependency code editor with synchronized line-number gutter.
+ */
+export function codeEditor(attrs = {}) {
+  const { onInput, minHeight, readOnly, className, ...rest } = attrs;
+  const gutter = el("pre", { className: "mg-code-gutter", "aria-hidden": "true" });
+  const updateGutter = (val) => {
+    const count = Math.max(1, String(val ?? "").split("\n").length);
+    const lines = [];
+    for (let i = 1; i <= count; i += 1) lines.push(String(i));
+    gutter.textContent = lines.join("\n");
+  };
+  updateGutter(rest.value ?? "");
+
+  const input = el("textarea", {
+    ...rest,
+    readOnly: Boolean(readOnly),
+    className: `mg-code-editor-input ${className || ""}`.trim(),
+    spellcheck: false,
+    wrap: "off",
+    style: minHeight ? { minHeight } : undefined,
+    onInput: (e) => {
+      updateGutter(e.target.value);
+      onInput?.(e);
+    },
+    onScroll: (e) => {
+      gutter.scrollTop = e.target.scrollTop;
+    },
+  });
+
+  return el("div", { className: `mg-code-editor ${readOnly ? "is-readonly" : ""}` }, gutter, input);
 }
 
 export function buildSampleArgsFromSchema(schema) {

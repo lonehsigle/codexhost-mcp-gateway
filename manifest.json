@@ -5,24 +5,24 @@
     "en": "MCP Unified Gateway",
     "zh-CN": "MCP 聚合网关"
   },
-  "version": "0.3.3",
+  "version": "0.4.0",
   "author": "lonehsigle",
   "repository": "https://github.com/lonehsigle/codexhost-mcp-gateway",
   "description": {
-    "en": "Aggregate any MCP servers and HTTP APIs with custom categories into one local MCP endpoint, with zero-config CodexHost session Smart Doc Import, live browser OAuth 2.1 sign-in, one-click config copy, AI client sync, and customizable storage path.",
-    "zh-CN": "将任意 MCP 与 HTTP API 自由分类聚合为本地唯一 MCP 网关，支持文档智能导入（本地提取 + 一键调用 CodexHost 会话免配置解析）、OAuth 2.1 浏览器实时授权续期、一键复制配置、本机 AI 同步与自定义存放路径。"
+    "en": "Aggregate any MCP servers and HTTP APIs with custom categories into one local MCP endpoint, with one-click local AI client MCP scan, 22+ AI targets master-detail sync, zero-config CodexHost session Smart Doc Import, live browser OAuth 2.1, and slide-out drawers.",
+    "zh-CN": "将任意 MCP 与 HTTP API 自由分类聚合为本地唯一 MCP 网关，支持一键扫描收拢本机已有 MCP、22+ AI 客户端主从分栏同步、零配置 CodexHost 会话智能导入、OAuth 2.1 浏览器实时授权、右侧抽屉工具清单与自定义存放路径。"
   },
   "details": {
-    "en": "## Overview\n\n**MCP Unified Gateway** aggregates any upstream MCP servers (`stdio`, `Streamable HTTP`, `SSE`) and arbitrary HTTP APIs (form, cURL paste, or OpenAPI 3 import) under your own custom categories, exposing **one unified local Streamable HTTP MCP endpoint**.\n\n### Highlights\n\n- **One Local MCP, Zero Context Bloat**: Default progressive discovery mode exposes 4 meta-tools (`hub_list_categories`, `hub_search_tools`, `hub_describe_tool`, `hub_call_tool`) plus direct per-category endpoints (`/mcp/c/<slug>`).\n- **Full CRUD for Everything**: Create, edit, search, toggle, and delete categories, upstream MCPs, custom HTTP APIs, per-tool overrides, and AI client targets.\n- **One-Click Copy & AI Sync**: Copy ready-to-use snippets for Claude Code, Codex TOML, Cursor, Antigravity, generic HTTP JSON, or Group Chat instructions — or write the single gateway directly into local AI client configs with automatic backup.\n- **Custom Storage Path**: Choose and migrate where your gateway config, secrets, logs, and backups are stored on disk.",
-    "zh-CN": "## 功能简介\n\n**MCP 聚合网关（MCP Unified Gateway）** 可以把市面上任意上游 MCP（`stdio`、`Streamable HTTP`、`SSE`）以及任意普通 HTTP API（表单、粘贴 cURL 一键解析、OpenAPI 3 导入）统一收拢并自由分类，聚合为**本机唯一一个 Streamable HTTP MCP 网关**。\n\n### 核心特性\n\n- **唯一本地 MCP，不撑爆上下文**：总入口默认提供渐进式发现模式（仅暴露 4 个元工具：`hub_list_categories`、`hub_search_tools`、`hub_describe_tool`、`hub_call_tool`），同时为每个分类生成直连端点（`/mcp/c/<slug>`），增删工具热生效无需重启客户端。\n- **全套增删查改（CRUD）**：支持分类、上游 MCP、自定义 HTTP API、工具级归类/开关与 AI 同步目标的完整增删查改。\n- **一键复制与本机 AI 同步**：支持按总入口或单分类一键复制 Claude Code / Codex TOML / Cursor / Antigravity / 通用 JSON / 群聊调用指引，也可一键把唯一网关写入本机主流 AI 客户端配置（写入前自动备份）。\n- **自定义数据存放目录**：支持在插件设置中自由指定本地存放目录，支持一键迁移已有数据或恢复默认。"
+    "en": "## Overview\n\n**MCP Unified Gateway** aggregates any upstream MCP servers (`stdio`, `Streamable HTTP`, `SSE`) and arbitrary HTTP APIs (form, cURL paste, or OpenAPI 3 import) under your own custom categories, exposing **one unified local Streamable HTTP MCP endpoint**.\n\n### Highlights\n\n- **One Local MCP, Zero Context Bloat**: Default progressive discovery mode exposes 4 meta-tools (`hub_list_categories`, `hub_search_tools`, `hub_describe_tool`, `hub_call_tool`) plus direct per-category endpoints (`/mcp/c/<slug>`).\n- **One-Click Local MCP Consolidation**: Automatically scans installed AI client configs to pull existing MCPs into the gateway (expanding VS Code `${userHome}` while protecting vendor built-ins and preventing self-gateway / CodexHost loopback cycles).\n- **22+ AI Clients Master-Detail Sync**: Built-in support for Codex, Claude Code, Antigravity, Cursor, VS Code (JSONC metadata-preserving), Copilot CLI, OpenCode, ZCode, Hermes YAML, Grok, Pi, OMP, Qwen Code, Kiro, Kimi, Devin CLI, and more — with inline path editing, read-only native config preview, and automatic backups.\n- **Zero-Config Smart Import & Slide-Out Drawers**: Parse docs/URLs via active CodexHost sessions, browse MCP Official Registry / MCP.so with a line-numbered live JSON editor, filter by Needs Attention, batch probe, and inspect tools in right slide-out drawers.",
+    "zh-CN": "## 功能简介\n\n**MCP 聚合网关（MCP Unified Gateway）** 可以把市面上任意上游 MCP（`stdio`、`Streamable HTTP`、`SSE`）以及任意普通 HTTP API（表单、粘贴 cURL 一键解析、OpenAPI 3 导入）统一收拢并自由分类，聚合为**本机唯一一个 Streamable HTTP MCP 网关**。\n\n### 核心特性\n\n- **唯一本地 MCP，不撑爆上下文**：总入口默认提供渐进式发现模式（仅暴露 4 个元工具：`hub_list_categories`、`hub_search_tools`、`hub_describe_tool`、`hub_call_tool`），同时为每个分类生成直连端点（`/mcp/c/<slug>`），增删工具热生效无需重启客户端。\n- **本机已有 MCP 一键扫描收拢**：自动扫描本机已安装的各 AI 客户端配置，一键将分散的 MCP 合并导入网关并归类，自动展开 VS Code `${userHome}` 变量，并自动跳过厂商内置 MCP 与网关/CodexHost 本地回环防套娃。\n- **22+ AI 客户端主从分栏同步**：覆盖 Codex、Claude Code、Antigravity、Cursor、VS Code（JSONC 元数据保留）、Copilot CLI、OpenCode、ZCode、Hermes YAML、Grok、Pi、OMP、Qwen Code、Kiro、Kimi、Devin CLI 等 22 个内置目标及自定义目标，支持行内修改路径/恢复默认、带行号原生配置预览与写入前自动备份。\n- **右侧抽屉工作流与零配置会话解析**：提供「需要处理」计数筛选、批量探测、右侧滑出工具清单/编辑抽屉、带行号实时识别 JSON 编辑器与 MCP 官方/社区目录入口，以及免填 API Key 的 CodexHost 会话智能导入与 OAuth 2.1 浏览器实时授权。"
   },
   "categories": ["integrations", "tools", "workflow"],
   "icon": "assets/icon.png",
   "screenshots": [
     "assets/preview-catalog.png",
-    "assets/preview-smart-import.png",
     "assets/preview-targets.png",
-    "assets/preview-settings.png"
+    "assets/preview-smart-import.png",
+    "assets/preview-dark-drawer.png"
   ],
   "page": {
     "apiVersion": 1,

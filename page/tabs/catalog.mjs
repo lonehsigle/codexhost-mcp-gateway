@@ -1,8 +1,19 @@
 /**
- * Tab 1: Catalog & Categories — left custom category tree + right MCP & HTTP API cards with full CRUD.
+ * Tab 1: Catalog & Categories — left custom category tree + right MCP & HTTP API workspace.
+ * Includes Needs Attention status filter, local MCP discovery pill, batch probe, and tools drawer entry.
  */
 
 import { el, formatShortTime, svgIcon } from "../dom.mjs";
+
+function upstreamNeedsAttention(upstream, oauthMap) {
+  if (upstream.enabled === false) return false;
+  const oauthInfo = oauthMap[upstream.id] || null;
+  if (upstream.lastProbeError) return true;
+  if (upstream.transport !== "stdio" && upstream.authRequired && !oauthInfo?.authorized) return true;
+  if (oauthInfo?.authorized && oauthInfo?.expired) return true;
+  if (!upstream.lastProbedAt) return true;
+  return false;
+}
 
 export function renderCatalogTab({ state, t, actions }) {
   const overview = state.overview;
@@ -12,10 +23,13 @@ export function renderCatalogTab({ state, t, actions }) {
   const allTools = overview.tools || [];
   const oauthMap = overview.oauthStatusByUpstream || {};
   const catById = new Map(categories.map((c) => [c.id, c]));
+  const newLocalCount = overview.localScan?.newImportableCount || 0;
 
   const uncategorizedCount =
     upstreams.filter((u) => !u.categoryId).length + apis.filter((a) => !a.categoryId).length;
   const totalResources = upstreams.length + apis.length;
+  const attentionCount = upstreams.filter((u) => upstreamNeedsAttention(u, oauthMap)).length;
+  const enabledUpstreams = upstreams.filter((u) => u.enabled !== false);
 
   // ---------- Left Categories Sidebar ----------
   const catList = el("div", { className: "mg-cat-list" });
@@ -156,7 +170,77 @@ export function renderCatalogTab({ state, t, actions }) {
     catList,
   );
 
-  // ---------- Right Workspace: Search + Filters + Cards ----------
+  // ---------- Right Workspace: Quick Status Filter + Local Discovery Pill + Search + Batch Probe ----------
+  const quickFilterRow = el(
+    "div",
+    { className: "mg-toolbar-top" },
+    el(
+      "div",
+      { className: "mg-toolbar-left" },
+      el(
+        "div",
+        { className: "mg-seg-filter", role: "group", "aria-label": t("catalog.statusAll") },
+        el(
+          "button",
+          {
+            type: "button",
+            className: `mg-seg-btn ${state.statusFilter !== "attention" ? "is-active" : ""}`,
+            "aria-pressed": String(state.statusFilter !== "attention"),
+            onClick: () => {
+              state.statusFilter = "all";
+              actions.rerender();
+            },
+          },
+          el("span", {}, t("catalog.filterTabAll")),
+          el("span", { className: "mg-seg-count" }, String(totalResources)),
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: `mg-seg-btn ${state.statusFilter === "attention" ? "is-active" : ""}`,
+            "aria-pressed": String(state.statusFilter === "attention"),
+            onClick: () => {
+              state.statusFilter = state.statusFilter === "attention" ? "all" : "attention";
+              actions.rerender();
+            },
+          },
+          el("span", {}, t("catalog.filterTabAttention")),
+          el(
+            "span",
+            { className: `mg-seg-count ${attentionCount > 0 ? "is-warn" : ""}` },
+            String(attentionCount),
+          ),
+        ),
+      ),
+      newLocalCount > 0
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "mg-discover-pill",
+              onClick: () => actions.openLocalScanModal(),
+            },
+            svgIcon("radar", 13),
+            t("catalog.discoverLocalPill", { count: newLocalCount }),
+          )
+        : null,
+    ),
+    enabledUpstreams.length > 0
+      ? el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-sm",
+            disabled: Boolean(state.batchProbing),
+            onClick: () => actions.probeBatchUpstreams(),
+          },
+          svgIcon("refresh", 12),
+          state.batchProbing ? t("action.probeBatchBusy") : t("action.probeBatch"),
+        )
+      : null,
+  );
+
   const searchInput = el("input", {
     type: "text",
     className: "mg-input mg-search-input",
@@ -206,6 +290,7 @@ export function renderCatalogTab({ state, t, actions }) {
         },
       },
       el("option", { value: "all", selected: state.statusFilter === "all" }, t("catalog.statusAll")),
+      el("option", { value: "attention", selected: state.statusFilter === "attention" }, t("catalog.statusAttention")),
       el("option", { value: "enabled", selected: state.statusFilter === "enabled" }, t("catalog.statusEnabled")),
       el("option", { value: "disabled", selected: state.statusFilter === "disabled" }, t("catalog.statusDisabled")),
     ),
@@ -222,6 +307,9 @@ export function renderCatalogTab({ state, t, actions }) {
     if (state.typeFilter !== "all" && state.typeFilter !== kind) return false;
     if (state.statusFilter === "enabled" && item.enabled === false) return false;
     if (state.statusFilter === "disabled" && item.enabled !== false) return false;
+    if (state.statusFilter === "attention") {
+      if (kind !== "mcp" || !upstreamNeedsAttention(item, oauthMap)) return false;
+    }
     if (state.selectedCategory === "uncategorized") {
       if (item.categoryId) return false;
     } else if (state.selectedCategory !== "all") {
@@ -256,7 +344,7 @@ export function renderCatalogTab({ state, t, actions }) {
     const isRemote = upstream.transport !== "stdio";
     const needsAuth = isRemote && Boolean(upstream.authRequired) && !oauthInfo?.authorized;
     const expanded = state.expandedUpstreams.has(upstream.id);
-    const probing = state.probingIds.has(upstream.id);
+    const probing = state.probingIds.has(upstream.id) || Boolean(state.batchProbing && upstream.enabled !== false);
     const subtitle =
       upstream.transport === "stdio"
         ? `${upstream.command} ${(upstream.args || []).join(" ")}`.trim()
@@ -264,24 +352,36 @@ export function renderCatalogTab({ state, t, actions }) {
 
     const toolsBox = el("div", { className: "mg-tools-box" });
     if (relatedTools.length === 0) {
-      toolsBox.append(
-        el("div", { className: "mg-hint" }, t("catalog.noProbedTools")),
-      );
+      toolsBox.append(el("div", { className: "mg-hint" }, t("catalog.noProbedTools")));
     } else {
       toolsBox.append(
         el(
-          "button",
-          {
-            type: "button",
-            className: "mg-tools-toggle",
-            onClick: () => {
-              if (expanded) state.expandedUpstreams.delete(upstream.id);
-              else state.expandedUpstreams.add(upstream.id);
-              actions.rerender();
+          "div",
+          { className: "mg-tools-bar" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-tools-toggle",
+              onClick: () => {
+                if (expanded) state.expandedUpstreams.delete(upstream.id);
+                else state.expandedUpstreams.add(upstream.id);
+                actions.rerender();
+              },
             },
-          },
-          svgIcon(expanded ? "chevronDown" : "chevronRight", 13),
-          t("catalog.toolsHeader", { count: relatedTools.length }),
+            svgIcon(expanded ? "chevronDown" : "chevronRight", 13),
+            t("catalog.toolsHeader", { count: relatedTools.length }),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-sm mg-btn-ghost",
+              onClick: () => actions.openToolsDrawer(upstream),
+            },
+            svgIcon("externalLink", 12),
+            t("action.viewTools"),
+          ),
         ),
       );
 
@@ -304,7 +404,10 @@ export function renderCatalogTab({ state, t, actions }) {
                     ? el(
                         "span",
                         { className: "mg-badge" },
-                        el("span", { className: "mg-cat-dot", style: { width: "6px", height: "6px", background: toolCat.color } }),
+                        el("span", {
+                          className: "mg-cat-dot",
+                          style: { width: "6px", height: "6px", background: toolCat.color },
+                        }),
                         toolCat.name,
                       )
                     : null,
@@ -362,7 +465,10 @@ export function renderCatalogTab({ state, t, actions }) {
                 ? el(
                     "span",
                     { className: "mg-badge" },
-                    el("span", { className: "mg-cat-dot", style: { width: "6px", height: "6px", background: cat.color } }),
+                    el("span", {
+                      className: "mg-cat-dot",
+                      style: { width: "6px", height: "6px", background: cat.color },
+                    }),
                     cat.name,
                   )
                 : el("span", { className: "mg-badge" }, t("catalog.uncategorized")),
@@ -512,7 +618,10 @@ export function renderCatalogTab({ state, t, actions }) {
                 ? el(
                     "span",
                     { className: "mg-badge" },
-                    el("span", { className: "mg-cat-dot", style: { width: "6px", height: "6px", background: cat.color } }),
+                    el("span", {
+                      className: "mg-cat-dot",
+                      style: { width: "6px", height: "6px", background: cat.color },
+                    }),
                     cat.name,
                   )
                 : el("span", { className: "mg-badge" }, t("catalog.uncategorized")),
@@ -599,7 +708,9 @@ export function renderCatalogTab({ state, t, actions }) {
             el("strong", {}, activeCat.name),
             el("span", { className: "mg-badge mg-mono" }, catUrl),
           ),
-          activeCat.description ? el("div", { className: "mg-hint", style: { marginTop: "4px" } }, activeCat.description) : null,
+          activeCat.description
+            ? el("div", { className: "mg-hint", style: { marginTop: "4px" } }, activeCat.description)
+            : null,
         ),
         el(
           "button",
@@ -615,37 +726,55 @@ export function renderCatalogTab({ state, t, actions }) {
     );
   }
 
-  rightMain.append(toolbar);
+  rightMain.append(quickFilterRow, toolbar);
+
   if (shownCount === 0) {
+    const hasResources = totalResources > 0;
     rightMain.append(
       el(
         "div",
         { className: "mg-empty" },
-        el("div", { className: "mg-empty-icon" }, svgIcon("hub", 22)),
-        el("h3", {}, t("catalog.emptyTitle")),
-        el("p", {}, t("catalog.emptyDesc")),
-        el(
-          "div",
-          { style: { display: "flex", justifyContent: "center", gap: "8px", flexWrap: "wrap" } },
-          el(
-            "button",
-            { type: "button", className: "mg-btn mg-btn-primary", onClick: () => actions.openSmartImportModal() },
-            svgIcon("sparkles", 13),
-            t("action.smartImport"),
-          ),
-          el(
-            "button",
-            { type: "button", className: "mg-btn", onClick: () => actions.openMcpModal(null) },
-            svgIcon("plus", 13),
-            t("action.addMcp"),
-          ),
-          el(
-            "button",
-            { type: "button", className: "mg-btn", onClick: () => actions.openApiModal(null) },
-            svgIcon("globe", 13),
-            t("action.addApi"),
-          ),
-        ),
+        el("div", { className: "mg-empty-icon" }, svgIcon(hasResources ? "search" : "hub", 22)),
+        el("h3", {}, hasResources ? t("catalog.emptyFilteredTitle") : t("catalog.emptyTitle")),
+        el("p", {}, hasResources ? t("catalog.emptyFilteredDesc") : t("catalog.emptyDesc")),
+        hasResources
+          ? el(
+              "div",
+              { style: { display: "flex", justifyContent: "center", gap: "8px", flexWrap: "wrap" } },
+              el(
+                "button",
+                { type: "button", className: "mg-btn", onClick: () => actions.resetFilters() },
+                t("catalog.clearFilters"),
+              ),
+            )
+          : el(
+              "div",
+              { style: { display: "flex", justifyContent: "center", gap: "8px", flexWrap: "wrap" } },
+              el(
+                "button",
+                { type: "button", className: "mg-btn mg-btn-primary", onClick: () => actions.openSmartImportModal() },
+                svgIcon("sparkles", 13),
+                t("action.smartImport"),
+              ),
+              el(
+                "button",
+                { type: "button", className: "mg-btn", onClick: () => actions.openLocalScanModal() },
+                svgIcon("radar", 13),
+                t("action.scanLocal"),
+              ),
+              el(
+                "button",
+                { type: "button", className: "mg-btn", onClick: () => actions.openMcpModal(null) },
+                svgIcon("plus", 13),
+                t("action.addMcp"),
+              ),
+              el(
+                "button",
+                { type: "button", className: "mg-btn", onClick: () => actions.openApiModal(null) },
+                svgIcon("globe", 13),
+                t("action.addApi"),
+              ),
+            ),
       ),
     );
   } else {

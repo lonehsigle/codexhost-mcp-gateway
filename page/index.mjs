@@ -27,7 +27,14 @@ export async function mount(root, api) {
     statusFilter: "all",
     expandedUpstreams: new Set(),
     probingIds: new Set(),
+    batchProbing: false,
     syncingTargetIds: new Set(),
+    selectedTargetId: null,
+    showUninstalledTargets: false,
+    editingTargetPathId: null,
+    editingTargetPathDraft: "",
+    targetScopeDrafts: {},
+    targetServerNameDrafts: {},
     copyScopeSlug: null,
     copyFormat: "claudeCode",
     playgroundToolId: "",
@@ -189,15 +196,29 @@ export async function mount(root, api) {
       render();
     },
 
-    openMcpModal: (upstream) => {
+    resetFilters: () => {
+      state.search = "";
+      state.typeFilter = "all";
+      state.statusFilter = "all";
+      state.selectedCategory = "all";
+      render();
+    },
+
+    initLocalScanSelection: (modal) => {
+      const candidates = state.overview?.localScan?.candidates || [];
+      modal.scanSelected = new Set(candidates.filter((c) => !c.alreadyInGateway).map((c) => c.candidateKey));
+    },
+
+    openMcpModal: (upstream, initialMode = "form") => {
       const defaultCat =
         state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
           ? state.selectedCategory
           : null;
-      state.modal = {
+      const modal = {
         type: "mcp",
-        mode: "form",
+        mode: upstream ? "form" : initialMode,
         jsonText: "",
+        scanSelected: new Set(),
         error: null,
         busy: false,
         draft: {
@@ -216,7 +237,102 @@ export async function mount(root, api) {
           enabled: upstream?.enabled !== false,
         },
       };
+      if (modal.mode === "scan") {
+        actions.initLocalScanSelection(modal);
+      }
+      state.modal = modal;
       render();
+    },
+
+    openLocalScanModal: () => {
+      actions.openMcpModal(null, "scan");
+    },
+
+    refreshLocalScan: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "mcp") return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("upstreams/scan-local");
+        if (state.overview && res.localScan) {
+          state.overview.localScan = res.localScan;
+        }
+        if (state.modal === modal) {
+          actions.initLocalScanSelection(modal);
+        }
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (state.modal === modal) {
+          modal.busy = false;
+          render();
+        }
+      }
+    },
+
+    submitLocalMcpImport: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "mcp") return;
+      const keys = [...(modal.scanSelected || [])];
+      if (keys.length === 0) return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("upstreams/import-local", {
+          candidateKeys: keys,
+          categoryId: modal.draft.categoryId || null,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(
+          res.skipped > 0
+            ? t("toast.localImportSkipped", { count: res.count, skipped: res.skipped })
+            : t("toast.localImportDone", { count: res.count }),
+        );
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    openToolsDrawer: (upstream) => {
+      if (!upstream) return;
+      state.modal = {
+        type: "tools-drawer",
+        upstreamId: upstream.id,
+      };
+      render();
+    },
+
+    probeBatchUpstreams: async () => {
+      if (state.batchProbing) return;
+      state.batchProbing = true;
+      render();
+      try {
+        const res = await invoke("upstreams/probe-batch", {});
+        applyOverview(res.overview);
+        const authSuffix =
+          res.authRequired > 0 ? t("toast.probeBatchAuthSuffix", { count: res.authRequired }) : "";
+        toast(
+          t("toast.probeBatchDone", {
+            passed: res.passed || 0,
+            failed: res.failed || 0,
+            authSuffix,
+          }),
+          (res.failed || 0) > 0 && (res.passed || 0) === 0,
+        );
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.batchProbing = false;
+        render();
+      }
     },
 
     submitMcpModal: async (payload) => {
@@ -924,11 +1040,46 @@ export async function mount(root, api) {
       try {
         const res = await invoke("targets/delete", { id });
         applyOverview(res.overview);
+        if (state.selectedTargetId === id) state.selectedTargetId = null;
         toast(t("toast.deleted"));
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), true);
       }
       render();
+    },
+
+    saveTargetPathInline: async (targetId, nextPath) => {
+      try {
+        const trimmed = String(nextPath ?? "").trim();
+        const res = await invoke("targets/set-path", { targetId, path: trimmed });
+        applyOverview(res.overview);
+        state.editingTargetPathId = null;
+        state.editingTargetPathDraft = "";
+        toast(trimmed ? t("toast.saved") : t("toast.pathReset"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    openTargetRawConfig: async (target) => {
+      if (!target) return;
+      try {
+        const res = await invoke("targets/read-raw", { targetId: target.id });
+        state.modal = {
+          type: "raw-config",
+          targetId: res.targetId,
+          targetName: res.targetName || target.name,
+          path: res.path || target.path,
+          format: res.format || target.format,
+          exists: Boolean(res.exists),
+          truncated: Boolean(res.truncated),
+          rawText: res.rawText || "",
+        };
+        render();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
     },
 
     syncTarget: async (params) => {
@@ -937,6 +1088,8 @@ export async function mount(root, api) {
       try {
         const res = await invoke("targets/sync", params);
         applyOverview(res.overview);
+        delete state.targetScopeDrafts[params.targetId];
+        delete state.targetServerNameDrafts[params.targetId];
         const found = (res.overview?.targets || []).find((x) => x.id === params.targetId);
         toast(
           params.remove
@@ -1236,10 +1389,11 @@ export async function mount(root, api) {
 
     // Segmented Navigation
     const resourceCount = overview ? (overview.upstreams?.length || 0) + (overview.apis?.length || 0) : 0;
+    const syncedTargetsCount = (overview?.targets || []).filter((tg) => tg.synced).length;
     const logsCount = overview?.logs?.length || 0;
     const navItems = [
       { key: "catalog", label: t("nav.catalog"), icon: "folder", badge: resourceCount },
-      { key: "targets", label: t("nav.targets"), icon: "share", badge: 0 },
+      { key: "targets", label: t("nav.targets"), icon: "share", badge: syncedTargetsCount },
       { key: "playground", label: t("nav.playground"), icon: "terminal", badge: logsCount },
       { key: "settings", label: t("nav.settings"), icon: "sliders", badge: 0 },
     ];

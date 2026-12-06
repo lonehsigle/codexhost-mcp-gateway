@@ -386,62 +386,277 @@ export function parseCurlCommand(curlText) {
 }
 
 /**
- * Parse standard mcpServers JSON into an array of normalized upstream MCP drafts.
+ * Expand VS Code `${userHome}` placeholders into the local machine's home directory.
+ */
+export function expandUserHomePlaceholder(value, homeDir) {
+  const str = String(value ?? "");
+  if (!homeDir || !str.includes("${userHome}")) return str;
+  const posixHome = String(homeDir).replaceAll("\\", "/").replace(/\/+$/, "");
+  const nativeHome = String(homeDir).replace(/[\\/]+$/, "");
+  return str.replace(/\$\{userHome\}([\\/]?)/g, (_m, sep) => {
+    if (sep === "/") return `${posixHome}/`;
+    if (sep === "\\") return `${nativeHome}\\`;
+    return str.includes("/") && !str.includes("\\") ? posixHome : nativeHome;
+  });
+}
+
+/**
+ * Detect legacy SSE URLs ending with `/sse`.
+ */
+export function isLikelySseUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl ?? "").trim());
+    return /\/sse\/?$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalize a single upstream MCP transport config from heterogeneous client formats
+ * (standard mcpServers, OpenCode local/remote, Antigravity serverUrl, Codex TOML, etc.).
+ */
+export function normalizeUpstreamConfig(name, cfg, { homeDir = "" } = {}) {
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return null;
+  const rawType = String(cfg.type ?? cfg.transport ?? "").trim().toLowerCase();
+  const rawUrl = cfg.url ?? cfg.serverUrl ?? cfg.httpUrl ?? cfg.endpoint;
+  const expand = (val) => (homeDir ? expandUserHomePlaceholder(val, homeDir) : String(val ?? ""));
+
+  // OpenCode style: { type: "local", command: ["npx", "-y", "..."], environment: {...} }
+  if (Array.isArray(cfg.command) && cfg.command.length > 0) {
+    const [cmd, ...rest] = cfg.command.map((item) => expand(item));
+    if (!cmd.trim()) return null;
+    const rawEnv = cfg.environment ?? cfg.env;
+    const env = {};
+    if (rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)) {
+      for (const [k, v] of Object.entries(rawEnv)) {
+        const key = String(k).trim();
+        if (key && v !== undefined && v !== null) env[key] = expand(v);
+      }
+    }
+    return {
+      name: String(name ?? "").trim() || "mcp",
+      transport: "stdio",
+      command: cmd.trim(),
+      args: rest,
+      cwd: typeof cfg.cwd === "string" && cfg.cwd.trim() ? expand(cfg.cwd.trim()) : "",
+      env,
+      headers: {},
+      url: "",
+      description: typeof cfg.description === "string" ? cfg.description.trim() : "",
+    };
+  }
+
+  // HTTP / SSE / Streamable HTTP / OpenCode remote
+  const urlStr = typeof rawUrl === "string" ? expand(rawUrl.trim()) : "";
+  if (
+    urlStr &&
+    (!cfg.command ||
+      rawType === "http" ||
+      rawType === "sse" ||
+      rawType === "remote" ||
+      rawType === "streamable_http" ||
+      rawType === "streamable-http")
+  ) {
+    const transport =
+      rawType === "sse" || ((!rawType || rawType === "remote") && isLikelySseUrl(urlStr)) ? "sse" : "http";
+    const rawHeaders = cfg.headers ?? cfg.http_headers;
+    const headers = {};
+    if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        const key = String(k).trim();
+        if (key && v !== undefined && v !== null) headers[key] = expand(v);
+      }
+    }
+    if (typeof cfg.bearerToken === "string" && cfg.bearerToken.trim() && !headers.Authorization) {
+      headers.Authorization = `Bearer ${cfg.bearerToken.trim()}`;
+    }
+    return {
+      name: String(name ?? "").trim() || "mcp",
+      transport,
+      url: urlStr,
+      headers,
+      command: "",
+      args: [],
+      cwd: "",
+      env: {},
+      description: typeof cfg.description === "string" ? cfg.description.trim() : "",
+    };
+  }
+
+  // Standard stdio: { command: "npx", args: [...], env: {...}, cwd?: "..." }
+  if (typeof cfg.command === "string" && cfg.command.trim()) {
+    const rawEnv = cfg.env ?? cfg.environment;
+    const env = {};
+    if (rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)) {
+      for (const [k, v] of Object.entries(rawEnv)) {
+        const key = String(k).trim();
+        if (key && v !== undefined && v !== null) env[key] = expand(v);
+      }
+    }
+    return {
+      name: String(name ?? "").trim() || "mcp",
+      transport: "stdio",
+      command: expand(cfg.command.trim()),
+      args: Array.isArray(cfg.args) ? cfg.args.map((a) => expand(a)) : [],
+      cwd: typeof cfg.cwd === "string" && cfg.cwd.trim() ? expand(cfg.cwd.trim()) : "",
+      env,
+      headers: {},
+      url: "",
+      description: typeof cfg.description === "string" ? cfg.description.trim() : "",
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Deterministic transport fingerprint for deduplicating discovered/imported upstream MCPs.
+ */
+export function upstreamSignature(up) {
+  if (!up || typeof up !== "object") return "";
+  const sortMap = (obj) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
+    const keys = Object.keys(obj).sort();
+    if (keys.length === 0) return undefined;
+    const out = {};
+    for (const k of keys) out[k] = String(obj[k]);
+    return out;
+  };
+  if (up.transport === "stdio") {
+    return JSON.stringify({
+      transport: "stdio",
+      command: String(up.command || "").trim(),
+      args: Array.isArray(up.args) ? up.args.map(String) : [],
+      cwd: String(up.cwd || "").trim() || undefined,
+      env: sortMap(up.env),
+    });
+  }
+  return JSON.stringify({
+    transport: up.transport === "sse" ? "sse" : "http",
+    url: String(up.url || "").trim().replace(/\/+$/, ""),
+    headers: sortMap(up.headers),
+  });
+}
+
+/**
+ * Detect vendor-bundled internal MCPs (e.g. Codex `node_repl`, Claude plugin cache, Antigravity builtin)
+ * that should be skipped when scanning local clients for gateway aggregation.
+ */
+export function detectVendorBuiltinMcp(name, upstream) {
+  const lowerName = String(name ?? "").trim().toLowerCase();
+  const cmd = String(upstream?.command ?? "");
+  const args = Array.isArray(upstream?.args) ? upstream.args.map(String) : [];
+  const joined = [cmd, ...args].join(" ");
+
+  if (
+    /WindowsApps[\\/]+OpenAI\.Codex_/i.test(joined) ||
+    /Codex\.app[\\/]+Contents[\\/]+Resources/i.test(joined) ||
+    /\.codex[\\/]+plugins[\\/]+cache[\\/]+openai-bundled/i.test(joined) ||
+    /cua_node[\\/]+bin[\\/]+node_repl/i.test(joined) ||
+    (lowerName === "node_repl" && /node_repl(?:\.exe)?$/i.test(cmd.trim()))
+  ) {
+    return { isBuiltin: true, vendor: "Codex" };
+  }
+  if (/\.claude[\\/]+plugins[\\/]+cache[\\/]/i.test(joined)) {
+    return { isBuiltin: true, vendor: "Claude" };
+  }
+  if (/\.gemini[\\/]+antigravity(?:-cli)?[\\/]+builtin[\\/]/i.test(joined)) {
+    return { isBuiltin: true, vendor: "Antigravity" };
+  }
+  return { isBuiltin: false, vendor: null };
+}
+
+/**
+ * Detect loopback endpoints pointing either to this local MCP gateway itself
+ * or to CodexHost's own loopback MCP server (`:4398/mcp`), preventing self-referential loops.
+ */
+export function detectLoopbackMcp(name, upstream, { gatewayPort = 4399, gatewayHost = "127.0.0.1", gatewayServerName = "mcp-gateway" } = {}) {
+  const lowerName = String(name ?? "").trim().toLowerCase();
+  const portNum = Number(gatewayPort) || 4399;
+  const hostPattern = gatewayHost && !["127.0.0.1", "localhost", "::1"].includes(gatewayHost)
+    ? `(?:127\\.0\\.0\\.1|localhost|\\[::1\\]|${gatewayHost.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`
+    : `(?:127\\.0\\.0\\.1|localhost|\\[::1\\])`;
+  const selfRe = new RegExp(`^https?:\\/\\/${hostPattern}:${portNum}\\/mcp(?:\\b|\\/)`, "i");
+  const codexHostRe = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):4398\/mcp(?:\b|\/)/i;
+
+  const inspectUrl = (candidate) => {
+    const s = String(candidate ?? "").trim();
+    if (!s) return null;
+    if (selfRe.test(s)) return "self-gateway";
+    if (codexHostRe.test(s)) return "codexhost";
+    return null;
+  };
+
+  if (upstream?.transport !== "stdio") {
+    const hit = inspectUrl(upstream?.url);
+    if (hit) return { isLoopback: true, reason: hit };
+  } else {
+    const joined = [upstream?.command, ...(Array.isArray(upstream?.args) ? upstream.args : [])].join(" ");
+    for (const token of [upstream?.command, ...(Array.isArray(upstream?.args) ? upstream.args : [])]) {
+      const hit = inspectUrl(token);
+      if (hit) return { isLoopback: true, reason: hit };
+    }
+    if (new RegExp(`(?:127\\.0\\.0\\.1|localhost):${portNum}\\/mcp`, "i").test(joined)) {
+      return { isLoopback: true, reason: "self-gateway" };
+    }
+    if (/(?:127\.0\.0\.1|localhost):4398\/mcp/i.test(joined)) {
+      return { isLoopback: true, reason: "codexhost" };
+    }
+  }
+
+  if (lowerName === "codexhost" && String(upstream?.url || "").includes(":4398")) {
+    return { isLoopback: true, reason: "codexhost" };
+  }
+  const safeGwName = sanitizeToolName(gatewayServerName || "mcp-gateway", "mcp-gateway").toLowerCase();
+  if (
+    (lowerName === safeGwName || lowerName.startsWith(`${safeGwName}-`)) &&
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/mcp(?:\b|\/)/i.test(String(upstream?.url || "").trim())
+  ) {
+    return { isLoopback: true, reason: "self-gateway" };
+  }
+
+  return { isLoopback: false, reason: null };
+}
+
+/**
+ * Parse standard mcpServers / servers / mcp / mcp_servers JSON into an array of normalized upstream MCP drafts.
  */
 export function parseMcpServersJson(rawText) {
   const parsed = JSON.parse(String(rawText ?? ""));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Expected a JSON object containing mcpServers or server entries");
   }
+
+  // Support single-entry object with explicit name + command/url
+  if (
+    typeof parsed.name === "string" &&
+    parsed.name.trim() &&
+    (parsed.command || parsed.url || parsed.serverUrl || parsed.httpUrl || parsed.endpoint)
+  ) {
+    const single = normalizeUpstreamConfig(parsed.name, parsed);
+    if (single) return [single];
+  }
+
   const sourceMap =
-    parsed.mcpServers && typeof parsed.mcpServers === "object"
+    parsed.mcpServers && typeof parsed.mcpServers === "object" && !Array.isArray(parsed.mcpServers)
       ? parsed.mcpServers
-      : parsed.servers && typeof parsed.servers === "object"
+      : parsed.servers && typeof parsed.servers === "object" && !Array.isArray(parsed.servers)
         ? parsed.servers
-        : parsed.command || parsed.url || parsed.serverUrl || parsed.httpUrl
-          ? { imported_mcp: parsed }
-          : parsed;
+        : parsed.mcp_servers && typeof parsed.mcp_servers === "object" && !Array.isArray(parsed.mcp_servers)
+          ? parsed.mcp_servers
+          : parsed.mcp && typeof parsed.mcp === "object" && !Array.isArray(parsed.mcp)
+            ? parsed.mcp.servers && typeof parsed.mcp.servers === "object" && !Array.isArray(parsed.mcp.servers)
+              ? parsed.mcp.servers
+              : parsed.mcp
+            : parsed.command || parsed.url || parsed.serverUrl || parsed.httpUrl || parsed.endpoint
+              ? { imported_mcp: parsed }
+              : parsed;
 
   const entries = [];
   for (const [name, cfg] of Object.entries(sourceMap)) {
-    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
-    const rawUrl = cfg.url ?? cfg.serverUrl ?? cfg.httpUrl ?? cfg.endpoint;
-    const rawType = String(cfg.type ?? cfg.transport ?? "").toLowerCase();
-    if (cfg.command) {
-      entries.push({
-        name: String(name).trim() || "mcp",
-        transport: "stdio",
-        command: String(cfg.command).trim(),
-        args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
-        cwd: typeof cfg.cwd === "string" ? cfg.cwd.trim() : "",
-        env: cfg.env && typeof cfg.env === "object" ? Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, String(v)])) : {},
-        headers: {},
-        url: "",
-        description: typeof cfg.description === "string" ? cfg.description : "",
-      });
-    } else if (rawUrl) {
-      const transport = rawType === "sse" ? "sse" : "http";
-      const headers = {};
-      if (cfg.headers && typeof cfg.headers === "object") {
-        for (const [k, v] of Object.entries(cfg.headers)) {
-          headers[k] = String(v);
-        }
-      }
-      if (typeof cfg.bearerToken === "string" && cfg.bearerToken.trim() && !headers.Authorization) {
-        headers.Authorization = `Bearer ${cfg.bearerToken.trim()}`;
-      }
-      entries.push({
-        name: String(name).trim() || "mcp",
-        transport,
-        url: String(rawUrl).trim(),
-        headers,
-        command: "",
-        args: [],
-        cwd: "",
-        env: {},
-        description: typeof cfg.description === "string" ? cfg.description : "",
-      });
-    }
+    const normalized = normalizeUpstreamConfig(name, cfg);
+    if (normalized) entries.push(normalized);
   }
   if (entries.length === 0) {
     throw new Error("No valid MCP server definitions found in JSON");

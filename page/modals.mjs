@@ -18,9 +18,10 @@ import {
   parseArgsInput,
   parseCurlCommand,
   parseKeyValueLines,
+  parseMcpServersJson,
   slugify,
 } from "../shared/models.mjs";
-import { copyToClipboard, el, svgIcon } from "./dom.mjs";
+import { codeEditor, copyToClipboard, el, pathText, svgIcon } from "./dom.mjs";
 
 function categoryOptions(categories, t, includeInherit = false) {
   const opts = [];
@@ -51,9 +52,10 @@ export function renderModal({ state, t, actions }) {
   const modal = state.modal;
   if (!modal) return null;
 
+  const isDrawer = ["mcp", "api", "tool", "tools-drawer", "raw-config"].includes(modal.type);
   const close = () => actions.closeModal();
   const box = el("div", {
-    className: "mg-modal",
+    className: `mg-modal ${isDrawer ? "mg-drawer" : ""}`.trim(),
     role: "dialog",
     "aria-modal": "true",
     onClick: (e) => e.stopPropagation(),
@@ -62,7 +64,7 @@ export function renderModal({ state, t, actions }) {
   const backdrop = el(
     "div",
     {
-      className: "mg-modal-backdrop",
+      className: `mg-modal-backdrop ${isDrawer ? "is-drawer" : ""}`.trim(),
       onClick: close,
     },
     box,
@@ -242,12 +244,89 @@ export function renderModal({ state, t, actions }) {
             },
             t("modal.mcpTabJson"),
           ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "scan" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "scan";
+                modal.error = null;
+                actions.initLocalScanSelection(modal);
+                actions.rerender();
+              },
+            },
+            t("modal.mcpTabScan"),
+          ),
         ),
       );
     }
 
     if (mode === "json") {
+      const communityUrl = String(state.locale ?? "").toLowerCase().startsWith("zh")
+        ? "https://mcp.so/zh"
+        : "https://mcp.so/";
+      const jsonPreview = el("div", { className: "mg-json-preview", "aria-live": "polite" });
+      const updateJsonPreview = (text) => {
+        const trimmed = String(text ?? "").trim();
+        if (!trimmed) {
+          jsonPreview.textContent = "";
+          jsonPreview.className = "mg-json-preview";
+          return;
+        }
+        try {
+          const parsed = parseMcpServersJson(trimmed);
+          jsonPreview.className = "mg-json-preview is-ok";
+          jsonPreview.textContent = t("modal.jsonIdentified", {
+            count: parsed.length,
+            names: parsed.map((item) => item.name).join(" · "),
+          });
+        } catch (err) {
+          jsonPreview.className = "mg-json-preview is-err";
+          jsonPreview.textContent = err instanceof Error ? err.message : String(err);
+        }
+      };
+      updateJsonPreview(modal.jsonText || "");
+
       body.append(
+        el(
+          "div",
+          { className: "mg-discovery-bar" },
+          el(
+            "div",
+            { style: { minWidth: 0, flex: "1" } },
+            el("strong", { style: { fontSize: "12px" } }, t("modal.mcpDiscoveryTitle")),
+            el("div", { className: "mg-hint", style: { marginTop: "2px" } }, t("modal.mcpDiscoveryDesc")),
+          ),
+          el(
+            "div",
+            { className: "mg-card-actions" },
+            el(
+              "a",
+              {
+                className: "mg-btn mg-btn-sm",
+                href: "https://registry.modelcontextprotocol.io/",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                style: { textDecoration: "none" },
+              },
+              t("modal.mcpDiscoveryOfficial"),
+              svgIcon("externalLink", 11),
+            ),
+            el(
+              "a",
+              {
+                className: "mg-btn mg-btn-sm",
+                href: communityUrl,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                style: { textDecoration: "none" },
+              },
+              t("modal.mcpDiscoveryCommunity"),
+              svgIcon("externalLink", 11),
+            ),
+          ),
+        ),
         el(
           "div",
           { className: "mg-field" },
@@ -260,17 +339,161 @@ export function renderModal({ state, t, actions }) {
           "div",
           { className: "mg-field" },
           el("label", {}, t("field.jsonPaste")),
-          el("textarea", {
-            className: "mg-textarea",
-            style: { minHeight: "180px" },
+          codeEditor({
+            minHeight: "200px",
             value: modal.jsonText || "",
-            placeholder: '{\n  "mcpServers": {\n    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] }\n  }\n}',
+            dataset: { preserveFocus: "mcp-json-paste" },
+            placeholder:
+              '{\n  "mcpServers": {\n    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] }\n  }\n}',
             onInput: (e) => {
               modal.jsonText = e.target.value;
+              updateJsonPreview(modal.jsonText);
             },
           }),
         ),
+        jsonPreview,
       );
+    } else if (mode === "scan") {
+      const scan = state.overview?.localScan || { candidates: [], excludedBuiltins: [], excludedLoopbacks: [] };
+      const candidates = Array.isArray(scan.candidates) ? scan.candidates : [];
+      const importable = candidates.filter((c) => !c.alreadyInGateway);
+      const selectedSet = modal.scanSelected || new Set();
+
+      body.append(
+        el("div", { className: "mg-hint" }, t("modal.scanHint")),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.category")),
+          makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+            draft.categoryId = v || null;
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-detail-section-head", style: { marginTop: "2px" } },
+          el(
+            "span",
+            { className: "mg-hint" },
+            `${selectedSet.size} / ${importable.length}`,
+          ),
+          el(
+            "div",
+            { className: "mg-card-actions" },
+            importable.length > 0
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm mg-btn-ghost",
+                    onClick: () => {
+                      modal.scanSelected = new Set(importable.map((c) => c.candidateKey));
+                      actions.rerender();
+                    },
+                  },
+                  t("action.selectAll"),
+                )
+              : null,
+            importable.length > 0
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm mg-btn-ghost",
+                    onClick: () => {
+                      modal.scanSelected = new Set();
+                      actions.rerender();
+                    },
+                  },
+                  t("action.selectNone"),
+                )
+              : null,
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm",
+                disabled: Boolean(modal.busy),
+                onClick: () => actions.refreshLocalScan(),
+              },
+              svgIcon("refresh", 12),
+              t("action.refresh"),
+            ),
+          ),
+        ),
+      );
+
+      if (candidates.length === 0) {
+        body.append(el("div", { className: "mg-panel mg-hint" }, t("modal.scanEmpty")));
+      } else {
+        const scanList = el("div", { className: "mg-stack", style: { gap: "6px" } });
+        for (const cand of candidates) {
+          const checked = selectedSet.has(cand.candidateKey);
+          const clientsText = (cand.presentIn || []).map((p) => p.targetName).join(", ");
+          scanList.append(
+            el(
+              "label",
+              {
+                className: `mg-tool-row ${cand.alreadyInGateway ? "is-disabled" : ""}`,
+                style: { cursor: cand.alreadyInGateway ? "default" : "pointer" },
+              },
+              el(
+                "div",
+                { style: { display: "flex", alignItems: "flex-start", gap: "9px", flex: "1", minWidth: 0 } },
+                el("input", {
+                  type: "checkbox",
+                  checked: !cand.alreadyInGateway && checked,
+                  disabled: Boolean(cand.alreadyInGateway),
+                  style: { marginTop: "3px" },
+                  onChange: (e) => {
+                    if (e.target.checked) selectedSet.add(cand.candidateKey);
+                    else selectedSet.delete(cand.candidateKey);
+                    actions.rerender();
+                  },
+                }),
+                el(
+                  "div",
+                  { style: { minWidth: 0, flex: "1" } },
+                  el(
+                    "div",
+                    { className: "mg-card-title-row" },
+                    el("span", { className: "mg-tool-name" }, cand.name),
+                    el("span", { className: "mg-badge mg-badge-mcp" }, String(cand.transport || "stdio").toUpperCase()),
+                    cand.alreadyInGateway
+                      ? el("span", { className: "mg-badge mg-badge-ok" }, t("modal.scanAlreadyIn"))
+                      : null,
+                  ),
+                  el("div", { className: "mg-tool-desc mg-mono" }, cand.preview || ""),
+                  el("div", { className: "mg-hint", style: { marginTop: "2px" } }, t("modal.scanPresentIn", { clients: clientsText })),
+                ),
+              ),
+            ),
+          );
+        }
+        body.append(scanList);
+      }
+
+      if ((scan.excludedBuiltins || []).length > 0 || (scan.excludedLoopbacks || []).length > 0) {
+        const notes = el("div", { className: "mg-stack", style: { gap: "6px", marginTop: "4px" } });
+        if ((scan.excludedBuiltins || []).length > 0) {
+          notes.append(
+            el("div", { className: "mg-hint" }, t("modal.scanSkippedBuiltins", { count: scan.excludedBuiltins.length })),
+            el(
+              "div",
+              { className: "mg-native-chips" },
+              scan.excludedBuiltins.map((b) =>
+                el("span", { className: "mg-badge" }, `${b.name} · ${b.vendor || "Built-in"}`),
+              ),
+            ),
+          );
+        }
+        if ((scan.excludedLoopbacks || []).length > 0) {
+          notes.append(
+            el("div", { className: "mg-hint" }, t("modal.scanSkippedLoopbacks", { count: scan.excludedLoopbacks.length })),
+          );
+        }
+        body.append(notes);
+      }
     } else {
       body.append(
         el(
@@ -437,6 +660,7 @@ export function renderModal({ state, t, actions }) {
       }
     }
 
+    const scanSelectedCount = modal.scanSelected ? modal.scanSelected.size : 0;
     box.append(
       header(draft.id ? t("modal.mcpEdit") : t("modal.mcpCreate")),
       body,
@@ -449,10 +673,12 @@ export function renderModal({ state, t, actions }) {
           {
             type: "button",
             className: "mg-btn mg-btn-primary",
-            disabled: Boolean(modal.busy),
+            disabled: Boolean(modal.busy) || (mode === "scan" && scanSelectedCount === 0),
             onClick: () => {
               if (mode === "json") {
                 actions.submitMcpJsonImport();
+              } else if (mode === "scan") {
+                actions.submitLocalMcpImport();
               } else {
                 actions.submitMcpModal({
                   ...draft,
@@ -463,7 +689,11 @@ export function renderModal({ state, t, actions }) {
               }
             },
           },
-          mode === "json" ? t("action.importJson") : t("action.save"),
+          mode === "json"
+            ? t("action.importJson")
+            : mode === "scan"
+              ? t("modal.scanImportBtn", { count: scanSelectedCount })
+              : t("action.save"),
         ),
       ),
     );
@@ -573,10 +803,10 @@ export function renderModal({ state, t, actions }) {
           "div",
           { className: "mg-field" },
           el("label", {}, t("field.openApiPaste")),
-          el("textarea", {
-            className: "mg-textarea",
-            style: { minHeight: "170px" },
+          codeEditor({
+            minHeight: "190px",
             value: modal.openApiText || "",
+            dataset: { preserveFocus: "openapi-paste" },
             placeholder: '{"openapi":"3.0.0","servers":[{"url":"https://api.example.com"}],"paths":{...}}',
             onInput: (e) => {
               modal.openApiText = e.target.value;
@@ -1109,10 +1339,14 @@ export function renderModal({ state, t, actions }) {
           makeSelect(
             [
               { value: "json-mcp-servers", label: "JSON (mcpServers)" },
-              { value: "json-servers", label: "JSON (servers / VS Code)" },
-              { value: "json-mcp-remote", label: "JSON (mcp-remote)" },
+              { value: "json-antigravity", label: "JSON (Antigravity serverUrl)" },
+              { value: "json-copilot", label: "JSON (GitHub Copilot CLI)" },
+              { value: "json-servers", label: "JSONC (VS Code servers)" },
+              { value: "json-mcp-remote", label: "JSON (Claude Desktop mcp-remote)" },
               { value: "json-opencode", label: "JSON (OpenCode mcp)" },
-              { value: "codex-toml", label: "TOML (Codex mcp_servers)" },
+              { value: "json-zcode", label: "JSON (ZCode mcp.servers)" },
+              { value: "codex-toml", label: "TOML (Codex / Grok mcp_servers)" },
+              { value: "hermes-yaml", label: "YAML (Hermes mcp_servers)" },
             ],
             draft.format,
             (v) => {
@@ -1697,6 +1931,204 @@ export function renderModal({ state, t, actions }) {
               t("oauth.startBtn"),
             )
           : null,
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Discovered Tools & Probe Result Drawer ----------
+  if (modal.type === "tools-drawer") {
+    const upstream = (state.overview?.upstreams || []).find((u) => u.id === modal.upstreamId);
+    const allTools = state.overview?.tools || [];
+    const relatedTools = upstream
+      ? allTools.filter((tool) => tool.sourceType === "mcp" && tool.sourceId === upstream.id)
+      : [];
+    const catById = new Map(categories.map((c) => [c.id, c]));
+    const oauthInfo = upstream ? state.overview?.oauthStatusByUpstream?.[upstream.id] || null : null;
+    const isRemote = upstream && upstream.transport !== "stdio";
+    const needsAuth = isRemote && Boolean(upstream.authRequired) && !oauthInfo?.authorized;
+    const probing = upstream ? state.probingIds.has(upstream.id) : false;
+
+    const body = el("div", { className: "mg-modal-body" });
+    if (upstream) {
+      const endpointText =
+        upstream.transport === "stdio"
+          ? `${upstream.command} ${(upstream.args || []).join(" ")}`.trim()
+          : upstream.url;
+      body.append(
+        el(
+          "div",
+          { className: "mg-panel mg-stack", style: { gap: "6px", padding: "11px 12px" } },
+          el(
+            "div",
+            { className: "mg-card-title-row" },
+            el("strong", { style: { fontSize: "13.5px" } }, upstream.name),
+            el("span", { className: "mg-badge mg-badge-mcp" }, upstream.transport.toUpperCase()),
+            upstream.lastProbeError
+              ? el("span", { className: "mg-badge mg-badge-err" }, t("catalog.toolsDrawerStatusErr"))
+              : upstream.lastProbedAt
+                ? el("span", { className: "mg-badge mg-badge-ok" }, t("catalog.toolsDrawerStatusOk", { count: relatedTools.length }))
+                : el("span", { className: "mg-badge" }, t("catalog.toolsDrawerStatusUntested")),
+          ),
+          el("div", { className: "mg-card-endpoint" }, endpointText),
+          upstream.lastProbeError
+            ? el("div", { className: "mg-error-box", style: { marginTop: "4px" } }, upstream.lastProbeError)
+            : null,
+        ),
+      );
+    }
+
+    if (relatedTools.length === 0) {
+      body.append(el("div", { className: "mg-panel mg-hint" }, t("catalog.toolsDrawerEmpty")));
+    } else {
+      const list = el("div", { className: "mg-tool-rows", style: { marginTop: "0" } });
+      for (const tool of relatedTools) {
+        const toolCat = tool.categoryId ? catById.get(tool.categoryId) : null;
+        list.append(
+          el(
+            "div",
+            { className: `mg-tool-row ${!tool.enabled ? "is-disabled" : ""}` },
+            el(
+              "div",
+              { className: "mg-tool-info" },
+              el(
+                "div",
+                { className: "mg-card-title-row" },
+                el("span", { className: "mg-tool-name" }, tool.exposedName),
+                toolCat
+                  ? el(
+                      "span",
+                      { className: "mg-badge" },
+                      el("span", {
+                        className: "mg-cat-dot",
+                        style: { width: "6px", height: "6px", background: toolCat.color },
+                      }),
+                      toolCat.name,
+                    )
+                  : null,
+                tool.hasOverride ? el("span", { className: "mg-badge mg-badge-warn" }, t("catalog.overrideTag")) : null,
+              ),
+              el("div", { className: "mg-tool-desc" }, tool.description),
+            ),
+            el(
+              "div",
+              { className: "mg-card-actions" },
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm",
+                  onClick: () => {
+                    actions.closeModal();
+                    actions.openPlaygroundForTool(tool);
+                  },
+                },
+                svgIcon("play", 12),
+                t("action.test"),
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm",
+                  onClick: () => actions.openToolOverrideModal(tool),
+                },
+                svgIcon("sliders", 12),
+                t("catalog.toolOverride"),
+              ),
+            ),
+          ),
+        );
+      }
+      body.append(list);
+    }
+
+    box.append(
+      header(t("catalog.toolsDrawerTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.close")),
+        upstream && needsAuth
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn",
+                onClick: () => actions.openOAuthModal(upstream),
+              },
+              svgIcon("lock", 12),
+              t("oauth.signIn"),
+            )
+          : null,
+        upstream
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary",
+                disabled: probing,
+                onClick: () => actions.probeUpstream(upstream.id),
+              },
+              svgIcon("refresh", 12),
+              probing ? t("action.probing") : t("catalog.probeAgain"),
+            )
+          : null,
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Native AI Target Raw Config Read-Only Drawer ----------
+  if (modal.type === "raw-config") {
+    const body = el("div", { className: "mg-modal-body" });
+    body.append(
+      el(
+        "div",
+        { className: "mg-card-title-row" },
+        el("strong", {}, modal.targetName || ""),
+        el("span", { className: "mg-badge mg-mono" }, modal.format || ""),
+      ),
+      el("div", { className: "mg-detail-path mg-mono" }, ...pathText(modal.path || "")),
+    );
+    if (modal.truncated) {
+      body.append(el("div", { className: "mg-hint", style: { color: "var(--mg-warn)" } }, t("modal.rawConfigTruncated")));
+    }
+    if (!modal.exists) {
+      body.append(el("div", { className: "mg-panel mg-hint" }, t("modal.rawConfigMissing")));
+    } else {
+      body.append(
+        codeEditor({
+          readOnly: true,
+          minHeight: "380px",
+          value: modal.rawText || "",
+        }),
+      );
+    }
+
+    box.append(
+      header(t("modal.rawConfigTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        modal.exists
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn",
+                onClick: async () => {
+                  await copyToClipboard(modal.rawText || "");
+                  actions.toast(t("action.copied"));
+                },
+              },
+              svgIcon("copy", 12),
+              t("action.copy"),
+            )
+          : null,
+        el("button", { type: "button", className: "mg-btn mg-btn-primary", onClick: close }, t("action.close")),
       ),
     );
     return backdrop;

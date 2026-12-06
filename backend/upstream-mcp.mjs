@@ -9,12 +9,85 @@
  */
 
 import { spawn } from "node:child_process";
+import { access, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expandUserHomePlaceholder } from "../shared/models.mjs";
 import { hasExplicitAuthHeader } from "./oauth.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
 const CLIENT_INFO = { name: "codexhost-mcp-gateway", version: PLUGIN_VERSION };
 const DEFAULT_TIMEOUT_MS = 20_000;
+
+function isLocalAbsoluteFilePath(value) {
+  const s = String(value ?? "").trim();
+  if (!s || s.startsWith("-")) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return true;
+  return process.platform !== "win32" && path.isAbsolute(s) && s.length > 1;
+}
+
+/**
+ * Preflight check for stdio upstream configs:
+ * - Expands VS Code `${userHome}` placeholders into local paths
+ * - Validates absolute executable path, optional `cwd`, and referenced absolute script/config paths in `args`
+ *   so users see clear, actionable diagnostics instead of cryptic spawn ENOENT errors.
+ */
+export async function preflightStdioConfig(upstream, homeDir = os.homedir()) {
+  const cmd = expandUserHomePlaceholder(String(upstream?.command ?? "").trim(), homeDir);
+  if (!cmd) {
+    throw new Error("Missing stdio command");
+  }
+  const args = (Array.isArray(upstream?.args) ? upstream.args : []).map((a) =>
+    expandUserHomePlaceholder(String(a), homeDir),
+  );
+  const cwd = upstream?.cwd ? expandUserHomePlaceholder(String(upstream.cwd).trim(), homeDir) : "";
+  const env = {};
+  if (upstream?.env && typeof upstream.env === "object" && !Array.isArray(upstream.env)) {
+    for (const [k, v] of Object.entries(upstream.env)) {
+      env[k] = expandUserHomePlaceholder(String(v ?? ""), homeDir);
+    }
+  }
+
+  if (path.isAbsolute(cmd)) {
+    try {
+      await access(cmd);
+    } catch {
+      throw new Error(`Executable not found at path: ${cmd}`);
+    }
+  }
+
+  if (cwd) {
+    try {
+      const info = await stat(cwd);
+      if (!info.isDirectory()) {
+        throw new Error(`Working directory is not a folder: ${cwd}`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Working directory is not a folder")) throw err;
+      throw new Error(`Working directory not found: ${cwd}`);
+    }
+  }
+
+  // Only check absolute paths that clearly look like local script/config files (skipping remote SSH target args)
+  const isRemoteSsh = /(?:^|[\\/])ssh(?:\.exe)?$/i.test(cmd);
+  if (!isRemoteSsh) {
+    for (const arg of args) {
+      if (!isLocalAbsoluteFilePath(arg)) continue;
+      // Only enforce existence check when argument appears to reference a file (has extension or exists in user home)
+      const looksLikeScriptOrConfig = /\.(?:m?js|cjs|ts|py|sh|json|jsonc|ya?ml|toml|exe|bin)$/i.test(arg);
+      if (!looksLikeScriptOrConfig) continue;
+      try {
+        await access(arg);
+      } catch {
+        throw new Error(`Referenced local file not found in args: ${arg}`);
+      }
+    }
+  }
+
+  return { cmd, args, cwd, env };
+}
 
 export class UpstreamAuthRequiredError extends Error {
   constructor(message, wwwAuthenticate = "") {
@@ -85,17 +158,17 @@ class StdioMcpConnection {
   }
 
   async #startAndInit(timeoutMs) {
-    const cmd = String(this.upstream.command ?? "").trim();
-    if (!cmd) throw new Error("Missing stdio command");
-    const args = Array.isArray(this.upstream.args) ? this.upstream.args.map(String) : [];
+    const preflight = await preflightStdioConfig(this.upstream);
+    const cmd = preflight.cmd;
+    const args = preflight.args;
     const env = {
       ...process.env,
-      ...(this.upstream.env && typeof this.upstream.env === "object" ? this.upstream.env : {}),
+      ...preflight.env,
     };
     const spawnOpts = {
       env,
       stdio: ["pipe", "pipe", "pipe"],
-      ...(this.upstream.cwd ? { cwd: this.upstream.cwd } : {}),
+      ...(preflight.cwd ? { cwd: preflight.cwd } : {}),
     };
 
     const proc = spawn(cmd, args, spawnOpts);
@@ -334,6 +407,32 @@ class HttpMcpConnection {
     }
 
     const text = await res.text();
+
+    // Legacy SSE endpoints sometimes reject POST /sse with 404/405; probe GET to surface 401 auth hints accurately
+    if (method === "initialize" && (res.status === 404 || res.status === 405)) {
+      try {
+        const sseHeaders = await this.#headers(false);
+        delete sseHeaders["Content-Type"];
+        sseHeaders.Accept = "text/event-stream, application/json";
+        const getRes = await fetch(url, {
+          method: "GET",
+          headers: sseHeaders,
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
+        });
+        if (getRes.status === 401) {
+          const wwwAuth = getRes.headers.get("www-authenticate") || "";
+          getRes.body?.cancel?.().catch(() => {});
+          throw new UpstreamAuthRequiredError(
+            `Upstream MCP "${this.upstream.name}" requires OAuth authorization (HTTP 401). Please sign in via MCP Unified Gateway.`,
+            wwwAuth,
+          );
+        }
+        getRes.body?.cancel?.().catch(() => {});
+      } catch (fallbackErr) {
+        if (fallbackErr instanceof UpstreamAuthRequiredError) throw fallbackErr;
+      }
+    }
+
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} ${res.statusText}: ${text.slice(0, 240)}`);
     }

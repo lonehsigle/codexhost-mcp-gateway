@@ -18,13 +18,21 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { patchCodexToml } from "../backend/ai-targets.mjs";
+import {
+  getBuiltinAiTargets,
+  parseCodexTomlServers,
+  parseHermesYamlServers,
+  patchCodexToml,
+  patchHermesYaml,
+} from "../backend/ai-targets.mjs";
 import { readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { safeArgsPreview } from "../backend/gateway-server.mjs";
 import { createGatewayController } from "../backend/index.mjs";
 import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../backend/smart-import.mjs";
 import { applyJsonBodyTemplate } from "../backend/upstream-api.mjs";
+import { preflightStdioConfig } from "../backend/upstream-mcp.mjs";
 import { PLUGIN_VERSION } from "../backend/version.mjs";
+import { MESSAGES } from "../shared/i18n.mjs";
 import { parseCurlCommand, parseMcpServersJson, parseOpenApiSpec } from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1249,6 +1257,253 @@ test("security & protocol hardening: loopback-only CORS, malformed URL guard, lo
     assert.equal(updated.lastProbeError, null);
   } finally {
     await controller.dispose();
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.4.0 multi-AI targets, Hermes YAML & Copilot/ZCode/VS Code metadata preservation, local scan import, stdio preflight, and batch probe", async () => {
+  // 1. Verify 22 built-in targets & i18n 1:1 key parity
+  const builtins = getBuiltinAiTargets("/tmp/fake-home", "darwin");
+  assert.ok(builtins.length >= 22, `Expected >= 22 built-in AI targets, got ${builtins.length}`);
+  for (const requiredId of ["codex", "claude-code", "antigravity", "cursor", "vscode", "copilot", "zcode", "hermes", "grok", "pi", "omp", "qwen-code", "kiro", "kimi", "devin"]) {
+    assert.ok(builtins.some((b) => b.id === requiredId), `Missing built-in target: ${requiredId}`);
+  }
+  const zhKeys = Object.keys(MESSAGES["zh-CN"]).sort();
+  const enKeys = Object.keys(MESSAGES.en).sort();
+  assert.deepEqual(zhKeys, enKeys, "zh-CN and en i18n dictionaries must stay 1:1");
+
+  // 2. Hermes YAML comment-preserving upsert/remove & parsing
+  const origHermes = `# Hermes settings\nmodel: claude-sonnet\nmcp_servers:\n  keep_me:\n    command: npx\n    args:\n      - -y\n      - demo-pkg\n    enabled: true\nother_top: 123\n`;
+  const patchedHermes = patchHermesYaml(origHermes, "mcp-gateway", {
+    url: "http://127.0.0.1:4399/mcp",
+    authHeader: "Bearer mgw_yaml_tok",
+  });
+  assert.match(patchedHermes, /# Hermes settings/);
+  assert.match(patchedHermes, /other_top: 123/);
+  const parsedHermes = parseHermesYamlServers(patchedHermes);
+  assert.equal(parsedHermes.keep_me.transport, "stdio");
+  assert.deepEqual(parsedHermes.keep_me.args, ["-y", "demo-pkg"]);
+  assert.equal(parsedHermes["mcp-gateway"].url, "http://127.0.0.1:4399/mcp");
+  assert.equal(parsedHermes["mcp-gateway"].headers.Authorization, "Bearer mgw_yaml_tok");
+  const removedHermes = patchHermesYaml(patchedHermes, "mcp-gateway", null);
+  assert.equal(parseHermesYamlServers(removedHermes)["mcp-gateway"], undefined);
+  assert.ok(parseHermesYamlServers(removedHermes).keep_me);
+
+  // 3. Codex TOML multi-server parsing (with inline headers and multiline args)
+  const sampleToml = `model = "gpt-5"\n\n[mcp_servers.docs]\nurl = "https://docs.example.com/mcp"\nhttp_headers = { Authorization = "Bearer abc" }\n\n[mcp_servers.local_cli]\ncommand = "node"\nargs = [\n  "/tmp/a.mjs",\n  "--flag"\n]\n`;
+  const parsedToml = parseCodexTomlServers(sampleToml);
+  assert.equal(parsedToml.docs.url, "https://docs.example.com/mcp");
+  assert.equal(parsedToml.docs.headers.Authorization, "Bearer abc");
+  assert.deepEqual(parsedToml.local_cli.args, ["/tmp/a.mjs", "--flag"]);
+
+  // 4. End-to-end local scan, loopback/builtin protection, multi-format sync, inline path edit & batch probe
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-v04-test-"));
+  const fakeHome = path.join(tmpBase, "home");
+  await mkdir(path.join(fakeHome, ".codex"), { recursive: true });
+  await mkdir(path.join(fakeHome, ".cursor"), { recursive: true });
+  await mkdir(path.join(fakeHome, ".copilot"), { recursive: true });
+  await mkdir(path.join(fakeHome, ".zcode", "cli"), { recursive: true });
+  await mkdir(path.join(fakeHome, ".gemini", "config"), { recursive: true });
+  await mkdir(path.join(fakeHome, ".hermes"), { recursive: true });
+  await mkdir(path.join(fakeHome, "Library", "Application Support", "Code", "User"), { recursive: true });
+
+  const mock = await startMockServers();
+  const controller = createGatewayController({
+    dataDir: path.join(tmpBase, "data"),
+    home: fakeHome,
+    platform: "darwin",
+    codexHostEnv: {},
+  });
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.port = 0;
+    await controller.store.saveState();
+    await controller.gatewayServer.start();
+
+    const gwStatus = controller.gatewayServer.getStatus();
+    const gwPort = gwStatus.port;
+    const gwEndpoint = gwStatus.endpointUrl;
+
+    // Seed heterogeneous local AI configs
+    await writeFile(
+      path.join(fakeHome, ".codex", "config.toml"),
+      [
+        `# Codex config`,
+        `[mcp_servers.remote_docs]`,
+        `url = ${JSON.stringify(mock.mcpUrl)}`,
+        ``,
+        `[mcp_servers.node_repl]`,
+        `command = "/Applications/Codex.app/Contents/Resources/cua_node/bin/node_repl"`,
+        ``,
+        `[mcp_servers.codexhost]`,
+        `url = "http://127.0.0.1:4398/mcp"`,
+        ``,
+        `[mcp_servers.mcp-gateway]`,
+        `url = ${JSON.stringify(gwEndpoint)}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(fakeHome, ".cursor", "mcp.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            shared_stdio: { command: "node", args: [path.join(fakeHome, "scripts", "srv.mjs")] },
+            remote_docs: { type: "http", url: mock.mcpUrl },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(fakeHome, "Library", "Application Support", "Code", "User", "mcp.json"),
+      JSON.stringify(
+        {
+          inputs: [{ id: "apiKey", type: "promptString" }],
+          servers: {
+            shared_stdio: {
+              type: "stdio",
+              command: "node",
+              args: ["${userHome}/scripts/srv.mjs"],
+            },
+            "mcp-gateway": {
+              type: "http",
+              url: "http://127.0.0.1:4399/mcp",
+              gallery: "custom-gallery",
+              version: "1.0.0",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(fakeHome, ".copilot", "mcp-config.json"),
+      JSON.stringify(
+        { mcpServers: { "mcp-gateway": { type: "http", url: "http://127.0.0.1:4399/mcp", tools: ["read_only"] } } },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(fakeHome, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { agy_only: { serverUrl: "https://agy.example.com/mcp" } } }, null, 2),
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(fakeHome, ".zcode", "cli", "config.json"),
+      JSON.stringify({ theme: "dark", mcp: { servers: {} } }, null, 2),
+      "utf8",
+    );
+
+    // Scan local clients
+    const { localScan } = await controller.scanLocalMcps();
+    // Should exclude node_repl (vendor builtin), codexhost (:4398), and self mcp-gateway (:gwPort)
+    assert.ok(localScan.excludedBuiltins.some((b) => b.name === "node_repl"));
+    assert.ok(localScan.excludedLoopbacks.some((l) => l.reason === "codexhost"));
+    assert.ok(localScan.excludedLoopbacks.some((l) => l.reason === "self-gateway"));
+
+    // shared_stdio from Cursor & VS Code (${userHome} expanded!) must merge into 1 candidate
+    const stdioCand = localScan.candidates.find((c) => c.name === "shared_stdio");
+    assert.ok(stdioCand, "shared_stdio should be discovered");
+    assert.equal(stdioCand.args[0], path.join(fakeHome, "scripts", "srv.mjs"));
+    assert.equal(stdioCand.presentIn.length, 2);
+
+    // remote_docs from Codex & Cursor merges too
+    const docsCand = localScan.candidates.find((c) => c.name === "remote_docs");
+    assert.ok(docsCand && docsCand.presentIn.length === 2);
+
+    // agy_only from Antigravity serverUrl
+    const agyCand = localScan.candidates.find((c) => c.name === "agy_only");
+    assert.ok(agyCand && agyCand.url === "https://agy.example.com/mcp");
+
+    // Import selected candidates into a category
+    const { category } = await controller.saveCategory({ name: "Consolidated", slug: "consolidated" });
+    const importRes = await controller.importLocalMcps({
+      candidateKeys: [docsCand.candidateKey, agyCand.candidateKey],
+      categoryId: category.id,
+    });
+    assert.equal(importRes.count, 2);
+    assert.equal(importRes.overview.localScan.candidates.find((c) => c.name === "remote_docs").alreadyInGateway, true);
+    assert.equal(importRes.overview.localScan.newImportableCount, 1);
+
+    // Sync to Antigravity (serverUrl), Copilot (preserve tools), VS Code (preserve inputs & gallery), ZCode (mcp.servers), Hermes (YAML)
+    await controller.syncTarget({ targetId: "antigravity" });
+    const agyDoc = JSON.parse(await readFile(path.join(fakeHome, ".gemini", "config", "mcp_config.json"), "utf8"));
+    assert.equal(agyDoc.mcpServers["mcp-gateway"].serverUrl, gwEndpoint);
+
+    await controller.syncTarget({ targetId: "copilot" });
+    const copilotDoc = JSON.parse(await readFile(path.join(fakeHome, ".copilot", "mcp-config.json"), "utf8"));
+    assert.deepEqual(copilotDoc.mcpServers["mcp-gateway"].tools, ["read_only"]);
+
+    await controller.syncTarget({ targetId: "vscode" });
+    const vscodeDoc = JSON.parse(
+      await readFile(path.join(fakeHome, "Library", "Application Support", "Code", "User", "mcp.json"), "utf8"),
+    );
+    assert.equal(vscodeDoc.inputs[0].id, "apiKey");
+    assert.equal(vscodeDoc.servers["mcp-gateway"].gallery, "custom-gallery");
+    assert.equal(vscodeDoc.servers["mcp-gateway"].url, gwEndpoint);
+
+    await controller.syncTarget({ targetId: "zcode" });
+    const zcodeDoc = JSON.parse(await readFile(path.join(fakeHome, ".zcode", "cli", "config.json"), "utf8"));
+    assert.equal(zcodeDoc.theme, "dark");
+    assert.equal(zcodeDoc.mcp.servers["mcp-gateway"].url, gwEndpoint);
+
+    await controller.syncTarget({ targetId: "hermes" });
+    const hermesRaw = await controller.readTargetRaw({ targetId: "hermes" });
+    assert.equal(hermesRaw.exists, true);
+    assert.match(hermesRaw.rawText, /mcp_servers:/);
+    assert.ok(hermesRaw.rawText.includes(gwEndpoint));
+
+    // Inline path override & reset to default
+    const customCursorPath = path.join(tmpBase, "custom-cursor.json");
+    const overriddenOv = await controller.setTargetPath({ targetId: "cursor", path: customCursorPath });
+    const cursorAfter = overriddenOv.overview.targets.find((t) => t.id === "cursor");
+    assert.equal(cursorAfter.path, customCursorPath);
+    assert.equal(cursorAfter.overridden, true);
+    const resetOv = await controller.setTargetPath({ targetId: "cursor", path: "" });
+    assert.equal(resetOv.overview.targets.find((t) => t.id === "cursor").overridden, false);
+
+    // Stdio preflight diagnostics
+    await assert.rejects(
+      () => preflightStdioConfig({ command: "/nonexistent/mcp-bin-xyz", args: [] }, fakeHome),
+      /Executable not found/,
+    );
+    await assert.rejects(
+      () => preflightStdioConfig({ command: "node", args: ["${userHome}/scripts/missing.mjs"] }, fakeHome),
+      /Referenced local file not found/,
+    );
+
+    // Batch probe: add a valid stdio upstream alongside remote_docs + unreachable agy_only
+    await controller.saveUpstream({
+      name: "local_mock_stdio",
+      transport: "stdio",
+      command: process.execPath,
+      args: [mockStdioPath],
+    });
+    const batchRes = await controller.probeUpstreamsBatch({
+      ids: controller.store.state.upstreams
+        .filter((u) => u.name === "remote_docs" || u.name === "local_mock_stdio")
+        .map((u) => u.id),
+    });
+    assert.equal(batchRes.total, 2);
+    assert.equal(batchRes.passed, 2);
+    assert.equal(batchRes.failed, 0);
+    assert.ok(gwPort > 0);
+  } finally {
+    await controller.dispose();
+    await mock.close();
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

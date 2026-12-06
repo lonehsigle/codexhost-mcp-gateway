@@ -20,7 +20,14 @@ import {
   sanitizeToolName,
   slugify,
 } from "../shared/models.mjs";
-import { inspectAiTargets, listAllTargets, syncGatewayToTarget } from "./ai-targets.mjs";
+import {
+  ALLOWED_TARGET_FORMATS,
+  inspectAiTargets,
+  listAllTargets,
+  readTargetRawConfig,
+  scanLocalClientMcps,
+  syncGatewayToTarget,
+} from "./ai-targets.mjs";
 import { SmartImportSessionManager } from "./codexhost-session.mjs";
 import { LocalMcpGatewayServer, safeArgsPreview } from "./gateway-server.mjs";
 import { OAuthManager } from "./oauth.mjs";
@@ -110,9 +117,17 @@ export function createGatewayController({
     await gatewayServer.start();
   }
 
+  const getTargetOpts = () => ({
+    home,
+    platform,
+    gatewayPort: gatewayServer.getStatus().port || store.state?.gateway?.port || 4399,
+  });
+
   async function buildOverview() {
     const catalog = buildCatalogSnapshot(store.state);
-    const targets = await inspectAiTargets(store.state, { home, platform });
+    const targetOpts = getTargetOpts();
+    const targets = await inspectAiTargets(store.state, targetOpts);
+    const localScan = await scanLocalClientMcps(store.state, targetOpts);
     const backups = await store.listBackups();
     const codexHostSession = await smartSessionManager.getInfo({ forceRefresh: false, timeoutMs: 2_500 });
     return {
@@ -131,6 +146,7 @@ export function createGatewayController({
       enabledToolCount: catalog.enabledTools.length,
       totalToolCount: catalog.tools.length,
       targets,
+      localScan,
       backups,
       logs: store.logs,
     };
@@ -370,6 +386,137 @@ export function createGatewayController({
       }
       throw new Error(msg);
     }
+  }
+
+  async function scanLocalMcps() {
+    const localScan = await scanLocalClientMcps(store.state, getTargetOpts());
+    return { localScan };
+  }
+
+  async function importLocalMcps({ candidateKeys = [], categoryId = null } = {}) {
+    return serialize(async () => {
+      const scan = await scanLocalClientMcps(store.state, getTargetOpts());
+      const selectedSet = new Set(Array.isArray(candidateKeys) ? candidateKeys.map(String) : []);
+      if (selectedSet.size === 0) {
+        throw new Error("Please select at least one discovered MCP server to import");
+      }
+      const validCat =
+        categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
+      const imported = [];
+      let skipped = 0;
+
+      for (const candidate of scan.candidates) {
+        if (!selectedSet.has(candidate.candidateKey)) continue;
+        if (candidate.alreadyInGateway) {
+          skipped += 1;
+          continue;
+        }
+        const sourcesLabel = candidate.presentIn.map((p) => p.targetName).join(", ");
+        const record = {
+          id: generateId("mcp"),
+          name: candidate.name,
+          description: candidate.description || (sourcesLabel ? `Imported from ${sourcesLabel}` : ""),
+          categoryId: validCat,
+          transport: candidate.transport,
+          command: candidate.command || "",
+          args: Array.isArray(candidate.args) ? candidate.args.map(String) : [],
+          cwd: candidate.cwd || "",
+          env: cleanStringRecord(candidate.env),
+          url: candidate.url || "",
+          headers: cleanStringRecord(candidate.headers),
+          timeoutMs: 20_000,
+          enabled: true,
+          discoveredTools: [],
+          lastProbedAt: null,
+          lastProbeError: null,
+          authRequired: false,
+          lastWwwAuthenticate: "",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        store.state.upstreams.push(record);
+        imported.push(record);
+      }
+
+      if (imported.length > 0) {
+        await store.saveState();
+      }
+      return {
+        count: imported.length,
+        skipped,
+        upstreams: imported,
+        overview: await buildOverview(),
+      };
+    });
+  }
+
+  async function probeUpstreamsBatch({ ids = [] } = {}) {
+    const requested = Array.isArray(ids) && ids.length > 0
+      ? store.state.upstreams.filter((u) => ids.includes(u.id))
+      : store.state.upstreams.filter((u) => u.enabled !== false);
+
+    const queue = requested.map((u) => ({ ...u }));
+    const results = [];
+    let passed = 0;
+    let failed = 0;
+    let authRequired = 0;
+    const concurrency = Math.min(4, Math.max(1, queue.length));
+
+    const worker = async () => {
+      while (queue.length > 0) {
+        const snapshot = queue.shift();
+        if (!snapshot) break;
+        try {
+          const tools = await mcpManager.probeAndListTools(snapshot);
+          await serialize(async () => {
+            const live = store.state.upstreams.find((u) => u.id === snapshot.id);
+            if (live) {
+              live.discoveredTools = tools;
+              live.lastProbedAt = new Date().toISOString();
+              live.lastProbeError = null;
+              live.authRequired = false;
+              live.updatedAt = new Date().toISOString();
+            }
+          });
+          passed += 1;
+          results.push({ id: snapshot.id, name: snapshot.name, ok: true, toolCount: tools.length });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isAuthErr = err instanceof UpstreamAuthRequiredError || err?.code === "AUTH_REQUIRED";
+          await serialize(async () => {
+            const live = store.state.upstreams.find((u) => u.id === snapshot.id);
+            if (live) {
+              live.lastProbedAt = new Date().toISOString();
+              live.lastProbeError = msg;
+              if (isAuthErr) {
+                live.authRequired = true;
+                live.lastWwwAuthenticate = err.wwwAuthenticate || "";
+              }
+            }
+          });
+          if (isAuthErr) authRequired += 1;
+          else failed += 1;
+          results.push({
+            id: snapshot.id,
+            name: snapshot.name,
+            ok: false,
+            authRequired: isAuthErr,
+            error: msg,
+          });
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    await serialize(() => store.saveState());
+    return {
+      total: results.length,
+      passed,
+      failed,
+      authRequired,
+      results,
+      overview: await buildOverview(),
+    };
   }
 
   // ---------- Custom HTTP API Tools CRUD ----------
@@ -809,15 +956,16 @@ export function createGatewayController({
     return serialize(async () => {
       const name = String(params.name ?? "").trim();
       const targetPath = String(params.path ?? "").trim();
-      if (!name || !targetPath) throw new Error("Target name and file path are required");
-      const allowedFormats = ["json-mcp-servers", "json-servers", "json-mcp-remote", "json-opencode", "codex-toml"];
-      const format = allowedFormats.includes(params.format) ? params.format : "json-mcp-servers";
       const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : "";
 
-      // Allow updating path of a builtin target too
+      // Allow updating or resetting path/meta of a builtin target too
       const isBuiltin = listAllTargets(store.state, { home, platform }).some((t) => t.id === id && t.builtin);
       if (isBuiltin) {
-        store.state.targetPathOverrides[id] = targetPath;
+        if (targetPath) {
+          store.state.targetPathOverrides[id] = targetPath;
+        } else {
+          delete store.state.targetPathOverrides[id];
+        }
         if (params.serverName || params.categorySlug !== undefined) {
           store.state.targetSyncMeta[id] = {
             ...(store.state.targetSyncMeta[id] || {}),
@@ -828,6 +976,9 @@ export function createGatewayController({
         await store.saveState();
         return { overview: await buildOverview() };
       }
+
+      if (!name || !targetPath) throw new Error("Target name and file path are required");
+      const format = ALLOWED_TARGET_FORMATS.includes(params.format) ? params.format : "json-mcp-servers";
 
       const existing = id ? store.state.customTargets.find((t) => t.id === id) : null;
       const record = {
@@ -847,6 +998,37 @@ export function createGatewayController({
       await store.saveState();
       return { target: record, overview: await buildOverview() };
     });
+  }
+
+  async function setTargetPath({ targetId, path: nextPath = "" } = {}) {
+    return serialize(async () => {
+      const id = String(targetId ?? "").trim();
+      if (!id) throw new Error("targetId is required");
+      const targets = listAllTargets(store.state, { home, platform });
+      const target = targets.find((t) => t.id === id);
+      if (!target) throw new Error(`AI target not found: ${id}`);
+      const trimmed = String(nextPath ?? "").trim();
+      if (target.builtin) {
+        if (trimmed) {
+          store.state.targetPathOverrides[id] = trimmed;
+        } else {
+          delete store.state.targetPathOverrides[id];
+        }
+      } else {
+        if (!trimmed) throw new Error("Custom target file path cannot be empty");
+        const existing = store.state.customTargets.find((t) => t.id === id);
+        if (existing) existing.path = trimmed;
+      }
+      await store.saveState();
+      return { overview: await buildOverview() };
+    });
+  }
+
+  async function readTargetRaw({ targetId } = {}) {
+    const targets = listAllTargets(store.state, { home, platform });
+    const target = targets.find((t) => t.id === targetId);
+    if (!target) throw new Error(`AI target not found: ${targetId}`);
+    return await readTargetRawConfig(target);
   }
 
   async function deleteCustomTarget({ id } = {}) {
@@ -1000,6 +1182,9 @@ export function createGatewayController({
     toggleUpstream,
     deleteUpstream,
     probeUpstream,
+    scanLocalMcps,
+    importLocalMcps,
+    probeUpstreamsBatch,
     saveApi,
     importOpenApi,
     toggleApi,
@@ -1021,6 +1206,8 @@ export function createGatewayController({
     oauthLogout,
     getSnippets,
     saveCustomTarget,
+    setTargetPath,
+    readTargetRaw,
     deleteCustomTarget,
     syncTarget,
     restoreBackup,
@@ -1064,6 +1251,9 @@ export async function activate(ctx) {
   ctx.handle("upstreams/toggle", wrap((p) => controller.toggleUpstream(p)));
   ctx.handle("upstreams/delete", wrap((p) => controller.deleteUpstream(p)));
   ctx.handle("upstreams/probe", wrap((p) => controller.probeUpstream(p)));
+  ctx.handle("upstreams/scan-local", wrap(() => controller.scanLocalMcps()));
+  ctx.handle("upstreams/import-local", wrap((p) => controller.importLocalMcps(p)));
+  ctx.handle("upstreams/probe-batch", wrap((p) => controller.probeUpstreamsBatch(p)));
   ctx.handle("apis/save", wrap((p) => controller.saveApi(p)));
   ctx.handle("apis/parse-curl", wrap((p) => ({ draft: controller.parseCurl(p.curlText) })));
   ctx.handle("apis/import-openapi", wrap((p) => controller.importOpenApi(p)));
@@ -1086,6 +1276,8 @@ export async function activate(ctx) {
   ctx.handle("oauth/logout", wrap((p) => controller.oauthLogout(p)));
   ctx.handle("snippets/get", wrap((p) => ({ snippets: controller.getSnippets(p) })));
   ctx.handle("targets/save", wrap((p) => controller.saveCustomTarget(p)));
+  ctx.handle("targets/set-path", wrap((p) => controller.setTargetPath(p)));
+  ctx.handle("targets/read-raw", wrap((p) => controller.readTargetRaw(p)));
   ctx.handle("targets/delete", wrap((p) => controller.deleteCustomTarget(p)));
   ctx.handle("targets/sync", wrap((p) => controller.syncTarget(p)));
   ctx.handle("backups/restore", wrap((p) => controller.restoreBackup(p)));

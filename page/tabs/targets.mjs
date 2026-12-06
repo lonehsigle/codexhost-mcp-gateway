@@ -1,9 +1,19 @@
 /**
- * Tab 2: One-Click Share & Local AI Client Sync (with custom AI target CRUD and automatic backups).
+ * Tab 2: One-Click Share & Local AI Client Sync.
+ * Features a master-detail AI client view across 22+ built-in + custom clients,
+ * inline path editing with default reset, read-only native config viewer,
+ * per-client native MCP preview with one-click gateway consolidation, and automatic backups.
  */
 
 import { buildClientSnippets } from "../../shared/models.mjs";
-import { copyToClipboard, el, formatShortTime, svgIcon } from "../dom.mjs";
+import { copyToClipboard, el, formatShortTime, pathText, svgIcon } from "../dom.mjs";
+
+function formatBadgeLabel(format) {
+  if (format === "codex-toml") return "TOML";
+  if (format === "hermes-yaml") return "YAML";
+  if (format === "json-servers") return "JSONC";
+  return "JSON";
+}
 
 export function renderTargetsTab({ state, t, actions }) {
   const overview = state.overview;
@@ -38,7 +48,7 @@ export function renderTargetsTab({ state, t, actions }) {
   ];
   const currentSnippet = snippets[state.copyFormat] || snippets.claudeCode;
 
-  // Section 1: One-click Copy Panel
+  // ---------- Section 1: One-Click Copy Panel ----------
   const scopeSelect = el(
     "select",
     {
@@ -111,119 +121,64 @@ export function renderTargetsTab({ state, t, actions }) {
     ),
   );
 
-  // Section 2: Local AI Targets Sync + CRUD
-  const targetRows = el("div", { className: "mg-stack", style: { gap: "8px" } });
-  for (const target of targets) {
-    const busy = state.syncingTargetIds.has(target.id);
-    targetRows.append(
-      el(
-        "div",
-        { className: "mg-target-row" },
-        el(
-          "div",
-          { style: { minWidth: 0, flex: "1" } },
-          el(
-            "div",
-            { className: "mg-card-title-row" },
-            el("strong", {}, target.name),
-            !target.builtin ? el("span", { className: "mg-badge" }, t("targets.customTag")) : null,
-            el("span", { className: "mg-badge mg-mono" }, target.format),
-            el(
-              "span",
-              { className: `mg-badge ${target.synced ? "mg-badge-ok" : ""}` },
-              target.synced ? t("targets.synced") : t("targets.notSynced"),
-            ),
-            el(
-              "span",
-              { className: `mg-badge ${target.exists ? "" : "mg-badge-warn"}` },
-              target.exists ? t("targets.detected") : t("targets.notDetected"),
-            ),
-          ),
-          el("div", { className: "mg-card-sub mg-mono" }, target.path),
-          target.syncedUrl
-            ? el("div", { className: "mg-card-sub mg-mono" }, `${target.serverName} → ${target.syncedUrl}`)
-            : null,
-          target.parseError
-            ? el("div", { className: "mg-card-sub", style: { color: "var(--mg-danger)" } }, target.parseError)
-            : null,
-        ),
-        el(
-          "div",
-          { className: "mg-card-actions" },
-          el(
-            "button",
-            {
-              type: "button",
-              className: "mg-btn mg-btn-primary mg-btn-sm",
-              disabled: busy,
-              onClick: () =>
-                actions.syncTarget({
-                  targetId: target.id,
-                  serverName: target.serverName,
-                  categorySlug: state.copyScopeSlug || target.categorySlug || null,
-                  remove: false,
-                }),
-            },
-            svgIcon("share", 12),
-            t("action.syncNow"),
-          ),
-          target.synced
-            ? el(
-                "button",
-                {
-                  type: "button",
-                  className: "mg-btn mg-btn-sm mg-btn-ghost",
-                  disabled: busy,
-                  onClick: () =>
-                    actions.syncTarget({
-                      targetId: target.id,
-                      serverName: target.serverName,
-                      remove: true,
-                    }),
-                },
-                t("action.removeFromTarget"),
-              )
-            : null,
-          el(
-            "button",
-            {
-              type: "button",
-              className: "mg-icon-btn",
-              title: t("action.edit"),
-              "aria-label": t("action.edit"),
-              onClick: () => actions.openTargetModal(target),
-            },
-            svgIcon("edit", 13),
-          ),
-          !target.builtin
-            ? el(
-                "button",
-                {
-                  type: "button",
-                  className: "mg-icon-btn is-danger",
-                  title: t("action.delete"),
-                  "aria-label": t("action.delete"),
-                  onClick: () => actions.deleteTarget(target.id),
-                },
-                svgIcon("trash", 13),
-              )
-            : null,
-        ),
-      ),
-    );
+  // ---------- Section 2: Master-Detail AI Targets Sync Workbench ----------
+  const detectedTargets = targets.filter((tg) => tg.detected || tg.exists || tg.synced || !tg.builtin || tg.overridden);
+  const undetectedTargets = targets.filter((tg) => !detectedTargets.includes(tg));
+  const selected =
+    targets.find((tg) => tg.id === state.selectedTargetId) || detectedTargets[0] || undetectedTargets[0] || null;
+  if (selected) {
+    state.selectedTargetId = selected.id;
   }
 
-  const targetsPanel = el(
-    "section",
-    { className: "mg-panel mg-stack" },
+  const renderClientItem = (tg) => {
+    const isSelected = selected?.id === tg.id;
+    return el(
+      "button",
+      {
+        type: "button",
+        className: `mg-client-row ${isSelected ? "is-selected" : ""}`,
+        "aria-pressed": String(isSelected),
+        onClick: () => {
+          state.selectedTargetId = tg.id;
+          state.editingTargetPathId = null;
+          actions.rerender();
+        },
+      },
+      el("span", { className: `mg-avatar ${tg.synced ? "is-synced" : ""}` }, (tg.shortName || tg.name).charAt(0).toUpperCase()),
+      el(
+        "span",
+        { className: "mg-client-copy" },
+        el(
+          "span",
+          { className: "mg-client-name-line" },
+          el("strong", {}, tg.name),
+          !tg.builtin ? el("span", { className: "mg-badge" }, t("targets.customTag")) : null,
+        ),
+        el(
+          "small",
+          {},
+          `${formatBadgeLabel(tg.format)} · ${tg.synced ? t("targets.synced") : tg.detected ? t("targets.detected") : t("targets.notSynced")}`,
+        ),
+      ),
+      el(
+        "span",
+        { className: "mg-client-meta" },
+        tg.synced ? el("span", { className: "mg-client-dot is-ok", title: t("targets.synced") }) : null,
+        el("span", { className: "mg-client-count" }, t("targets.nativeCount", { count: tg.nativeCount || 0 })),
+      ),
+    );
+  };
+
+  const clientListPanel = el(
+    "div",
+    { className: "mg-panel mg-clients-list" },
     el(
       "div",
-      { className: "mg-card-top" },
+      { className: "mg-panel-header", style: { marginBottom: "8px" } },
       el(
-        "div",
-        {},
-        el("h3", { className: "mg-panel-title" }, t("targets.aiSyncTitle")),
-        el("div", { className: "mg-hint", style: { marginTop: "3px" } }, t("targets.aiSyncDesc")),
+        "h3",
+        { className: "mg-panel-title" },
+        t("targets.listTitle", { detected: detectedTargets.length, total: targets.length }),
       ),
       el(
         "button",
@@ -232,14 +187,361 @@ export function renderTargetsTab({ state, t, actions }) {
           className: "mg-btn mg-btn-sm",
           onClick: () => actions.openTargetModal(null),
         },
-        svgIcon("plus", 13),
+        svgIcon("plus", 12),
         t("action.addTarget"),
       ),
     ),
-    targetRows,
+    el(
+      "div",
+      { className: "mg-clients-body" },
+      ...detectedTargets.map(renderClientItem),
+      undetectedTargets.length > 0
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "mg-clients-toggle",
+              onClick: () => {
+                state.showUninstalledTargets = !state.showUninstalledTargets;
+                actions.rerender();
+              },
+            },
+            svgIcon(state.showUninstalledTargets ? "chevronDown" : "chevronRight", 12),
+            state.showUninstalledTargets
+              ? t("targets.hideUninstalled", { count: undetectedTargets.length })
+              : t("targets.showUninstalled", { count: undetectedTargets.length }),
+          )
+        : null,
+      ...(state.showUninstalledTargets ? undetectedTargets.map(renderClientItem) : []),
+    ),
   );
 
-  // Section 3: Backups
+  let detailPanel = null;
+  if (selected) {
+    const tg = selected;
+    const busy = state.syncingTargetIds.has(tg.id);
+    const editingPath = state.editingTargetPathId === tg.id;
+    const activeScopeSlug =
+      state.targetScopeDrafts[tg.id] !== undefined ? state.targetScopeDrafts[tg.id] : tg.categorySlug || "";
+    const activeServerName =
+      state.targetServerNameDrafts[tg.id] !== undefined ? state.targetServerNameDrafts[tg.id] : tg.serverName || gw.serverName || "mcp-gateway";
+
+    const nativeServers = Array.isArray(tg.nativeServers) ? tg.nativeServers : [];
+    const importableNativeCount = nativeServers.filter((ns) => !ns.isBuiltin && !ns.isLoopback && ns.name !== tg.serverName).length;
+
+    const targetScopeSelect = el(
+      "select",
+      {
+        className: "mg-select mg-select-full",
+        value: activeScopeSlug || "",
+        onChange: (e) => {
+          state.targetScopeDrafts[tg.id] = e.target.value || "";
+          actions.rerender();
+        },
+      },
+      el("option", { value: "", selected: !activeScopeSlug }, t("targets.scopeAll")),
+      ...categories.map((cat) =>
+        el(
+          "option",
+          { value: cat.slug, selected: activeScopeSlug === cat.slug },
+          t("targets.scopeCategory", { name: cat.name, slug: cat.slug }),
+        ),
+      ),
+    );
+
+    const serverNameInput = el("input", {
+      className: "mg-input mg-mono",
+      value: activeServerName,
+      dataset: { preserveFocus: `target-srv-${tg.id}` },
+      placeholder: gw.serverName || "mcp-gateway",
+      onInput: (e) => {
+        state.targetServerNameDrafts[tg.id] = e.target.value;
+      },
+    });
+
+    const pathInput = editingPath
+      ? el("input", {
+          className: "mg-input mg-mono",
+          value: state.editingTargetPathDraft ?? tg.customPath ?? tg.path,
+          dataset: { preserveFocus: `target-path-${tg.id}` },
+          onInput: (e) => {
+            state.editingTargetPathDraft = e.target.value;
+          },
+        })
+      : null;
+
+    detailPanel = el(
+      "div",
+      { className: "mg-panel mg-client-detail" },
+      // Heading
+      el(
+        "div",
+        { className: "mg-detail-heading" },
+        el(
+          "div",
+          { className: "mg-detail-identity" },
+          el("span", { className: `mg-avatar mg-avatar-lg ${tg.synced ? "is-synced" : ""}` }, (tg.shortName || tg.name).charAt(0).toUpperCase()),
+          el(
+            "div",
+            {},
+            el(
+              "div",
+              { className: "mg-card-title-row" },
+              el("h3", { className: "mg-detail-title" }, tg.name),
+              !tg.builtin ? el("span", { className: "mg-badge" }, t("targets.customTag")) : null,
+              el("span", { className: "mg-badge mg-mono" }, `${formatBadgeLabel(tg.format)} · ${tg.format}`),
+            ),
+            el(
+              "div",
+              { className: "mg-card-title-row", style: { marginTop: "4px" } },
+              el(
+                "span",
+                { className: `mg-badge ${tg.synced ? "mg-badge-ok" : ""}` },
+                tg.synced ? t("targets.synced") : t("targets.notSynced"),
+              ),
+              el(
+                "span",
+                { className: `mg-badge ${tg.detected ? "mg-badge-ok" : "mg-badge-warn"}` },
+                tg.detected ? t("targets.detected") : t("targets.notDetected"),
+              ),
+            ),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-card-actions" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-sm",
+              onClick: () => actions.openTargetRawConfig(tg),
+            },
+            svgIcon("fileCode", 12),
+            t("action.viewRawConfig"),
+          ),
+          !tg.builtin
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-icon-btn",
+                  title: t("action.edit"),
+                  "aria-label": t("action.edit"),
+                  onClick: () => actions.openTargetModal(tg),
+                },
+                svgIcon("edit", 13),
+              )
+            : null,
+          !tg.builtin
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-icon-btn is-danger",
+                  title: t("action.delete"),
+                  "aria-label": t("action.delete"),
+                  onClick: () => actions.deleteTarget(tg.id),
+                },
+                svgIcon("trash", 13),
+              )
+            : null,
+        ),
+      ),
+
+      tg.parseError ? el("div", { className: "mg-error-box" }, tg.parseError) : null,
+
+      // Config Path (inline edit + reset default)
+      el(
+        "div",
+        { className: "mg-detail-section" },
+        el(
+          "div",
+          { className: "mg-detail-section-head" },
+          el("span", { className: "mg-detail-label" }, t("targets.configFile")),
+          !editingPath
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm mg-btn-ghost",
+                  onClick: () => {
+                    state.editingTargetPathId = tg.id;
+                    state.editingTargetPathDraft = tg.customPath || tg.path;
+                    actions.rerender();
+                  },
+                },
+                svgIcon("edit", 11),
+                t("action.editPath"),
+              )
+            : null,
+        ),
+        editingPath
+          ? el(
+              "div",
+              { className: "mg-stack", style: { gap: "8px" } },
+              pathInput,
+              el(
+                "div",
+                { className: "mg-card-actions", style: { justifyContent: "flex-end" } },
+                tg.builtin && tg.overridden
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "mg-btn mg-btn-sm mg-btn-ghost",
+                        onClick: () => actions.saveTargetPathInline(tg.id, ""),
+                      },
+                      t("action.resetPath"),
+                    )
+                  : null,
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm",
+                    onClick: () => {
+                      state.editingTargetPathId = null;
+                      actions.rerender();
+                    },
+                  },
+                  t("action.cancel"),
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-primary mg-btn-sm",
+                    onClick: () => actions.saveTargetPathInline(tg.id, pathInput.value),
+                  },
+                  t("action.save"),
+                ),
+              ),
+            )
+          : el("div", { className: "mg-detail-path mg-mono", title: tg.path }, ...pathText(tg.path)),
+      ),
+
+      // Sync Controls (Scope + Server Name + Sync/Remove)
+      el(
+        "div",
+        { className: "mg-detail-section" },
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el("div", { className: "mg-field" }, el("label", {}, t("field.targetScope")), targetScopeSelect),
+          el("div", { className: "mg-field" }, el("label", {}, t("field.targetServerName")), serverNameInput),
+        ),
+        tg.syncedUrl
+          ? el("div", { className: "mg-hint mg-mono", style: { marginTop: "6px" } }, `${tg.serverName} → ${tg.syncedUrl}`)
+          : null,
+        el(
+          "div",
+          { className: "mg-card-actions", style: { marginTop: "10px" } },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-primary",
+              disabled: busy,
+              onClick: () =>
+                actions.syncTarget({
+                  targetId: tg.id,
+                  serverName: activeServerName,
+                  categorySlug: activeScopeSlug || null,
+                  remove: false,
+                }),
+            },
+            svgIcon("share", 13),
+            t("action.syncNow"),
+          ),
+          tg.synced
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-danger",
+                  disabled: busy,
+                  onClick: () =>
+                    actions.syncTarget({
+                      targetId: tg.id,
+                      serverName: tg.serverName,
+                      remove: true,
+                    }),
+                },
+                t("action.removeFromTarget"),
+              )
+            : null,
+        ),
+      ),
+
+      // Native MCPs currently inside this client's config
+      el(
+        "div",
+        { className: "mg-detail-section" },
+        el(
+          "div",
+          { className: "mg-detail-section-head" },
+          el("span", { className: "mg-detail-label" }, t("targets.nativeMcpsTitle", { count: nativeServers.length })),
+          importableNativeCount > 0
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm mg-btn-accent-soft",
+                  onClick: () => actions.openLocalScanModal(),
+                },
+                svgIcon("radar", 12),
+                t("targets.nativeImportHint"),
+              )
+            : null,
+        ),
+        nativeServers.length === 0
+          ? el("div", { className: "mg-hint" }, t("targets.nativeMcpsEmpty"))
+          : el(
+              "div",
+              { className: "mg-native-chips" },
+              nativeServers.map((ns) => {
+                const isSelfGw = ns.name === tg.serverName || ns.loopbackReason === "self-gateway";
+                return el(
+                  "div",
+                  { className: `mg-native-chip ${isSelfGw ? "is-gateway" : ""}`, title: ns.preview || ns.name },
+                  el("span", { className: "mg-native-chip-name mg-mono" }, ns.name),
+                  el("span", { className: "mg-badge" }, String(ns.transport || "stdio").toUpperCase()),
+                  isSelfGw
+                    ? el("span", { className: "mg-badge mg-badge-ok" }, t("targets.gatewayEntryBadge"))
+                    : ns.isBuiltin
+                      ? el("span", { className: "mg-badge mg-badge-warn" }, t("targets.builtinBadge", { vendor: ns.builtinVendor || "Vendor" }))
+                      : ns.isLoopback
+                        ? el("span", { className: "mg-badge mg-badge-warn" }, t("targets.loopbackBadge"))
+                        : null,
+                );
+              }),
+            ),
+      ),
+
+      // Safety notice footer
+      el(
+        "div",
+        { className: "mg-safety-banner" },
+        svgIcon("shield", 14),
+        el("span", {}, t("targets.backupSafetyNote")),
+      ),
+    );
+  }
+
+  const targetsSection = el(
+    "section",
+    { className: "mg-stack", style: { gap: "10px" } },
+    el(
+      "div",
+      {},
+      el("h3", { className: "mg-panel-title", style: { fontSize: "13.5px" } }, t("targets.aiSyncTitle")),
+      el("div", { className: "mg-hint", style: { marginTop: "2px" } }, t("targets.aiSyncDesc")),
+    ),
+    el("div", { className: "mg-targets-split" }, clientListPanel, detailPanel),
+  );
+
+  // ---------- Section 3: Backups ----------
   const backupsBody =
     backups.length === 0
       ? el("div", { className: "mg-hint" }, t("targets.noBackups"))
@@ -252,7 +554,7 @@ export function renderTargetsTab({ state, t, actions }) {
               { className: "mg-target-row" },
               el(
                 "div",
-                {},
+                { style: { minWidth: 0, flex: "1" } },
                 el("strong", {}, b.targetName || b.targetId),
                 el("div", { className: "mg-hint mg-mono" }, `${b.targetPath} · ${formatShortTime(b.createdAt)}`),
               ),
@@ -276,5 +578,5 @@ export function renderTargetsTab({ state, t, actions }) {
     backupsBody,
   );
 
-  return el("div", { className: "mg-stack" }, quickCopyPanel, targetsPanel, backupsPanel);
+  return el("div", { className: "mg-stack" }, quickCopyPanel, targetsSection, backupsPanel);
 }
