@@ -19,9 +19,10 @@ import {
   parseCurlCommand,
   parseKeyValueLines,
   parseMcpServersJson,
+  parseSingleLineStdioCommand,
   slugify,
 } from "../shared/models.mjs";
-import { codeEditor, copyToClipboard, el, pathText, svgIcon } from "./dom.mjs";
+import { codeEditor, copyToClipboard, el, formatShortTime, pathText, svgIcon } from "./dom.mjs";
 
 function categoryOptions(categories, t, includeInherit = false) {
   const opts = [];
@@ -52,7 +53,7 @@ export function renderModal({ state, t, actions }) {
   const modal = state.modal;
   if (!modal) return null;
 
-  const isDrawer = ["mcp", "api", "tool", "tools-drawer", "raw-config"].includes(modal.type);
+  const isDrawer = ["mcp", "api", "tool", "tools-drawer", "raw-config", "backup-preview"].includes(modal.type);
   const close = () => actions.closeModal();
   const box = el("div", {
     className: `mg-modal ${isDrawer ? "mg-drawer" : ""}`.trim(),
@@ -206,10 +207,10 @@ export function renderModal({ state, t, actions }) {
     return backdrop;
   }
 
-  // ---------- Upstream MCP CRUD + JSON Import ----------
+  // ---------- Upstream MCP CRUD + Search & Presets + JSON Import + Local Scan ----------
   if (modal.type === "mcp") {
     const draft = modal.draft;
-    const mode = modal.mode || "form";
+    const mode = modal.mode || (draft.id ? "form" : "search");
     const body = el("div", { className: "mg-modal-body" });
     if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
 
@@ -218,6 +219,19 @@ export function renderModal({ state, t, actions }) {
         el(
           "div",
           { className: "mg-tabs-bar" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "search" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "search";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.mcpTabSearch"),
+          ),
           el(
             "button",
             {
@@ -262,7 +276,199 @@ export function renderModal({ state, t, actions }) {
       );
     }
 
-    if (mode === "json") {
+    if (mode === "search") {
+      const isZh = String(state.locale ?? "").toLowerCase().startsWith("zh");
+      const allPresets = Array.isArray(state.overview?.presets) ? state.overview.presets : [];
+      const q = String(modal.searchQuery ?? "").trim();
+      const ql = q.toLowerCase();
+      const filteredPresets = !ql
+        ? allPresets
+        : allPresets.filter((p) => {
+            const desc = `${p.description?.en || ""} ${p.description?.["zh-CN"] || ""}`;
+            const cmd = p.transport === "stdio" ? `${p.command || ""} ${(p.args || []).join(" ")}` : p.url || "";
+            return `${p.id} ${p.name} ${p.category || ""} ${desc} ${cmd}`.toLowerCase().includes(ql);
+          });
+
+      const remoteItems = Array.isArray(modal.registryItems) ? modal.registryItems : [];
+      const smartMatch = modal.registrySmartMatch || null;
+      const hotQueries = ["context7", "playwright", "deepwiki", "github", "notion", "stripe", "postgres", "tavily"];
+
+      const itemNeedsSecrets = (item) => {
+        const vals = [...Object.values(item.headers || {}), ...Object.values(item.env || {})];
+        return vals.some((v) => /\$\{|YOUR_|</.test(String(v)));
+      };
+
+      const renderCatalogCard = (item, badgeText, badgeClass = "mg-badge") => {
+        const desc =
+          typeof item.description === "string"
+            ? item.description
+            : isZh
+              ? item.description?.["zh-CN"] || item.description?.en || ""
+              : item.description?.en || item.description?.["zh-CN"] || "";
+        const preview =
+          item.transport === "stdio"
+            ? [item.command, ...(item.args || [])].join(" ").trim()
+            : item.url || "";
+        const needsSecrets = itemNeedsSecrets(item);
+        return el(
+          "div",
+          { className: "mg-preset-card" },
+          el(
+            "div",
+            { style: { minWidth: 0, flex: "1" } },
+            el(
+              "div",
+              { className: "mg-card-title-row" },
+              el("strong", { style: { fontSize: "12.5px" } }, item.name || item.id),
+              el("span", { className: "mg-badge mg-badge-mcp" }, String(item.transport || "http").toUpperCase()),
+              el("span", { className: badgeClass }, badgeText),
+              item.oauthHint ? el("span", { className: "mg-badge mg-badge-ok" }, "OAuth") : null,
+            ),
+            desc ? el("div", { className: "mg-tool-desc", style: { marginTop: "3px" } }, desc) : null,
+            preview ? el("div", { className: "mg-card-endpoint", style: { marginTop: "3px" } }, preview) : null,
+          ),
+          el(
+            "div",
+            { className: "mg-card-actions", style: { flexShrink: 0 } },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm",
+                disabled: Boolean(modal.busy),
+                onClick: () => actions.applyPresetToForm(modal, item),
+              },
+              t("action.usePreset"),
+            ),
+            !needsSecrets
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-primary mg-btn-sm",
+                    disabled: Boolean(modal.busy),
+                    onClick: () => actions.quickAddPreset(modal, item),
+                  },
+                  svgIcon("plus", 12),
+                  t("action.quickAdd"),
+                )
+              : null,
+          ),
+        );
+      };
+
+      const resultsBox = el("div", { className: "mg-stack", style: { gap: "8px" } });
+      const hotChipsBox = el("div", { className: "mg-hot-chips" });
+      const searchInput = el("input", {
+        type: "text",
+        className: "mg-input mg-search-input",
+        value: modal.searchQuery || "",
+        placeholder: t("modal.registryPlaceholder"),
+        dataset: { preserveFocus: "mcp-registry-search" },
+      });
+
+      const refreshSearchResultsDom = () => {
+        const curQ = String(modal.searchQuery ?? "").trim();
+        const curQl = curQ.toLowerCase();
+        const matchedPresets = !curQl
+          ? allPresets
+          : allPresets.filter((p) => {
+              const desc = `${p.description?.en || ""} ${p.description?.["zh-CN"] || ""}`;
+              const cmd = p.transport === "stdio" ? `${p.command || ""} ${(p.args || []).join(" ")}` : p.url || "";
+              return `${p.id} ${p.name} ${p.category || ""} ${desc} ${cmd}`.toLowerCase().includes(curQl);
+            });
+        const curRemote = Array.isArray(modal.registryItems) ? modal.registryItems : [];
+        const curSmart = modal.registrySmartMatch || null;
+
+        // Update active state on hot chips without tearing down the search input
+        hotChipsBox.replaceChildren(
+          el("span", { className: "mg-hint" }, t("modal.registryHotLabel")),
+          ...hotQueries.map((tag) =>
+            el(
+              "button",
+              {
+                type: "button",
+                className: `mg-hot-chip ${curQl === tag ? "is-active" : ""}`,
+                onClick: () => {
+                  modal.searchQuery = tag;
+                  searchInput.value = tag;
+                  refreshSearchResultsDom();
+                  actions.scheduleRegistrySearch(modal, true, refreshSearchResultsDom);
+                },
+              },
+              tag,
+            ),
+          ),
+        );
+
+        const nodes = [];
+        if (curSmart) {
+          nodes.push(renderCatalogCard(curSmart, t("modal.registrySmartBadge"), "mg-badge mg-badge-ok"));
+        }
+        if (modal.registrySearching) {
+          nodes.push(el("div", { className: "mg-hint" }, t("modal.registrySearching")));
+        } else if (modal.registryOffline && curQ) {
+          nodes.push(el("div", { className: "mg-hint", style: { color: "var(--mg-warn)" } }, t("modal.registryOffline")));
+        }
+        if (matchedPresets.length > 0) {
+          nodes.push(
+            el("div", { className: "mg-detail-label" }, t("modal.registryPresetsTitle", { count: matchedPresets.length })),
+            el(
+              "div",
+              { className: "mg-stack", style: { gap: "6px" } },
+              matchedPresets.map((p) => renderCatalogCard(p, t("modal.registryFeaturedBadge"))),
+            ),
+          );
+        }
+        if (curRemote.length > 0) {
+          nodes.push(
+            el("div", { className: "mg-detail-label", style: { marginTop: "4px" } }, t("modal.registryRemoteTitle", { count: curRemote.length })),
+            el(
+              "div",
+              { className: "mg-stack", style: { gap: "6px" } },
+              curRemote.map((item) => renderCatalogCard(item, t("modal.registryOfficialBadge"), "mg-badge mg-badge-api")),
+            ),
+          );
+        }
+        if (!curSmart && matchedPresets.length === 0 && curRemote.length === 0 && !modal.registrySearching) {
+          nodes.push(el("div", { className: "mg-panel mg-hint" }, t("modal.registryEmpty")));
+        }
+        resultsBox.replaceChildren(...nodes);
+      };
+
+      searchInput.addEventListener("compositionstart", () => {
+        modal.searchComposing = true;
+      });
+      searchInput.addEventListener("compositionend", (e) => {
+        modal.searchComposing = false;
+        modal.searchQuery = e.target.value;
+        refreshSearchResultsDom();
+        actions.scheduleRegistrySearch(modal, false, refreshSearchResultsDom);
+      });
+      searchInput.addEventListener("input", (e) => {
+        modal.searchQuery = e.target.value;
+        if (!modal.searchComposing) {
+          refreshSearchResultsDom();
+          actions.scheduleRegistrySearch(modal, false, refreshSearchResultsDom);
+        }
+      });
+
+      refreshSearchResultsDom();
+
+      body.append(
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.category")),
+          makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+            draft.categoryId = v || null;
+          }),
+        ),
+        el("div", { className: "mg-search-wrap" }, svgIcon("search", 14), searchInput),
+        hotChipsBox,
+        resultsBox,
+      );
+    } else if (mode === "json") {
       const communityUrl = String(state.locale ?? "").toLowerCase().startsWith("zh")
         ? "https://mcp.so/zh"
         : "https://mcp.so/";
@@ -581,7 +787,22 @@ export function renderModal({ state, t, actions }) {
               el("input", {
                 className: "mg-input mg-mono",
                 value: draft.command,
-                placeholder: "npx / node / uvx",
+                placeholder: "npx / node / uvx（支持直接粘贴整行命令自动拆解）",
+                onPaste: (e) => {
+                  const pasted = e.clipboardData?.getData("text") || "";
+                  const parsed = parseSingleLineStdioCommand(pasted);
+                  if (parsed) {
+                    e.preventDefault();
+                    draft.command = parsed.command;
+                    draft.argsText = parsed.args.join("\n");
+                    if (Object.keys(parsed.env).length > 0) {
+                      const merged = { ...parseKeyValueLines(draft.envText, "="), ...parsed.env };
+                      draft.envText = formatKeyValueLines(merged, "=");
+                    }
+                    actions.toast(t("toast.commandSplit"));
+                    actions.rerender();
+                  }
+                },
                 onInput: (e) => {
                   draft.command = e.target.value;
                 },
@@ -667,34 +888,36 @@ export function renderModal({ state, t, actions }) {
       el(
         "div",
         { className: "mg-modal-footer" },
-        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "mg-btn mg-btn-primary",
-            disabled: Boolean(modal.busy) || (mode === "scan" && scanSelectedCount === 0),
-            onClick: () => {
-              if (mode === "json") {
-                actions.submitMcpJsonImport();
-              } else if (mode === "scan") {
-                actions.submitLocalMcpImport();
-              } else {
-                actions.submitMcpModal({
-                  ...draft,
-                  args: parseArgsInput(draft.argsText),
-                  env: parseKeyValueLines(draft.envText, "="),
-                  headers: parseKeyValueLines(draft.headersText, ":"),
-                });
-              }
-            },
-          },
-          mode === "json"
-            ? t("action.importJson")
-            : mode === "scan"
-              ? t("modal.scanImportBtn", { count: scanSelectedCount })
-              : t("action.save"),
-        ),
+        el("button", { type: "button", className: "mg-btn", onClick: close }, mode === "search" ? t("action.close") : t("action.cancel")),
+        mode !== "search"
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary",
+                disabled: Boolean(modal.busy) || (mode === "scan" && scanSelectedCount === 0),
+                onClick: () => {
+                  if (mode === "json") {
+                    actions.submitMcpJsonImport();
+                  } else if (mode === "scan") {
+                    actions.submitLocalMcpImport();
+                  } else {
+                    actions.submitMcpModal({
+                      ...draft,
+                      args: parseArgsInput(draft.argsText),
+                      env: parseKeyValueLines(draft.envText, "="),
+                      headers: parseKeyValueLines(draft.headersText, ":"),
+                    });
+                  }
+                },
+              },
+              mode === "json"
+                ? t("action.importJson")
+                : mode === "scan"
+                  ? t("modal.scanImportBtn", { count: scanSelectedCount })
+                  : t("action.save"),
+            )
+          : null,
       ),
     );
     return backdrop;
@@ -1981,6 +2204,37 @@ export function renderModal({ state, t, actions }) {
     if (relatedTools.length === 0) {
       body.append(el("div", { className: "mg-panel mg-hint" }, t("catalog.toolsDrawerEmpty")));
     } else {
+      const enabledToolTokens = relatedTools
+        .filter((item) => item.enabled)
+        .reduce((sum, item) => sum + (item.estimatedTokens || 0), 0);
+      const disabledToolTokens = relatedTools
+        .filter((item) => !item.enabled)
+        .reduce((sum, item) => sum + (item.estimatedTokens || 0), 0);
+      const hasDisabledOverride = relatedTools.some((item) => item.overrideEnabled === false);
+
+      body.append(
+        el(
+          "div",
+          { className: "mg-detail-section-head" },
+          el(
+            "span",
+            { className: "mg-hint" },
+            t("catalog.tokenSummary", { enabled: enabledToolTokens, saved: disabledToolTokens }),
+          ),
+          hasDisabledOverride && upstream
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm mg-btn-ghost",
+                  onClick: () => actions.enableAllUpstreamTools(upstream.id),
+                },
+                t("action.enableAllTools"),
+              )
+            : null,
+        ),
+      );
+
       const list = el("div", { className: "mg-tool-rows", style: { marginTop: "0" } });
       for (const tool of relatedTools) {
         const toolCat = tool.categoryId ? catById.get(tool.categoryId) : null;
@@ -1995,6 +2249,9 @@ export function renderModal({ state, t, actions }) {
                 "div",
                 { className: "mg-card-title-row" },
                 el("span", { className: "mg-tool-name" }, tool.exposedName),
+                tool.estimatedTokens
+                  ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
+                  : null,
                 toolCat
                   ? el(
                       "span",
@@ -2013,6 +2270,18 @@ export function renderModal({ state, t, actions }) {
             el(
               "div",
               { className: "mg-card-actions" },
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: `mg-switch ${tool.overrideEnabled !== false ? "is-on" : ""}`,
+                  role: "switch",
+                  "aria-checked": String(tool.overrideEnabled !== false),
+                  "aria-label": `${tool.exposedName} ${tool.overrideEnabled !== false ? t("action.disable") : t("action.enable")}`,
+                  onClick: () => actions.toggleToolEnabled(tool),
+                },
+                el("span", { className: "mg-switch-thumb" }),
+              ),
               el(
                 "button",
                 {
@@ -2129,6 +2398,68 @@ export function renderModal({ state, t, actions }) {
             )
           : null,
         el("button", { type: "button", className: "mg-btn mg-btn-primary", onClick: close }, t("action.close")),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Backup Snapshot Read-Only Preview Drawer ----------
+  if (modal.type === "backup-preview") {
+    const body = el("div", { className: "mg-modal-body" });
+    body.append(
+      el(
+        "div",
+        { className: "mg-card-title-row" },
+        el("strong", {}, modal.targetName || ""),
+        modal.createdAt ? el("span", { className: "mg-badge" }, formatShortTime(modal.createdAt)) : null,
+        modal.bytes ? el("span", { className: "mg-badge mg-mono" }, `${modal.bytes} B`) : null,
+      ),
+      el("div", { className: "mg-detail-path mg-mono" }, ...pathText(modal.targetPath || "")),
+    );
+    if (modal.truncated) {
+      body.append(el("div", { className: "mg-hint", style: { color: "var(--mg-warn)" } }, t("modal.rawConfigTruncated")));
+    }
+    body.append(
+      codeEditor({
+        readOnly: true,
+        minHeight: "360px",
+        value: modal.rawText || "",
+      }),
+    );
+
+    box.append(
+      header(t("modal.backupPreviewTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn",
+            onClick: async () => {
+              await copyToClipboard(modal.rawText || "");
+              actions.toast(t("action.copied"));
+            },
+          },
+          svgIcon("copy", 12),
+          t("action.copy"),
+        ),
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.close")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            onClick: async () => {
+              const id = modal.backupId;
+              actions.closeModal();
+              await actions.restoreBackup(id);
+            },
+          },
+          t("modal.backupRestoreNow"),
+        ),
       ),
     );
     return backdrop;

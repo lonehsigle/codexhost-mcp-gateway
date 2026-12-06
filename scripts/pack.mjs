@@ -19,8 +19,13 @@ const INCLUDE_PATHS = [
   "assets",
   "shared",
   "page",
+  "web",
   "backend",
 ];
+
+// Keep web/style.css strictly synced with page/style.css so CH Web sidebar and Desktop page stay identical
+await mkdir(path.join(rootDir, "web"), { recursive: true });
+await writeFile(path.join(rootDir, "web", "style.css"), await readFile(path.join(rootDir, "page", "style.css")));
 
 async function collectFiles(relPath, out) {
   const abs = path.join(rootDir, relPath);

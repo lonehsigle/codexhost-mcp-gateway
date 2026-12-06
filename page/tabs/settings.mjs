@@ -278,6 +278,18 @@ export function renderSettingsTab({ state, t, actions }) {
     el("h3", { className: "mg-panel-title" }, t("settings.backupTransferSection")),
     el("div", { className: "mg-hint" }, t("settings.backupTransferDesc")),
     el(
+      "label",
+      { className: "mg-checkbox-row" },
+      el("input", {
+        type: "checkbox",
+        checked: state.exportRedactSecrets !== false,
+        onChange: (e) => {
+          state.exportRedactSecrets = e.target.checked;
+        },
+      }),
+      t("settings.redactExport"),
+    ),
+    el(
       "div",
       { style: { display: "flex", gap: "8px", flexWrap: "wrap" } },
       el(

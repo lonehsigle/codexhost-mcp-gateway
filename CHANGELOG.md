@@ -1,5 +1,22 @@
 # 更新日志
 
+## 0.5.0 - 2026-12-06
+
+- **「添加 MCP」内置搜索、22 款精选预设与官方 MCP Registry 在线检索**：
+  - 在「添加上游 MCP」右侧抽屉新增默认首推标签页「搜索与预设」（4 标签：`搜索与预设 | 手动表单 | 粘贴 JSON 批量导入 | 本机扫描导入`），内置 **22 款高频精选 MCP 预设**（Context7、DeepWiki、Playwright、GitHub、Notion、Filesystem、Sequential Thinking、Memory、Chrome DevTools、Exa、Tavily、Fetch、Linear、Figma、Supabase、Sentry、Stripe、Vercel、Cloudflare、PostgreSQL、Git、Time）支持 0ms 本地即时筛选，并提供热门快捷搜索胶囊与免密钥一键添加。
+  - 新增纯 Node 零依赖官方 MCP Registry 检索客户端（`registry.modelcontextprotocol.io/v0/servers`，自动附加 `version=latest`、过滤非 `active` 版本、官方命名空间加权与第三方封装降权、按端点去重、10 分钟 TTL 缓存与超时离线优雅降级）。
+  - 支持智能地址解析：在搜索框直接粘贴远程 MCP URL、`@scope/pkg`、npmjs / PyPI 链接或 GitHub `owner/repo` 即可实时识别并一键预填或添加；搜索框采用常驻节点与局部 DOM 刷新，打字与中文输入法全程零失焦。
+  - 手动表单的 `stdio` 启动命令输入框支持粘贴单行完整命令（如 `API_KEY=xxx npx -y @playwright/mcp@latest --headless`）自动拆解为启动命令、多行参数与环境变量。
+- **单工具即时开关 & 上下文 Token 省流估算**：
+  - 基于工具名、描述与 `inputSchema` 实时估算每个工具的上下文 Token 消耗；在卡片展开工具行与右侧「探测结果与工具清单」抽屉内均新增单工具即时切换开关（Switch）与 `~N tok` 徽标，抽屉顶部展示启用/禁用 Token 预算汇总并支持「全部启用」，顶栏实时显示渐进式发现模式每轮节省的上下文 Token。
+- **安全诊断、默认脱敏导出与备份快照在线预览**：
+  - 自动扫描上游 MCP 与 HTTP API 中引用的 `${ENV_VAR}` 环境变量（排除 `${userHome}` 等编辑器变量），在卡片上即时展示「缺 N 环境变量」告警徽章并纳入「需要处理」筛选。
+  - 「网关与存储」全量导出配置默认勾选**脱敏导出**，自动将明文 Token / API Key / 密码替换为 `<REDACTED>` 或 `Bearer <REDACTED>`（同时保留 `${ENV_VAR}` 占位符），需要无损迁移时可手动取消勾选。
+  - 「一键分发与同步」底部备份列表新增**预览快照**按钮，恢复前可通过右侧带行号只读抽屉查看完整 JSON / TOML / YAML 备份源码并一键恢复。
+- **CodexHost Web 一级侧边栏直达 + 全局键盘快捷键**：
+  - 新增 `web/index.mjs` 与 `web/style.css` 入口，在 CodexHost Web 通过 `api.panels.register({ placement: "main" })` 直接挂载至左侧一级侧边栏「MCP 聚合网关」，同时保留 Codex Desktop 插件页入口，打包脚本自动同步双端样式。
+  - 新增输入焦点安全的键盘快捷键：`/` 聚焦搜索、`N` 快速打开「搜索与预设」添加 MCP、`R` 刷新概览、`Esc` 关闭抽屉/弹窗。
+
 ## 0.4.0 - 2026-12-06
 
 - **本机已有 MCP 一键扫描收拢**：

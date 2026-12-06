@@ -216,6 +216,141 @@ function tokenizeShell(input) {
 }
 
 /**
+ * Parse a single-line pasted stdio command (supporting optional leading `KEY=VALUE` env pairs
+ * and quoted arguments), e.g. `API_KEY=123 npx -y @playwright/mcp@latest --headless`.
+ */
+export function parseSingleLineStdioCommand(rawLine) {
+  const text = String(rawLine ?? "").trim();
+  if (!text || text.includes("\n")) return null;
+  const tokens = tokenizeShell(text);
+  if (tokens.length < 2) return null;
+
+  const env = {};
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+    const eq = tokens[idx].indexOf("=");
+    env[tokens[idx].slice(0, eq)] = tokens[idx].slice(eq + 1);
+    idx += 1;
+  }
+  const command = tokens[idx];
+  if (!command) return null;
+  const args = tokens.slice(idx + 1);
+  if (args.length === 0 && Object.keys(env).length === 0) return null;
+  return { command, args, env };
+}
+
+/**
+ * Estimate context token footprint of one exposed MCP tool (name + description + JSON schema).
+ */
+export function estimateToolTokens(tool) {
+  if (!tool || typeof tool !== "object") return 24;
+  const nameLen = String(tool.exposedName || tool.name || "").length;
+  const descLen = String(tool.description || "").length;
+  let schemaLen = 28;
+  try {
+    schemaLen = JSON.stringify(tool.inputSchema || { type: "object", properties: {} }).length;
+  } catch {
+    schemaLen = 64;
+  }
+  return Math.max(24, Math.ceil((nameLen + descLen + schemaLen) / 3.8));
+}
+
+const ENV_VAR_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const IGNORED_PLACEHOLDER_VARS = new Set(["userHome", "workspaceFolder", "workspaceFolderBasename", "env"]);
+
+/**
+ * Scan an upstream MCP or HTTP API config for `${ENV_VAR}` references missing in the runtime environment.
+ */
+export function findMissingEnvVars(resource, runtimeEnv = {}) {
+  const missing = new Set();
+  const scan = (val) => {
+    if (typeof val !== "string" || !val.includes("${")) return;
+    ENV_VAR_REF_RE.lastIndex = 0;
+    let m;
+    while ((m = ENV_VAR_REF_RE.exec(val)) !== null) {
+      const name = m[1];
+      if (IGNORED_PLACEHOLDER_VARS.has(name)) continue;
+      const cur = runtimeEnv?.[name];
+      if (cur === undefined || String(cur).trim() === "") {
+        missing.add(name);
+      }
+    }
+  };
+  if (!resource || typeof resource !== "object") return [];
+  scan(resource.url);
+  scan(resource.command);
+  scan(resource.cwd);
+  if (Array.isArray(resource.args)) resource.args.forEach(scan);
+  if (resource.headers && typeof resource.headers === "object") {
+    Object.values(resource.headers).forEach(scan);
+  }
+  if (resource.env && typeof resource.env === "object") {
+    Object.values(resource.env).forEach(scan);
+  }
+  if (resource.auth && typeof resource.auth === "object") {
+    scan(resource.auth.token);
+    scan(resource.auth.password);
+  }
+  return [...missing].sort();
+}
+
+const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|api[_-]?key|auth|cookie|credential|private[_-]?key)/i;
+const SENSITIVE_VAL_RE = /^(?:Bearer\s+\S|Basic\s+\S|ghp_|gho_|github_pat_|sk-|ntn_|xox[baprs]-|eyJ[A-Za-z0-9_-]{10,})/;
+const PLACEHOLDER_VAL_RE = /^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|<[A-Z0-9_]+>|YOUR_[A-Z0-9_]+)$/;
+
+export function isSensitiveSecret(key, value) {
+  const val = String(value ?? "").trim();
+  if (!val || val.length < 4) return false;
+  if (PLACEHOLDER_VAL_RE.test(val)) return false;
+  const bearerTail = val.replace(/^Bearer\s+/i, "").trim();
+  if (PLACEHOLDER_VAL_RE.test(bearerTail)) return false;
+  return SENSITIVE_KEY_RE.test(String(key ?? "")) || SENSITIVE_VAL_RE.test(val);
+}
+
+export function redactSecretMap(map) {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(map)) {
+    const str = String(v ?? "");
+    if (isSensitiveSecret(k, str)) {
+      out[k] = /^Bearer\s+/i.test(str) ? "Bearer <REDACTED>" : "<REDACTED>";
+    } else {
+      out[k] = str;
+    }
+  }
+  return out;
+}
+
+export function redactExportBundle(bundle) {
+  if (!bundle || typeof bundle !== "object") return bundle;
+  const clone = JSON.parse(JSON.stringify(bundle));
+  if (Array.isArray(clone.upstreams)) {
+    clone.upstreams = clone.upstreams.map((u) => ({
+      ...u,
+      env: redactSecretMap(u.env),
+      headers: redactSecretMap(u.headers),
+    }));
+  }
+  if (Array.isArray(clone.apis)) {
+    clone.apis = clone.apis.map((a) => ({
+      ...a,
+      headers: redactSecretMap(a.headers),
+      auth:
+        a.auth && typeof a.auth === "object"
+          ? {
+              ...a.auth,
+              ...(a.auth.token && !PLACEHOLDER_VAL_RE.test(String(a.auth.token).trim()) ? { token: "<REDACTED>" } : {}),
+              ...(a.auth.password && !PLACEHOLDER_VAL_RE.test(String(a.auth.password).trim())
+                ? { password: "<REDACTED>" }
+                : {}),
+            }
+          : { type: "none" },
+    }));
+  }
+  return clone;
+}
+
+/**
  * Parse a cURL command into an HTTP API tool draft.
  */
 export function parseCurlCommand(curlText) {
@@ -777,6 +912,8 @@ export function buildCatalogSnapshot(state) {
         ? sanitizeToolName(ov.alias.trim())
         : sanitizeToolName(`${upstream.name}_${rawTool.name}`);
       const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+      const description = (ov.description?.trim() || rawTool.description || `MCP tool ${rawTool.name} from ${upstream.name}`).trim();
+      const inputSchema = ensureObjectSchema(rawTool.inputSchema);
       tools.push({
         toolId,
         exposedName,
@@ -788,8 +925,9 @@ export function buildCatalogSnapshot(state) {
         categoryId: cat ? cat.id : null,
         categorySlug: cat ? cat.slug : "uncategorized",
         categoryName: cat ? cat.name : "Uncategorized",
-        description: (ov.description?.trim() || rawTool.description || `MCP tool ${rawTool.name} from ${upstream.name}`).trim(),
-        inputSchema: ensureObjectSchema(rawTool.inputSchema),
+        description,
+        inputSchema,
+        estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
         enabled: toolEnabled,
         upstreamEnabled: upstream.enabled !== false,
         overrideEnabled: ov.enabled !== false,
@@ -809,6 +947,8 @@ export function buildCatalogSnapshot(state) {
       ? sanitizeToolName(ov.alias.trim())
       : sanitizeToolName(api.name);
     const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+    const description = (ov.description?.trim() || api.description || `${api.method} ${api.url}`).trim();
+    const inputSchema = ensureObjectSchema(api.inputSchema);
     tools.push({
       toolId,
       exposedName,
@@ -821,8 +961,9 @@ export function buildCatalogSnapshot(state) {
       categoryId: cat ? cat.id : null,
       categorySlug: cat ? cat.slug : "uncategorized",
       categoryName: cat ? cat.name : "Uncategorized",
-      description: (ov.description?.trim() || api.description || `${api.method} ${api.url}`).trim(),
-      inputSchema: ensureObjectSchema(api.inputSchema),
+      description,
+      inputSchema,
+      estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
       enabled: toolEnabled,
       upstreamEnabled: api.enabled !== false,
       overrideEnabled: ov.enabled !== false,
@@ -839,10 +980,28 @@ export function buildCatalogSnapshot(state) {
     };
   });
 
+  const enabledTools = tools.filter((t) => t.enabled);
+  const totalTokens = tools.reduce((sum, t) => sum + (t.estimatedTokens || 0), 0);
+  const enabledTokens = enabledTools.reduce((sum, t) => sum + (t.estimatedTokens || 0), 0);
+  const disabledSavedTokens = Math.max(0, totalTokens - enabledTokens);
+  const progressiveMetaTokens = enabledTools.length > 0 ? 420 : 0;
+  const isProgressive = (state?.gateway?.rootMode || "progressive") === "progressive";
+  const effectiveRootTokens = isProgressive ? Math.min(enabledTokens, progressiveMetaTokens) : enabledTokens;
+  const progressiveSavedTokens = isProgressive ? Math.max(0, enabledTokens - effectiveRootTokens) : 0;
+
   return {
     tools,
-    enabledTools: tools.filter((t) => t.enabled),
+    enabledTools,
     categoryStats,
+    tokenBudget: {
+      totalTokens,
+      enabledTokens,
+      disabledSavedTokens,
+      progressiveMetaTokens,
+      effectiveRootTokens,
+      progressiveSavedTokens,
+      totalSavedTokens: disabledSavedTokens + progressiveSavedTokens,
+    },
   };
 }
 

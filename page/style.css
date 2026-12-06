@@ -1762,3 +1762,92 @@
   color: var(--mg-success);
   flex-shrink: 0;
 }
+
+/* ---------- v0.5.0 Enhancements: Inline Tool Switch, Registry Presets & Hot Chips ---------- */
+
+.mg-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 30px;
+  height: 17px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--mg-border-strong);
+  background: var(--mg-code-bg);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.mg-switch.is-on {
+  background: var(--mg-accent);
+  border-color: var(--mg-accent);
+}
+
+.mg-switch-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.28);
+  transform: translateX(0);
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.mg-switch.is-on .mg-switch-thumb {
+  transform: translateX(13px);
+}
+
+.mg-switch:focus-visible {
+  outline: none;
+  box-shadow: var(--mg-ring);
+}
+
+.mg-hot-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.mg-hot-chip {
+  padding: 2.5px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--mg-border);
+  background: var(--mg-surface);
+  color: var(--mg-muted);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.mg-hot-chip:hover {
+  color: var(--mg-text);
+  border-color: var(--mg-border-strong);
+  background: var(--mg-hover);
+}
+
+.mg-hot-chip.is-active {
+  background: var(--mg-accent-soft);
+  border-color: var(--mg-accent-border);
+  color: var(--mg-accent);
+}
+
+.mg-preset-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--mg-surface);
+  border: 1px solid var(--mg-border);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.mg-preset-card:hover {
+  border-color: var(--mg-border-strong);
+}

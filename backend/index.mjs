@@ -13,10 +13,12 @@ import {
   buildClientSnippets,
   CATEGORY_COLORS,
   ensureObjectSchema,
+  findMissingEnvVars,
   HTTP_METHODS,
   parseCurlCommand,
   parseMcpServersJson,
   parseOpenApiSpec,
+  redactExportBundle,
   sanitizeToolName,
   slugify,
 } from "../shared/models.mjs";
@@ -31,6 +33,7 @@ import {
 import { SmartImportSessionManager } from "./codexhost-session.mjs";
 import { LocalMcpGatewayServer, safeArgsPreview } from "./gateway-server.mjs";
 import { OAuthManager } from "./oauth.mjs";
+import { clearRegistryCache, MCP_PRESETS, searchMcpCatalog } from "./registry.mjs";
 import { extractFromDocumentLocal, fetchDocumentContent } from "./smart-import.mjs";
 import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
 import { executeCustomApi } from "./upstream-api.mjs";
@@ -130,6 +133,17 @@ export function createGatewayController({
     const localScan = await scanLocalClientMcps(store.state, targetOpts);
     const backups = await store.listBackups();
     const codexHostSession = await smartSessionManager.getInfo({ forceRefresh: false, timeoutMs: 2_500 });
+    const runtimeEnv = codexHostEnv || process.env;
+    const missingEnvByResource = {};
+    for (const u of store.state.upstreams) {
+      const missing = findMissingEnvVars(u, runtimeEnv);
+      if (missing.length > 0) missingEnvByResource[`mcp:${u.id}`] = missing;
+    }
+    for (const a of store.state.apis) {
+      const missing = findMissingEnvVars(a, runtimeEnv);
+      if (missing.length > 0) missingEnvByResource[`api:${a.id}`] = missing;
+    }
+
     return {
       gateway: {
         ...store.state.gateway,
@@ -143,6 +157,9 @@ export function createGatewayController({
       apis: store.state.apis,
       toolOverrides: store.state.toolOverrides,
       tools: catalog.tools,
+      tokenBudget: catalog.tokenBudget,
+      missingEnvByResource,
+      presets: MCP_PRESETS,
       enabledToolCount: catalog.enabledTools.length,
       totalToolCount: catalog.tools.length,
       targets,
@@ -684,6 +701,32 @@ export function createGatewayController({
     });
   }
 
+  async function enableAllUpstreamTools({ upstreamId } = {}) {
+    return serialize(async () => {
+      const id = String(upstreamId ?? "").trim();
+      if (!id) throw new Error("upstreamId is required");
+      const prefix = `mcp:${id}:`;
+      for (const [key, ov] of Object.entries(store.state.toolOverrides)) {
+        if (!key.startsWith(prefix) || !ov) continue;
+        if (ov.enabled === false) {
+          delete ov.enabled;
+          if (Object.keys(ov).length === 0) {
+            delete store.state.toolOverrides[key];
+          }
+        }
+      }
+      await store.saveState();
+      return { overview: await buildOverview() };
+    });
+  }
+
+  async function searchRegistry({ query = "", limit = 18, includeRemote = true } = {}) {
+    return await searchMcpCatalog(query, {
+      limit: Number.isFinite(Number(limit)) ? Number(limit) : 18,
+      includeRemote: includeRemote !== false,
+    });
+  }
+
   // ---------- Playground Test Execution ----------
   async function testTool({ toolId, arguments: args = {} } = {}) {
     const catalog = buildCatalogSnapshot(store.state);
@@ -1024,6 +1067,32 @@ export function createGatewayController({
     });
   }
 
+  async function enableAllUpstreamTools({ upstreamId } = {}) {
+    return serialize(async () => {
+      const id = String(upstreamId ?? "").trim();
+      if (!id) throw new Error("upstreamId is required");
+      const prefix = `mcp:${id}:`;
+      for (const [key, ov] of Object.entries(store.state.toolOverrides)) {
+        if (!key.startsWith(prefix) || !ov) continue;
+        if (ov.enabled === false) {
+          delete ov.enabled;
+          if (Object.keys(ov).length === 0) {
+            delete store.state.toolOverrides[key];
+          }
+        }
+      }
+      await store.saveState();
+      return { overview: await buildOverview() };
+    });
+  }
+
+  async function searchRegistry({ query = "", limit = 18, includeRemote = true } = {}) {
+    return await searchMcpCatalog(query, {
+      limit: Number.isFinite(Number(limit)) ? Number(limit) : 18,
+      includeRemote: includeRemote !== false,
+    });
+  }
+
   async function readTargetRaw({ targetId } = {}) {
     const targets = listAllTargets(store.state, { home, platform });
     const target = targets.find((t) => t.id === targetId);
@@ -1089,6 +1158,23 @@ export function createGatewayController({
     });
   }
 
+  async function previewBackup({ backupId } = {}) {
+    const MAX_BYTES = 256 * 1024;
+    const doc = await store.readBackup(backupId);
+    const buf = Buffer.from(doc.content, "utf8");
+    const truncated = buf.byteLength > MAX_BYTES;
+    return {
+      backupId: doc.id,
+      targetId: doc.targetId,
+      targetName: doc.targetName || doc.targetId,
+      targetPath: doc.targetPath,
+      createdAt: doc.createdAt,
+      bytes: doc.bytes ?? buf.byteLength,
+      truncated,
+      rawText: (truncated ? buf.subarray(0, MAX_BYTES) : buf).toString("utf8"),
+    };
+  }
+
   async function restoreBackup({ backupId } = {}) {
     return serialize(async () => {
       const doc = await store.readBackup(backupId);
@@ -1098,16 +1184,18 @@ export function createGatewayController({
   }
 
   // ---------- Full Config Export / Import ----------
-  function exportBundle() {
-    return {
+  function exportBundle({ redactSecrets = true } = {}) {
+    const raw = {
       exportedAt: new Date().toISOString(),
       schemaVersion: 1,
+      redacted: Boolean(redactSecrets),
       categories: store.state.categories,
       upstreams: store.state.upstreams,
       apis: store.state.apis,
       toolOverrides: store.state.toolOverrides,
       customTargets: store.state.customTargets,
     };
+    return redactSecrets ? redactExportBundle(raw) : raw;
   }
 
   async function importBundle({ jsonText, replace = false } = {}) {
@@ -1159,12 +1247,39 @@ export function createGatewayController({
     });
   }
 
+  async function enableAllUpstreamTools({ upstreamId } = {}) {
+    return serialize(async () => {
+      const id = String(upstreamId ?? "").trim();
+      if (!id) throw new Error("upstreamId is required");
+      const prefix = `mcp:${id}:`;
+      for (const [key, ov] of Object.entries(store.state.toolOverrides)) {
+        if (!key.startsWith(prefix) || !ov) continue;
+        if (ov.enabled === false) {
+          delete ov.enabled;
+          if (Object.keys(ov).length === 0) {
+            delete store.state.toolOverrides[key];
+          }
+        }
+      }
+      await store.saveState();
+      return { overview: await buildOverview() };
+    });
+  }
+
+  async function searchRegistry({ query = "", limit = 18, includeRemote = true } = {}) {
+    return await searchMcpCatalog(query, {
+      limit: Number.isFinite(Number(limit)) ? Number(limit) : 18,
+      includeRemote: includeRemote !== false,
+    });
+  }
+
   async function clearLogs() {
     await store.clearLogs();
     return { overview: await buildOverview() };
   }
 
   async function dispose() {
+    clearRegistryCache();
     await smartSessionManager.dispose();
     oauthManager.dispose();
     mcpManager.dispose();
@@ -1185,11 +1300,13 @@ export function createGatewayController({
     scanLocalMcps,
     importLocalMcps,
     probeUpstreamsBatch,
+    searchRegistry,
     saveApi,
     importOpenApi,
     toggleApi,
     deleteApi,
     saveToolOverride,
+    enableAllUpstreamTools,
     testTool,
     updateGatewayConfig,
     setStorageLocation,
@@ -1210,6 +1327,7 @@ export function createGatewayController({
     readTargetRaw,
     deleteCustomTarget,
     syncTarget,
+    previewBackup,
     restoreBackup,
     exportBundle,
     importBundle,
@@ -1254,12 +1372,14 @@ export async function activate(ctx) {
   ctx.handle("upstreams/scan-local", wrap(() => controller.scanLocalMcps()));
   ctx.handle("upstreams/import-local", wrap((p) => controller.importLocalMcps(p)));
   ctx.handle("upstreams/probe-batch", wrap((p) => controller.probeUpstreamsBatch(p)));
+  ctx.handle("registry/search", wrap((p) => controller.searchRegistry(p)));
   ctx.handle("apis/save", wrap((p) => controller.saveApi(p)));
   ctx.handle("apis/parse-curl", wrap((p) => ({ draft: controller.parseCurl(p.curlText) })));
   ctx.handle("apis/import-openapi", wrap((p) => controller.importOpenApi(p)));
   ctx.handle("apis/toggle", wrap((p) => controller.toggleApi(p)));
   ctx.handle("apis/delete", wrap((p) => controller.deleteApi(p)));
   ctx.handle("tools/override", wrap((p) => controller.saveToolOverride(p)));
+  ctx.handle("tools/enable-all-for-upstream", wrap((p) => controller.enableAllUpstreamTools(p)));
   ctx.handle("tools/test", wrap((p) => controller.testTool(p)));
   ctx.handle("gateway/update", wrap((p) => controller.updateGatewayConfig(p)));
   ctx.handle("storage/set", wrap((p) => controller.setStorageLocation(p)));
@@ -1280,8 +1400,9 @@ export async function activate(ctx) {
   ctx.handle("targets/read-raw", wrap((p) => controller.readTargetRaw(p)));
   ctx.handle("targets/delete", wrap((p) => controller.deleteCustomTarget(p)));
   ctx.handle("targets/sync", wrap((p) => controller.syncTarget(p)));
+  ctx.handle("backups/preview", wrap((p) => controller.previewBackup(p)));
   ctx.handle("backups/restore", wrap((p) => controller.restoreBackup(p)));
-  ctx.handle("bundle/export", wrap(() => ({ bundle: controller.exportBundle() })));
+  ctx.handle("bundle/export", wrap((p) => ({ bundle: controller.exportBundle(p) })));
   ctx.handle("bundle/import", wrap((p) => controller.importBundle(p)));
   ctx.handle("logs/clear", wrap(() => controller.clearLogs()));
 

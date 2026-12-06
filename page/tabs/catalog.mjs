@@ -5,12 +5,13 @@
 
 import { el, formatShortTime, svgIcon } from "../dom.mjs";
 
-function upstreamNeedsAttention(upstream, oauthMap) {
+function upstreamNeedsAttention(upstream, oauthMap, missingEnvMap) {
   if (upstream.enabled === false) return false;
   const oauthInfo = oauthMap[upstream.id] || null;
   if (upstream.lastProbeError) return true;
   if (upstream.transport !== "stdio" && upstream.authRequired && !oauthInfo?.authorized) return true;
   if (oauthInfo?.authorized && oauthInfo?.expired) return true;
+  if ((missingEnvMap[`mcp:${upstream.id}`] || []).length > 0) return true;
   if (!upstream.lastProbedAt) return true;
   return false;
 }
@@ -22,13 +23,16 @@ export function renderCatalogTab({ state, t, actions }) {
   const apis = overview.apis || [];
   const allTools = overview.tools || [];
   const oauthMap = overview.oauthStatusByUpstream || {};
+  const missingEnvMap = overview.missingEnvByResource || {};
   const catById = new Map(categories.map((c) => [c.id, c]));
   const newLocalCount = overview.localScan?.newImportableCount || 0;
 
   const uncategorizedCount =
     upstreams.filter((u) => !u.categoryId).length + apis.filter((a) => !a.categoryId).length;
   const totalResources = upstreams.length + apis.length;
-  const attentionCount = upstreams.filter((u) => upstreamNeedsAttention(u, oauthMap)).length;
+  const attentionCount =
+    upstreams.filter((u) => upstreamNeedsAttention(u, oauthMap, missingEnvMap)).length +
+    apis.filter((a) => a.enabled !== false && (missingEnvMap[`api:${a.id}`] || []).length > 0).length;
   const enabledUpstreams = upstreams.filter((u) => u.enabled !== false);
 
   // ---------- Left Categories Sidebar ----------
@@ -308,7 +312,10 @@ export function renderCatalogTab({ state, t, actions }) {
     if (state.statusFilter === "enabled" && item.enabled === false) return false;
     if (state.statusFilter === "disabled" && item.enabled !== false) return false;
     if (state.statusFilter === "attention") {
-      if (kind !== "mcp" || !upstreamNeedsAttention(item, oauthMap)) return false;
+      if (kind === "mcp" && !upstreamNeedsAttention(item, oauthMap, missingEnvMap)) return false;
+      if (kind === "api" && !(item.enabled !== false && (missingEnvMap[`api:${item.id}`] || []).length > 0)) {
+        return false;
+      }
     }
     if (state.selectedCategory === "uncategorized") {
       if (item.categoryId) return false;
@@ -341,6 +348,7 @@ export function renderCatalogTab({ state, t, actions }) {
 
     const cat = upstream.categoryId ? catById.get(upstream.categoryId) : null;
     const oauthInfo = oauthMap[upstream.id] || null;
+    const missingEnvs = missingEnvMap[`mcp:${upstream.id}`] || [];
     const isRemote = upstream.transport !== "stdio";
     const needsAuth = isRemote && Boolean(upstream.authRequired) && !oauthInfo?.authorized;
     const expanded = state.expandedUpstreams.has(upstream.id);
@@ -400,6 +408,9 @@ export function renderCatalogTab({ state, t, actions }) {
                   "div",
                   { className: "mg-card-title-row" },
                   el("span", { className: "mg-tool-name" }, tool.exposedName),
+                  tool.estimatedTokens
+                    ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
+                    : null,
                   toolCat
                     ? el(
                         "span",
@@ -418,6 +429,19 @@ export function renderCatalogTab({ state, t, actions }) {
               el(
                 "div",
                 { className: "mg-card-actions" },
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: `mg-switch ${tool.overrideEnabled !== false ? "is-on" : ""}`,
+                    role: "switch",
+                    "aria-checked": String(tool.overrideEnabled !== false),
+                    "aria-label": `${tool.exposedName} ${tool.overrideEnabled !== false ? t("action.disable") : t("action.enable")}`,
+                    title: tool.overrideEnabled !== false ? t("action.disable") : t("action.enable"),
+                    onClick: () => actions.toggleToolEnabled(tool),
+                  },
+                  el("span", { className: "mg-switch-thumb" }),
+                ),
                 el(
                   "button",
                   {
@@ -487,6 +511,16 @@ export function renderCatalogTab({ state, t, actions }) {
                       oauthInfo.expired ? t("oauth.expired") : t("oauth.authorized"),
                     )
                   : null,
+              missingEnvs.length > 0
+                ? el(
+                    "span",
+                    {
+                      className: "mg-badge mg-badge-warn",
+                      title: t("catalog.missingEnvTitle", { vars: missingEnvs.join(", ") }),
+                    },
+                    t("catalog.missingEnvBadge", { count: missingEnvs.length }),
+                  )
+                : null,
             ),
             el("div", { className: "mg-card-endpoint" }, subtitle),
             upstream.description ? el("div", { className: "mg-card-sub" }, upstream.description) : null,
@@ -598,6 +632,7 @@ export function renderCatalogTab({ state, t, actions }) {
     shownCount += 1;
 
     const cat = api.categoryId ? catById.get(api.categoryId) : null;
+    const apiMissingEnvs = missingEnvMap[`api:${api.id}`] || [];
     cards.append(
       el(
         "article",
@@ -630,6 +665,16 @@ export function renderCatalogTab({ state, t, actions }) {
                 { className: `mg-badge ${api.enabled !== false ? "mg-badge-ok" : ""}` },
                 api.enabled !== false ? t("action.enabled") : t("action.disabled"),
               ),
+              apiMissingEnvs.length > 0
+                ? el(
+                    "span",
+                    {
+                      className: "mg-badge mg-badge-warn",
+                      title: t("catalog.missingEnvTitle", { vars: apiMissingEnvs.join(", ") }),
+                    },
+                    t("catalog.missingEnvBadge", { count: apiMissingEnvs.length }),
+                  )
+                : null,
             ),
             el("div", { className: "mg-card-endpoint" }, api.url),
             api.description ? el("div", { className: "mg-card-sub" }, api.description) : null,

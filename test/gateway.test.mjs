@@ -28,12 +28,19 @@ import {
 import { readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { safeArgsPreview } from "../backend/gateway-server.mjs";
 import { createGatewayController } from "../backend/index.mjs";
+import { clearRegistryCache, MCP_PRESETS, resolveSmartMcpInput, searchMcpCatalog } from "../backend/registry.mjs";
 import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../backend/smart-import.mjs";
 import { applyJsonBodyTemplate } from "../backend/upstream-api.mjs";
 import { preflightStdioConfig } from "../backend/upstream-mcp.mjs";
 import { PLUGIN_VERSION } from "../backend/version.mjs";
 import { MESSAGES } from "../shared/i18n.mjs";
-import { parseCurlCommand, parseMcpServersJson, parseOpenApiSpec } from "../shared/models.mjs";
+import {
+  findMissingEnvVars,
+  parseCurlCommand,
+  parseMcpServersJson,
+  parseOpenApiSpec,
+  parseSingleLineStdioCommand,
+} from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -1501,6 +1508,171 @@ test("v0.4.0 multi-AI targets, Hermes YAML & Copilot/ZCode/VS Code metadata pres
     assert.equal(batchRes.passed, 2);
     assert.equal(batchRes.failed, 0);
     assert.ok(gwPort > 0);
+  } finally {
+    await controller.dispose();
+    await mock.close();
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.5.0 registry search & ranking, smart resolver, stdio command splitter, token budget, missing env diagnostics, redacted export & backup preview", async () => {
+  // 1. Curated presets & Smart input resolver
+  assert.ok(MCP_PRESETS.length >= 22);
+  const smartNpm = resolveSmartMcpInput("@stripe/mcp");
+  assert.equal(smartNpm.id, "stripe");
+  assert.equal(smartNpm.command, "npx");
+  assert.deepEqual(smartNpm.args, ["-y", "@stripe/mcp"]);
+
+  const smartNpmUrl = resolveSmartMcpInput("https://www.npmjs.com/package/@modelcontextprotocol/server-memory");
+  assert.equal(smartNpmUrl.id, "memory");
+  assert.equal(smartNpmUrl.command, "npx");
+
+  const smartPypi = resolveSmartMcpInput("https://pypi.org/project/mcp-server-fetch/");
+  assert.equal(smartPypi.id, "fetch");
+  assert.equal(smartPypi.command, "uvx");
+
+  const smartGh = resolveSmartMcpInput("owner/my-cool-mcp");
+  assert.equal(smartGh.id, "my-cool");
+  assert.equal(smartGh.args[1], "github:owner/my-cool-mcp");
+
+  const smartRemote = resolveSmartMcpInput("https://mcp.example.dev/sse");
+  assert.equal(smartRemote.transport, "sse");
+  assert.equal(smartRemote.url, "https://mcp.example.dev/sse");
+
+  // 2. Live Registry query: version=latest, active-only filter, official-origin ranking & TTL cache
+  clearRegistryCache();
+  let fetchCount = 0;
+  let requestedUrl = "";
+  const mockFetch = async (url) => {
+    fetchCount += 1;
+    requestedUrl = String(url);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        servers: [
+          {
+            server: {
+              name: "ai.smithery/stripe-wrapper",
+              title: "Smithery Stripe",
+              description: "Third-party wrapper for Stripe",
+              remotes: [{ type: "streamable-http", url: "https://smithery.example/stripe" }],
+            },
+            _meta: { "io.modelcontextprotocol.registry/official": { status: "active" } },
+          },
+          {
+            server: {
+              name: "com.stripe/mcp",
+              title: "Stripe Official",
+              description: "Official Stripe MCP",
+              remotes: [{ type: "streamable-http", url: "https://official-stripe.example/mcp" }],
+            },
+            _meta: { "io.modelcontextprotocol.registry/official": { status: "active" } },
+          },
+          {
+            server: {
+              name: "com.stripe/deprecated",
+              title: "Old Stripe",
+              remotes: [{ type: "streamable-http", url: "https://old-stripe.example/mcp" }],
+            },
+            _meta: { "io.modelcontextprotocol.registry/official": { status: "deprecated" } },
+          },
+        ],
+      }),
+    };
+  };
+
+  const reg1 = await searchMcpCatalog("stripe", { fetchImpl: mockFetch });
+  assert.match(requestedUrl, /version=latest/);
+  assert.equal(reg1.offline, false);
+  assert.equal(reg1.items.length, 2, "deprecated entry must be filtered out");
+  assert.equal(reg1.items[0].registryName, "com.stripe/mcp", "official entry must outrank ai.smithery wrapper");
+  // Cached second call should not hit fetchImpl again
+  const reg2 = await searchMcpCatalog("stripe", { fetchImpl: mockFetch });
+  assert.equal(reg2.cached, true);
+  assert.equal(fetchCount, 1);
+
+  // Offline graceful degradation keeps local presets working
+  clearRegistryCache();
+  const offlineRes = await searchMcpCatalog("context7", {
+    fetchImpl: async () => {
+      throw new Error("Network down");
+    },
+  });
+  assert.equal(offlineRes.offline, true);
+  assert.ok(offlineRes.presets.some((p) => p.id === "context7"));
+
+  // 3. Single-line stdio command splitter
+  const split = parseSingleLineStdioCommand('API_KEY=secret123 npx -y "@playwright/mcp@latest" --headless');
+  assert.equal(split.command, "npx");
+  assert.deepEqual(split.args, ["-y", "@playwright/mcp@latest", "--headless"]);
+  assert.deepEqual(split.env, { API_KEY: "secret123" });
+
+  // 4. Missing env var diagnostics (ignores ${userHome})
+  const missing = findMissingEnvVars(
+    {
+      command: "node",
+      args: ["${userHome}/server.mjs"],
+      env: { TAVILY_API_KEY: "${TAVILY_API_KEY}", PRESENT_KEY: "${PRESENT_KEY}" },
+    },
+    { PRESENT_KEY: "ok" },
+  );
+  assert.deepEqual(missing, ["TAVILY_API_KEY"]);
+
+  // 5. Controller integration: token budget, single-tool toggle & enable-all, redacted export & backup preview
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-v05-test-"));
+  const fakeHome = path.join(tmpBase, "home");
+  await mkdir(path.join(fakeHome, ".codex"), { recursive: true });
+  await writeFile(path.join(fakeHome, ".codex", "config.toml"), '# orig\nmodel = "gpt-5"\n', "utf8");
+
+  const mock = await startMockServers();
+  const controller = createGatewayController({
+    dataDir: path.join(tmpBase, "data"),
+    home: fakeHome,
+    platform: "darwin",
+    codexHostEnv: {},
+  });
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.port = 0;
+    await controller.store.saveState();
+    await controller.gatewayServer.start();
+
+    const { upstream } = await controller.saveUpstream({
+      name: "math_svc",
+      transport: "http",
+      url: mock.mcpUrl,
+      headers: { Authorization: "Bearer sk-real-live-secret-9999", "X-Env": "${MISSING_CUSTOM_TOKEN}" },
+    });
+    const probeRes = await controller.probeUpstream({ id: upstream.id });
+    assert.ok(probeRes.overview.tokenBudget.totalTokens >= 24);
+    assert.deepEqual(probeRes.overview.missingEnvByResource[`mcp:${upstream.id}`], ["MISSING_CUSTOM_TOKEN"]);
+
+    const toolId = probeRes.overview.tools[0].toolId;
+    const disabledOv = await controller.saveToolOverride({ toolId, enabled: false });
+    assert.ok(disabledOv.overview.tokenBudget.disabledSavedTokens >= 24);
+    assert.equal(disabledOv.overview.enabledToolCount, 0);
+
+    const enabledAllOv = await controller.enableAllUpstreamTools({ upstreamId: upstream.id });
+    assert.equal(enabledAllOv.overview.tokenBudget.disabledSavedTokens, 0);
+    assert.equal(enabledAllOv.overview.enabledToolCount, 1);
+
+    // Default export redacts real secrets while preserving ${ENV_VAR} placeholders
+    const redactedBundle = controller.exportBundle();
+    assert.equal(redactedBundle.redacted, true);
+    assert.equal(redactedBundle.upstreams[0].headers.Authorization, "Bearer <REDACTED>");
+    assert.equal(redactedBundle.upstreams[0].headers["X-Env"], "${MISSING_CUSTOM_TOKEN}");
+
+    const rawBundle = controller.exportBundle({ redactSecrets: false });
+    assert.equal(rawBundle.redacted, false);
+    assert.equal(rawBundle.upstreams[0].headers.Authorization, "Bearer sk-real-live-secret-9999");
+
+    // Sync target creates backup, and previewBackup returns snapshot content
+    const syncRes = await controller.syncTarget({ targetId: "codex" });
+    assert.ok(syncRes.overview.backups.length >= 1);
+    const preview = await controller.previewBackup({ backupId: syncRes.overview.backups[0].id });
+    assert.match(preview.rawText, /# orig/);
+    assert.match(preview.rawText, /model = "gpt-5"/);
   } finally {
     await controller.dispose();
     await mock.close();

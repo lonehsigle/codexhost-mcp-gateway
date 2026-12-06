@@ -45,10 +45,13 @@ export async function mount(root, api) {
     revealToken: false,
     storagePathDraft: null,
     storageMigrate: true,
+    exportRedactSecrets: true,
     importBundleText: "",
     modal: null,
     oauthPollTimer: null,
     smartSessionPollTimer: null,
+    registrySearchTimer: null,
+    registrySearchSeq: 0,
     toasts: [],
   };
 
@@ -82,6 +85,13 @@ export async function mount(root, api) {
     if (state.smartSessionPollTimer) {
       clearTimeout(state.smartSessionPollTimer);
       state.smartSessionPollTimer = null;
+    }
+  };
+
+  const stopRegistrySearchTimer = () => {
+    if (state.registrySearchTimer) {
+      clearTimeout(state.registrySearchTimer);
+      state.registrySearchTimer = null;
     }
   };
 
@@ -132,6 +142,7 @@ export async function mount(root, api) {
       }
       stopOAuthPolling();
       stopSmartSessionPolling();
+      stopRegistrySearchTimer();
       state.modal = null;
       render();
     },
@@ -209,7 +220,8 @@ export async function mount(root, api) {
       modal.scanSelected = new Set(candidates.filter((c) => !c.alreadyInGateway).map((c) => c.candidateKey));
     },
 
-    openMcpModal: (upstream, initialMode = "form") => {
+    openMcpModal: (upstream, initialMode = "search") => {
+      stopRegistrySearchTimer();
       const defaultCat =
         state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
           ? state.selectedCategory
@@ -218,6 +230,12 @@ export async function mount(root, api) {
         type: "mcp",
         mode: upstream ? "form" : initialMode,
         jsonText: "",
+        searchQuery: "",
+        searchComposing: false,
+        registryItems: [],
+        registrySmartMatch: null,
+        registrySearching: false,
+        registryOffline: false,
         scanSelected: new Set(),
         error: null,
         busy: false,
@@ -241,6 +259,109 @@ export async function mount(root, api) {
         actions.initLocalScanSelection(modal);
       }
       state.modal = modal;
+      render();
+    },
+
+    scheduleRegistrySearch: (modal, immediate = false, onLocalUpdate = null) => {
+      stopRegistrySearchTimer();
+      const q = String(modal?.searchQuery ?? "").trim();
+      const notify = () => {
+        if (typeof onLocalUpdate === "function") onLocalUpdate();
+        else render();
+      };
+      if (!q) {
+        modal.registryItems = [];
+        modal.registrySmartMatch = null;
+        modal.registrySearching = false;
+        modal.registryOffline = false;
+        notify();
+        return;
+      }
+      const seq = ++state.registrySearchSeq;
+      modal.registrySearching = true;
+      notify();
+      const run = async () => {
+        try {
+          const res = await invoke("registry/search", { query: q, limit: 18, includeRemote: true });
+          if (state.modal !== modal || seq !== state.registrySearchSeq) return;
+          modal.registryItems = Array.isArray(res.items) ? res.items : [];
+          modal.registrySmartMatch = res.smartMatch || null;
+          modal.registryOffline = Boolean(res.offline);
+        } catch {
+          if (state.modal !== modal || seq !== state.registrySearchSeq) return;
+          modal.registryOffline = true;
+        } finally {
+          if (state.modal === modal && seq === state.registrySearchSeq) {
+            modal.registrySearching = false;
+            notify();
+          }
+        }
+      };
+      if (immediate) {
+        void run();
+      } else {
+        state.registrySearchTimer = setTimeout(() => {
+          state.registrySearchTimer = null;
+          void run();
+        }, 320);
+      }
+    },
+
+    applyPresetToForm: (modal, item) => {
+      if (!modal || !item) return;
+      const isZh = String(state.locale ?? "").toLowerCase().startsWith("zh");
+      const desc =
+        typeof item.description === "string"
+          ? item.description
+          : isZh
+            ? item.description?.["zh-CN"] || item.description?.en || ""
+            : item.description?.en || item.description?.["zh-CN"] || "";
+      const draft = modal.draft;
+      draft.name = item.id || item.name || "mcp";
+      draft.description = desc;
+      draft.transport = item.transport === "stdio" ? "stdio" : item.transport === "sse" ? "sse" : "http";
+      draft.command = item.transport === "stdio" ? item.command || "" : "";
+      draft.argsText = item.transport === "stdio" && Array.isArray(item.args) ? item.args.join("\n") : "";
+      draft.envText = item.transport === "stdio" ? formatKeyValueLines(item.env, "=") : "";
+      draft.url = item.transport !== "stdio" ? item.url || "" : "";
+      draft.headersText = item.transport !== "stdio" ? formatKeyValueLines(item.headers, ":") : "";
+      modal.mode = "form";
+      modal.error = null;
+      toast(t("toast.presetPrefilled", { name: item.name || item.id }));
+      render();
+    },
+
+    quickAddPreset: async (modal, item) => {
+      if (!modal || !item || modal.busy) return;
+      const isZh = String(state.locale ?? "").toLowerCase().startsWith("zh");
+      const desc =
+        typeof item.description === "string"
+          ? item.description
+          : isZh
+            ? item.description?.["zh-CN"] || item.description?.en || ""
+            : item.description?.en || item.description?.["zh-CN"] || "";
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("upstreams/save", {
+          name: item.id || item.name || "mcp",
+          description: desc,
+          categoryId: modal.draft?.categoryId || null,
+          transport: item.transport === "stdio" ? "stdio" : item.transport === "sse" ? "sse" : "http",
+          command: item.transport === "stdio" ? item.command || "" : "",
+          args: item.transport === "stdio" && Array.isArray(item.args) ? item.args : [],
+          env: item.transport === "stdio" ? item.env || {} : {},
+          url: item.transport !== "stdio" ? item.url || "" : "",
+          headers: item.transport !== "stdio" ? item.headers || {} : {},
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
       render();
     },
 
@@ -996,6 +1117,32 @@ export async function mount(root, api) {
       render();
     },
 
+    toggleToolEnabled: async (tool) => {
+      if (!tool) return;
+      try {
+        const nextEnabled = tool.overrideEnabled === false;
+        const res = await invoke("tools/override", {
+          toolId: tool.toolId,
+          enabled: nextEnabled,
+        });
+        applyOverview(res.overview);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    enableAllUpstreamTools: async (upstreamId) => {
+      try {
+        const res = await invoke("tools/enable-all-for-upstream", { upstreamId });
+        applyOverview(res.overview);
+        toast(t("toast.saved"));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
     openCopyModal: (categorySlug = null) => {
       state.modal = {
         type: "copy",
@@ -1101,6 +1248,25 @@ export async function mount(root, api) {
       } finally {
         state.syncingTargetIds.delete(params.targetId);
         render();
+      }
+    },
+
+    openBackupPreview: async (backupId) => {
+      try {
+        const res = await invoke("backups/preview", { backupId });
+        state.modal = {
+          type: "backup-preview",
+          backupId: res.backupId || backupId,
+          targetName: res.targetName || "",
+          targetPath: res.targetPath || "",
+          createdAt: res.createdAt || "",
+          bytes: res.bytes || 0,
+          truncated: Boolean(res.truncated),
+          rawText: res.rawText || "",
+        };
+        render();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
       }
     },
 
@@ -1238,11 +1404,12 @@ export async function mount(root, api) {
 
     exportBundle: async () => {
       try {
-        const res = await invoke("bundle/export");
+        const redactSecrets = state.exportRedactSecrets !== false;
+        const res = await invoke("bundle/export", { redactSecrets });
         const json = JSON.stringify(res.bundle, null, 2);
         await copyToClipboard(json);
         state.importBundleText = json;
-        toast(t("action.copied"));
+        toast(redactSecrets ? t("toast.exportedRedacted") : t("toast.exportedRaw"));
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), true);
       }
@@ -1335,6 +1502,13 @@ export async function mount(root, api) {
                       enabled: overview.enabledToolCount || 0,
                       total: overview.totalToolCount || 0,
                     }),
+                  )
+                : null,
+              overview?.tokenBudget?.totalSavedTokens > 0
+                ? el(
+                    "span",
+                    { className: "mg-badge mg-badge-ok" },
+                    t("status.tokenSavedBadge", { tokens: overview.tokenBudget.totalSavedTokens }),
                   )
                 : null,
             ),
@@ -1482,11 +1656,35 @@ export async function mount(root, api) {
     }
   }
 
-  // Keyboard shortcut: Escape closes open modal (ignoring IME composition)
+  // Keyboard shortcuts: Escape closes modal; `/` focuses search, `N` adds MCP, `R` refreshes
   const onKeyDown = (e) => {
-    if (e.key === "Escape" && !e.isComposing && state.modal) {
+    if (e.isComposing) return;
+    if (e.key === "Escape" && state.modal) {
       e.preventDefault();
       actions.closeModal();
+      return;
+    }
+    if (state.modal || e.metaKey || e.ctrlKey || e.altKey) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [e.target];
+    const topTarget = path[0] || e.target;
+    const tag = String(topTarget?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || topTarget?.isContentEditable) {
+      return;
+    }
+    if (e.key === "/") {
+      e.preventDefault();
+      if (state.tab !== "catalog") {
+        state.tab = "catalog";
+        render();
+      }
+      const searchEl = rootEl.querySelector('[data-preserve-focus="catalog-search"]');
+      if (searchEl && typeof searchEl.focus === "function") searchEl.focus();
+    } else if (e.key === "n" || e.key === "N") {
+      e.preventDefault();
+      actions.openMcpModal(null, "search");
+    } else if (e.key === "r" || e.key === "R") {
+      e.preventDefault();
+      void refresh();
     }
   };
   window.addEventListener("keydown", onKeyDown, { signal: api.signal });
@@ -1507,6 +1705,7 @@ export async function mount(root, api) {
   return () => {
     stopOAuthPolling();
     stopSmartSessionPolling();
+    stopRegistrySearchTimer();
     offLocale?.();
     offTheme?.();
     root.replaceChildren();

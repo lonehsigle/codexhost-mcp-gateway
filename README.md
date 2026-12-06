@@ -16,6 +16,14 @@
   - **总入口（`/mcp`）**：默认采用渐进式发现模式，仅向模型暴露 4 个元工具（`hub_list_categories`、`hub_search_tools`、`hub_describe_tool`、`hub_call_tool`），无论聚合几十还是几百个工具，上下文固定只占几百 token；也可切换为全量原生直出模式。
   - **分类直连入口（`/mcp/c/<slug>`）**：为每个自定义分类自动生成专属直连 MCP 端点，直接原生透传该分类下的启用工具。
   - **热更新零重启**：在插件界面增删改分类、MCP 或 API 后，所有已接入的单聊与群聊 Agent 立刻生效。
+- **按名称搜索一键接入 + 官方 MCP Registry + 22 款精选预设**
+  - 点击顶部 **添加 MCP**（或按快捷键 `N`）即在右侧滑出抽屉展示 22 款高频精选预设（Context7、DeepWiki、Playwright、GitHub、Notion、Stripe、PostgreSQL、Tavily 等），同时实时检索官方 `registry.modelcontextprotocol.io`（自动 `version=latest`、官方优先排序与离线降级）。
+  - 搜索框直接粘贴远程 MCP URL、`@scope/pkg`、npm/PyPI 链接或 GitHub `owner/repo` 即可智能识别并一键预填或直接加入；手动表单 `stdio` 启动命令框支持粘贴单行完整命令自动拆解。
+- **单工具即时开关、Token 省流估算与安全诊断**
+  - 在卡片与右侧「探测结果与工具清单」抽屉中直接通过开关启用/禁用任意单个工具，实时展示单工具 Token 估算、禁用节省及渐进式模式每轮节省的上下文 Token，支持一键「全部启用」。
+  - 自动检测未定义的 `${ENV_VAR}` 环境变量并在卡片右上角给出告警徽章；全量配置导出默认勾选 `<REDACTED>` 脱敏防止意外泄露密钥；自动备份支持恢复前在线查看完整快照源码。
+- **CodexHost Web 一级侧边栏直达 + Desktop 跨端页面 + 键盘快捷键**
+  - 同时声明 `web`（通过 `api.panels.register({ placement: "main" })` 挂载至 CH Web 左侧一级导航栏）与 `page`（Codex Desktop 插件页面）双入口；支持 `/` 搜索、`N` 新增 MCP、`R` 刷新、`Esc` 关闭抽屉。
 - **任意 MCP + 任意 HTTP API 统一接入、本机一键收拢与右侧抽屉工作台**
   - **本机已有 MCP 一键扫描导入**：自动扫描本机已安装的各 AI 客户端配置文件，按指纹合并去重并标注来源，一键将分散的 MCP 收拢进聚合网关统一归类；自动展开 VS Code `${userHome}` 变量，并自动跳过厂商内置 MCP（如 Codex `node_repl`）与本网关/CodexHost 本地回环条目防套娃。
   - **上游 MCP**：支持 `stdio`、`Streamable HTTP`、`SSE`，内置带行号代码编辑器与实时识别预览的 JSON 批量导入（附官方 MCP Registry / MCP.so 目录入口）、`stdio` 路径预检诊断、单条与批量并发探测拉取 `tools/list`、右侧滑出「探测结果与工具清单」抽屉，以及**单工具级独立归类、别名覆写与高危工具开关**。

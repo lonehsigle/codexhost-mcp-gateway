@@ -559,13 +559,27 @@ export function renderTargetsTab({ state, t, actions }) {
                 el("div", { className: "mg-hint mg-mono" }, `${b.targetPath} · ${formatShortTime(b.createdAt)}`),
               ),
               el(
-                "button",
-                {
-                  type: "button",
-                  className: "mg-btn mg-btn-sm",
-                  onClick: () => actions.restoreBackup(b.id),
-                },
-                t("action.restoreBackup"),
+                "div",
+                { className: "mg-card-actions" },
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm mg-btn-ghost",
+                    onClick: () => actions.openBackupPreview(b.id),
+                  },
+                  svgIcon("fileCode", 12),
+                  t("action.previewBackup"),
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm",
+                    onClick: () => actions.restoreBackup(b.id),
+                  },
+                  t("action.restoreBackup"),
+                ),
               ),
             ),
           ),
