@@ -1,0 +1,712 @@
+/**
+ * Zero-config CodexHost session bridge for Smart Quick Import.
+ *
+ * Instead of asking users to manually configure a third-party OpenAI-compatible AI gateway
+ * (Base URL / API Key / Model), this module automatically discovers the running CodexHost
+ * local external listener via `<CODEXHOST_DATA_DIR>/cli-credentials.json` (same-user 0600 file),
+ * lists available CodexHost Harnesses (`POST /v1/harness/list`), dispatches a read-only
+ * documentation parsing session (`POST /v1/delegate/start`), polls its progress/result
+ * (`POST /v1/thread/read`), and supports cancelling in-flight sessions (`POST /v1/thread/cancel`).
+ */
+
+import crypto from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { mkdir, open, readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fetchDocumentContent, parseAndNormalizeAiExtraction } from "./smart-import.mjs";
+
+const MAX_CREDENTIAL_BYTES = 4096;
+const MAX_DOC_CHARS_FOR_SESSION = 36_000;
+const HTTP_TIMEOUT_MS = 15_000;
+const JOB_TTL_MS = 30 * 60_000;
+const MAX_STORED_JOBS = 20;
+
+const KNOWN_HARNESS_LABELS = {
+  codex: "Codex",
+  claude: "Claude Code",
+  "claude-code": "Claude Code",
+  opencode: "OpenCode",
+  deepseek: "DeepSeek",
+  pi: "Pi",
+  omp: "OMP",
+  zcode: "ZCode",
+  gemini: "Gemini CLI",
+  hermes: "Hermes",
+};
+
+function formatHarnessFallbackLabel(id) {
+  const key = String(id ?? "").trim();
+  if (!key) return "CodexHost";
+  if (KNOWN_HARNESS_LABELS[key.toLowerCase()]) return KNOWN_HARNESS_LABELS[key.toLowerCase()];
+  return key
+    .split(/[-_/:]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function resolveCandidateCodexHostDirs({ dataDir, home = os.homedir(), codexHostDataDir = "", env = process.env }) {
+  const dirs = [];
+  const pushUnique = (dir) => {
+    const clean = String(dir ?? "").trim();
+    if (!clean) return;
+    const resolved = path.resolve(clean);
+    if (!dirs.includes(resolved)) dirs.push(resolved);
+  };
+
+  if (codexHostDataDir) {
+    pushUnique(codexHostDataDir);
+  }
+  if (env?.CODEXHOST_DATA_DIR) {
+    pushUnique(env.CODEXHOST_DATA_DIR);
+  }
+  // Standard CodexHost extension layout: `<CODEXHOST_DATA_DIR>/host-extension-data/<extensionId>`
+  if (dataDir) {
+    const resolvedData = path.resolve(dataDir);
+    const parentDir = path.dirname(resolvedData);
+    if (path.basename(parentDir) === "host-extension-data") {
+      pushUnique(path.dirname(parentDir));
+    }
+  }
+  if (home) {
+    pushUnique(path.join(home, ".codexhost"));
+  }
+  return dirs;
+}
+
+function validateLoopbackEndpoint(rawEndpoint) {
+  if (typeof rawEndpoint !== "string" || !rawEndpoint.trim()) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawEndpoint);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "http:" ||
+    parsed.hostname !== "127.0.0.1" ||
+    parsed.username ||
+    parsed.password ||
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return null;
+  }
+  return parsed.origin;
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === "ESRCH") return false;
+    // EPERM means process exists under another privilege context
+    if (err && err.code === "EPERM") return true;
+    return false;
+  }
+}
+
+/**
+ * Safely reads a CodexHost `cli-credentials.json` file owned by the current user
+ * (rejecting symlinks, world/group-readable permissions, remote URLs, and stale PIDs).
+ */
+export async function readCliCredentialsFile(filePath, { platform = process.platform } = {}) {
+  let handle;
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    handle = await open(filePath, flags);
+  } catch (err) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) return null;
+    return null;
+  }
+
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_CREDENTIAL_BYTES) return null;
+    if (platform !== "win32") {
+      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+      if (uid !== null && info.uid !== uid) return null;
+      if ((info.mode & 0o077) !== 0) return null;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(await handle.readFile("utf8"));
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.schemaVersion !== 1) return null;
+    if (typeof parsed.token !== "string" || !parsed.token.trim()) return null;
+    const endpoint = validateLoopbackEndpoint(parsed.endpoint);
+    if (!endpoint) return null;
+    if (!isProcessAlive(parsed.pid)) return null;
+
+    return {
+      endpoint,
+      token: parsed.token.trim(),
+      pid: parsed.pid,
+      startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
+      sourcePath: filePath,
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readExplicitClientConnection({ candidateDirs, env = process.env }) {
+  let token = typeof env?.CODEXHOST_CLIENT_TOKEN === "string" ? env.CODEXHOST_CLIENT_TOKEN.trim() : "";
+  if (!token && typeof env?.CODEXHOST_CLIENT_TOKEN_FILE === "string" && env.CODEXHOST_CLIENT_TOKEN_FILE.trim()) {
+    try {
+      token = (await readFile(env.CODEXHOST_CLIENT_TOKEN_FILE.trim(), "utf8")).trim();
+    } catch {
+      token = "";
+    }
+  }
+  if (!token) return null;
+
+  for (const dir of candidateDirs) {
+    try {
+      const raw = await readFile(path.join(dir, "external-client-endpoint.json"), "utf8");
+      const doc = JSON.parse(raw);
+      const endpoint = validateLoopbackEndpoint(doc?.endpoint);
+      if (endpoint && (!doc.pid || isProcessAlive(doc.pid))) {
+        return { endpoint, token, pid: doc.pid || 0, sourcePath: path.join(dir, "external-client-endpoint.json") };
+      }
+    } catch {
+      // Try next candidate dir
+    }
+  }
+
+  const rawPort = String(env?.CODEXHOST_EXTERNAL_CLIENT_PORT ?? "").trim();
+  if (rawPort && rawPort.toLowerCase() !== "off") {
+    const port = Number(rawPort);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return { endpoint: `http://127.0.0.1:${port}`, token, pid: 0, sourcePath: "env" };
+    }
+  }
+  return { endpoint: "http://127.0.0.1:4398", token, pid: 0, sourcePath: "default" };
+}
+
+export async function discoverCodexHostConnection(options = {}) {
+  const candidateDirs = resolveCandidateCodexHostDirs(options);
+  for (const dir of candidateDirs) {
+    const creds = await readCliCredentialsFile(path.join(dir, "cli-credentials.json"), {
+      platform: options.platform ?? process.platform,
+    });
+    if (creds) return creds;
+  }
+  const explicit = await readExplicitClientConnection({ candidateDirs, env: options.env ?? process.env });
+  if (explicit) return explicit;
+  return null;
+}
+
+async function postCodexHostJson(connection, route, body = {}, timeoutMs = HTTP_TIMEOUT_MS) {
+  const url = `${connection.endpoint}${route}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${connection.token}`,
+    },
+    body: JSON.stringify(body ?? {}),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  let parsed = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok) {
+    const code = parsed?.error?.code || `HTTP_${res.status}`;
+    const msg = parsed?.error?.message || text.slice(0, 260) || `CodexHost HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.code = code;
+    err.status = res.status;
+    throw err;
+  }
+  return parsed ?? {};
+}
+
+export function buildDocParserPrompt({ rawText = "", sourceUrl = "", fetchWarning = "" }) {
+  const excerpt = String(rawText ?? "").trim().slice(0, MAX_DOC_CHARS_FOR_SESSION);
+  const parts = [
+    "You are helping the CodexHost MCP Unified Gateway plugin parse integration documentation into structured MCP server and HTTP REST API definitions.",
+    "",
+    "Strict operating constraints:",
+    "- Read-only analysis task: do NOT create, edit, or delete any files or run mutating shell commands.",
+    "- Do NOT ask the user follow-up questions; infer best-effort schema and keep unknown credentials as placeholders like <YOUR_API_KEY> or <YOUR_TOKEN>.",
+    "- Return ONLY a single valid JSON object (no surrounding prose, or inside a single ```json code block) matching this exact schema:",
+    "{",
+    '  "summary": "1-sentence concise Chinese summary of what was extracted",',
+    '  "upstreams": [',
+    "    {",
+    '      "name": "short_identifier",',
+    '      "description": "what this MCP server does",',
+    '      "transport": "http" | "sse" | "stdio",',
+    '      "url": "https://... (for http/sse)",',
+    '      "headers": { "Key": "Value or <YOUR_TOKEN>" },',
+    '      "command": "npx/node/uvx (for stdio)",',
+    '      "args": ["-y", "pkg"],',
+    '      "env": { "API_KEY": "<YOUR_API_KEY>" }',
+    "    }",
+    "  ],",
+    '  "apis": [',
+    "    {",
+    '      "name": "tool_snake_name",',
+    '      "description": "clear description for AI models",',
+    '      "method": "GET" | "POST" | "PUT" | "PATCH" | "DELETE",',
+    '      "url": "https://api.example.com/v1/items/{id}",',
+    '      "auth": { "type": "none" | "bearer" | "apikey" | "basic", "token": "<YOUR_API_KEY>", "headerName": "X-API-Key" },',
+    '      "headers": {},',
+    '      "queryParams": ["q"],',
+    '      "bodyTemplate": "",',
+    '      "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "description": "..." } }, "required": ["id"] }',
+    "    }",
+    "  ]",
+    "}",
+    "",
+    "Extraction rules:",
+    '- Put MCP servers in "upstreams" and regular HTTP REST endpoints in "apis".',
+    '- Preserve unknown secret tokens/keys as "<YOUR_API_KEY>" or "<YOUR_TOKEN>" so the plugin prompts the user to fill them.',
+    "- If a remote MCP uses OAuth browser sign-in, omit fake Authorization headers.",
+    "- If the user only provided a documentation URL and the pre-fetched text is empty or incomplete, fetch/read that URL if you have web access before producing the JSON.",
+  ];
+
+  if (sourceUrl) {
+    parts.push("", `Source URL: ${sourceUrl}`);
+  }
+  if (fetchWarning) {
+    parts.push(`Note from plugin pre-fetch: ${fetchWarning}`);
+  }
+  if (excerpt) {
+    parts.push("", "Documentation content:", excerpt);
+  }
+  return parts.join("\n");
+}
+
+function extractAgentTextFromMessagesSnapshot(snapshot) {
+  const turns = Array.isArray(snapshot?.turns) ? snapshot.turns : [];
+  for (const turn of turns) {
+    const msgs = Array.isArray(turn?.messages) ? turn.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const msg = msgs[i];
+      if (msg?.role === "agent" && typeof msg.text === "string" && msg.text.trim()) {
+        return msg.text.trim();
+      }
+    }
+  }
+  return "";
+}
+
+function latestProgressText(snapshot) {
+  const list = Array.isArray(snapshot?.progress) ? snapshot.progress : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const txt = String(list[i]?.text ?? "").trim();
+    if (txt) return txt.slice(0, 240);
+  }
+  return "";
+}
+
+export class SmartImportSessionManager {
+  constructor({
+    dataDir,
+    home = os.homedir(),
+    platform = process.platform,
+    codexHostDataDir = "",
+    env = process.env,
+    describeHarness = null,
+    getPreferredHarnessId = () => "",
+    setPreferredHarnessId = null,
+    parserWorkDir = "",
+  }) {
+    this.dataDir = dataDir;
+    this.home = home;
+    this.platform = platform;
+    this.codexHostDataDir = codexHostDataDir;
+    this.env = env;
+    this.describeHarness = typeof describeHarness === "function" ? describeHarness : null;
+    this.getPreferredHarnessId = typeof getPreferredHarnessId === "function" ? getPreferredHarnessId : () => "";
+    this.setPreferredHarnessId = typeof setPreferredHarnessId === "function" ? setPreferredHarnessId : null;
+    this.parserWorkDir = parserWorkDir || path.join(os.tmpdir(), "codexhost-mcp-gateway-parser");
+    this.jobs = new Map();
+  }
+
+  async #getConnection() {
+    return await discoverCodexHostConnection({
+      dataDir: this.dataDir,
+      home: this.home,
+      platform: this.platform,
+      codexHostDataDir: this.codexHostDataDir,
+      env: this.env,
+    });
+  }
+
+  async #ensureParserWorkDir() {
+    await mkdir(this.parserWorkDir, { recursive: true, mode: 0o700 });
+    return this.parserWorkDir;
+  }
+
+  async #decorateHarnesses(ids) {
+    const uniqueIds = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id || "").trim()).filter(Boolean))];
+    const items = await Promise.all(
+      uniqueIds.map(async (id) => {
+        let name = formatHarnessFallbackLabel(id);
+        if (this.describeHarness) {
+          try {
+            const meta = await this.describeHarness(id);
+            if (meta && typeof meta.name === "string" && meta.name.trim()) {
+              name = meta.name.trim();
+            }
+          } catch {
+            // Fall back to formatted id
+          }
+        }
+        return { id, name };
+      }),
+    );
+    return items;
+  }
+
+  #pickDefaultHarness(harnesses) {
+    if (!harnesses.length) return "";
+    const preferred = String(this.getPreferredHarnessId() || "").trim();
+    if (preferred && harnesses.some((h) => h.id === preferred)) return preferred;
+    const codex = harnesses.find((h) => h.id === "codex");
+    return codex ? codex.id : harnesses[0].id;
+  }
+
+  #pruneJobs() {
+    const now = Date.now();
+    for (const [id, job] of this.jobs.entries()) {
+      if (now - job.updatedAt > JOB_TTL_MS && job.state !== "running") {
+        this.jobs.delete(id);
+      }
+    }
+    if (this.jobs.size <= MAX_STORED_JOBS) return;
+    const ordered = [...this.jobs.values()].sort((a, b) => a.createdAt - b.createdAt);
+    for (const job of ordered) {
+      if (this.jobs.size <= MAX_STORED_JOBS) break;
+      if (job.state !== "running") this.jobs.delete(job.id);
+    }
+  }
+
+  /**
+   * Checks whether CodexHost's local session bridge is currently reachable and returns
+   * the list of available Harnesses. Never throws for routine unavailability.
+   */
+  async getInfo() {
+    const preferredHarnessId = String(this.getPreferredHarnessId() || "").trim();
+    const connection = await this.#getConnection();
+    if (!connection) {
+      return {
+        available: false,
+        reason: "CREDENTIALS_NOT_FOUND",
+        message:
+          "未检测到运行中的 CodexHost 本地会话接口（cli-credentials.json）。请确认 CodexHost 正在运行且未禁用外部客户端监听。",
+        harnesses: [],
+        defaultHarnessId: "",
+        preferredHarnessId,
+      };
+    }
+
+    try {
+      const listRes = await postCodexHostJson(connection, "/v1/harness/list", {}, 8_000);
+      const harnesses = await this.#decorateHarnesses(listRes?.harnesses || []);
+      const defaultHarnessId = this.#pickDefaultHarness(harnesses);
+      if (harnesses.length === 0) {
+        return {
+          available: false,
+          reason: "NO_HARNESS_AVAILABLE",
+          message: "CodexHost 当前没有可用的会话 Agent（Harness），请先在 CodexHost 中配置至少一个 Agent。",
+          harnesses: [],
+          defaultHarnessId: "",
+          preferredHarnessId,
+        };
+      }
+      return {
+        available: true,
+        reason: null,
+        message: "",
+        harnesses,
+        defaultHarnessId,
+        preferredHarnessId: defaultHarnessId,
+      };
+    } catch (err) {
+      return {
+        available: false,
+        reason: err?.code || "HOST_UNREACHABLE",
+        message: err instanceof Error ? err.message : String(err),
+        harnesses: [],
+        defaultHarnessId: "",
+        preferredHarnessId,
+      };
+    }
+  }
+
+  /**
+   * Starts a CodexHost delegation session to parse documentation text or a URL.
+   * Returns immediately with `{ jobId, threadId, harnessId, harnessName, deepLink, state }`.
+   */
+  async start({ inputText = "", docUrl = "", harnessId = "" } = {}) {
+    this.#pruneJobs();
+
+    const rawInput = String(inputText ?? "").trim();
+    let resolvedUrl = String(docUrl ?? "").trim();
+    let docBody = rawInput;
+    let fetchWarning = "";
+
+    const singleLineUrl = !resolvedUrl && /^https?:\/\/\S+$/i.test(rawInput) && !rawInput.includes("\n");
+    const urlToFetch = resolvedUrl || (singleLineUrl ? rawInput : "");
+    if (urlToFetch) {
+      resolvedUrl = urlToFetch;
+      if (singleLineUrl) docBody = "";
+      try {
+        const fetched = await fetchDocumentContent(urlToFetch);
+        docBody = fetched.text;
+        resolvedUrl = fetched.resolvedUrl || urlToFetch;
+      } catch (err) {
+        // Unlike local-only extraction, a live CodexHost session can still inspect/reason about the URL directly
+        fetchWarning = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (!docBody && !resolvedUrl) {
+      throw new Error("Please paste a documentation URL or documentation text");
+    }
+
+    const connection = await this.#getConnection();
+    if (!connection) {
+      const err = new Error(
+        "未检测到运行中的 CodexHost 本地会话接口（cli-credentials.json）。请确认 CodexHost 正在运行且外部本地监听未关闭。",
+      );
+      err.code = "CODEXHOST_UNAVAILABLE";
+      throw err;
+    }
+
+    const listRes = await postCodexHostJson(connection, "/v1/harness/list", {}, 8_000);
+    const harnesses = await this.#decorateHarnesses(listRes?.harnesses || []);
+    if (harnesses.length === 0) {
+      const err = new Error("CodexHost 当前没有可用的会话 Agent（Harness），请先在 CodexHost 中启用一个 Agent。");
+      err.code = "NO_HARNESS_AVAILABLE";
+      throw err;
+    }
+
+    const requested = String(harnessId ?? "").trim();
+    const chosen =
+      (requested && harnesses.find((h) => h.id === requested)) ||
+      harnesses.find((h) => h.id === this.#pickDefaultHarness(harnesses)) ||
+      harnesses[0];
+
+    if (this.setPreferredHarnessId && chosen.id !== this.getPreferredHarnessId()) {
+      try {
+        await this.setPreferredHarnessId(chosen.id);
+      } catch {
+        // Non-fatal preference save error
+      }
+    }
+
+    const cwd = await this.#ensureParserWorkDir();
+    const jobId = `smj_${crypto.randomBytes(6).toString("hex")}`;
+    const task = buildDocParserPrompt({ rawText: docBody, sourceUrl: resolvedUrl, fetchWarning });
+
+    const started = await postCodexHostJson(
+      connection,
+      "/v1/delegate/start",
+      {
+        harnessId: chosen.id,
+        cwd,
+        taskName: "MCP 网关文档智能解析",
+        task,
+        requestId: jobId,
+      },
+      20_000,
+    );
+
+    const threadId = String(started?.threadId ?? "").trim();
+    if (!threadId) {
+      throw new Error("CodexHost session started without returning a threadId");
+    }
+
+    const now = Date.now();
+    const job = {
+      id: jobId,
+      state: "running",
+      threadStatus: String(started?.status || "running"),
+      threadId,
+      harnessId: String(started?.harnessId || chosen.id),
+      harnessName: chosen.name,
+      deepLink: String(started?.deepLink || `codex://threads/${threadId}`),
+      resolvedUrl,
+      progress: "",
+      pendingQuestion: false,
+      result: null,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+      connection,
+    };
+    this.jobs.set(jobId, job);
+    return this.#serializeJob(job);
+  }
+
+  /**
+   * Polls a running CodexHost session job once and parses the structured JSON result once completed.
+   */
+  async poll({ jobId } = {}) {
+    const job = this.jobs.get(String(jobId ?? "").trim());
+    if (!job) {
+      const err = new Error("Smart import session job not found");
+      err.code = "JOB_NOT_FOUND";
+      throw err;
+    }
+    if (job.state !== "running") {
+      return this.#serializeJob(job);
+    }
+
+    const connection = (await this.#getConnection()) || job.connection;
+    const snapshot = await postCodexHostJson(
+      connection,
+      "/v1/thread/read",
+      { threadId: job.threadId, view: "result" },
+      15_000,
+    );
+
+    job.updatedAt = Date.now();
+    job.threadStatus = String(snapshot?.status || job.threadStatus || "running");
+    const prog = latestProgressText(snapshot);
+    if (prog) job.progress = prog;
+    job.pendingQuestion = Array.isArray(snapshot?.pendingQuestions) && snapshot.pendingQuestions.length > 0;
+
+    if (job.threadStatus === "completed") {
+      let rawContent =
+        snapshot?.result?.availability === "available" && typeof snapshot.result.text === "string"
+          ? snapshot.result.text.trim()
+          : "";
+
+      if (!rawContent) {
+        try {
+          const msgSnap = await postCodexHostJson(
+            connection,
+            "/v1/thread/read",
+            { threadId: job.threadId, view: "messages" },
+            15_000,
+          );
+          rawContent = extractAgentTextFromMessagesSnapshot(msgSnap);
+        } catch {
+          // Handled below if still empty
+        }
+      }
+
+      if (!rawContent) {
+        job.state = "error";
+        job.error = snapshot?.result?.message || "CodexHost 会话已完成，但未返回可解析的文本内容。";
+        return this.#serializeJob(job);
+      }
+
+      try {
+        const parsed = parseAndNormalizeAiExtraction(rawContent, {
+          mode: "codexhost-session",
+          sourceLabel: job.harnessName,
+        });
+        job.state = "completed";
+        job.result = {
+          ...parsed,
+          resolvedUrl: job.resolvedUrl,
+          harnessId: job.harnessId,
+          harnessName: job.harnessName,
+          threadId: job.threadId,
+          deepLink: job.deepLink,
+        };
+      } catch (err) {
+        job.state = "error";
+        const preview = rawContent.replace(/\s+/g, " ").slice(0, 180);
+        job.error = `会话返回内容不是有效 JSON：${err instanceof Error ? err.message : String(err)}${preview ? `（回复片段：${preview}）` : ""}`;
+      }
+      return this.#serializeJob(job);
+    }
+
+    if (job.threadStatus === "failed" || job.threadStatus === "interrupted") {
+      job.state = "error";
+      job.error =
+        snapshot?.result?.message ||
+        snapshot?.result?.text ||
+        (job.threadStatus === "interrupted" ? "CodexHost 解析会话已中断。" : "CodexHost 解析会话执行失败。");
+      return this.#serializeJob(job);
+    }
+
+    return this.#serializeJob(job);
+  }
+
+  /**
+   * Cancels an active CodexHost session job.
+   */
+  async cancel({ jobId } = {}) {
+    const job = this.jobs.get(String(jobId ?? "").trim());
+    if (!job) return { cancelled: true };
+    const wasRunning = job.state === "running";
+    job.state = "cancelled";
+    job.updatedAt = Date.now();
+
+    if (wasRunning && job.threadId) {
+      const connection = (await this.#getConnection()) || job.connection;
+      if (connection) {
+        try {
+          await postCodexHostJson(connection, "/v1/thread/cancel", { threadId: job.threadId }, 8_000);
+        } catch {
+          // Ignore cancel error if thread already finished
+        }
+      }
+    }
+    return { cancelled: true, job: this.#serializeJob(job) };
+  }
+
+  /**
+   * Synchronous helper that starts a session and waits until completion (used by fallback RPCs/tests).
+   */
+  async analyzeAndWait({ inputText = "", docUrl = "", harnessId = "", timeoutMs = 120_000, pollIntervalMs = 500 } = {}) {
+    const started = await this.start({ inputText, docUrl, harnessId });
+    const deadline = Date.now() + Math.max(2_000, Number(timeoutMs) || 120_000);
+    while (Date.now() < deadline) {
+      const current = await this.poll({ jobId: started.jobId });
+      if (current.state === "completed") return current.result;
+      if (current.state === "error") throw new Error(current.error || "CodexHost session analysis failed");
+      if (current.state === "cancelled") throw new Error("CodexHost session analysis was cancelled");
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+    await this.cancel({ jobId: started.jobId });
+    throw new Error("CodexHost session analysis timed out");
+  }
+
+  dispose() {
+    for (const job of this.jobs.values()) {
+      if (job.state === "running") {
+        void this.cancel({ jobId: job.id }).catch(() => {});
+      }
+    }
+    this.jobs.clear();
+  }
+
+  #serializeJob(job) {
+    return {
+      jobId: job.id,
+      state: job.state,
+      threadStatus: job.threadStatus,
+      threadId: job.threadId,
+      harnessId: job.harnessId,
+      harnessName: job.harnessName,
+      deepLink: job.deepLink,
+      progress: job.progress,
+      pendingQuestion: Boolean(job.pendingQuestion),
+      elapsedMs: Math.max(0, Date.now() - job.createdAt),
+      result: job.result,
+      error: job.error,
+    };
+  }
+}

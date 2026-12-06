@@ -76,10 +76,8 @@ export function createDefaultState() {
       authEnabled: true,
       token: generateGatewayToken(),
     },
-    aiParser: {
-      baseUrl: "",
-      apiKey: "",
-      model: "",
+    sessionParser: {
+      preferredHarnessId: "",
     },
     categories: [],
     upstreams: [],
@@ -104,7 +102,7 @@ export function normalizeState(raw) {
       ? gw.serverName.trim()
       : def.gateway.serverName;
 
-  const ai = raw.aiParser && typeof raw.aiParser === "object" ? raw.aiParser : {};
+  const sp = raw.sessionParser && typeof raw.sessionParser === "object" ? raw.sessionParser : {};
 
   return {
     schemaVersion: 1,
@@ -117,10 +115,8 @@ export function normalizeState(raw) {
       authEnabled: gw.authEnabled !== false,
       token,
     },
-    aiParser: {
-      baseUrl: typeof ai.baseUrl === "string" ? ai.baseUrl.trim() : "",
-      apiKey: typeof ai.apiKey === "string" ? ai.apiKey.trim() : "",
-      model: typeof ai.model === "string" ? ai.model.trim() : "",
+    sessionParser: {
+      preferredHarnessId: typeof sp.preferredHarnessId === "string" ? sp.preferredHarnessId.trim() : "",
     },
     categories: Array.isArray(raw.categories) ? raw.categories : [],
     upstreams: Array.isArray(raw.upstreams) ? raw.upstreams : [],

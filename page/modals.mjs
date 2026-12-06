@@ -1163,11 +1163,68 @@ export function renderModal({ state, t, actions }) {
     return backdrop;
   }
 
-  // ---------- Smart Quick Import Modal (Local Doc Extractor + User AI Gateway Fallback) ----------
+  // ---------- Smart Quick Import Modal (Local Extractor + Zero-Config CodexHost Session) ----------
   if (modal.type === "smart-import") {
-    const aiParser = state.overview?.aiParser || {};
+    const sessionInfo = modal.sessionInfo || { available: false, harnesses: [], message: "" };
+    const harnesses = Array.isArray(sessionInfo.harnesses) ? sessionInfo.harnesses : [];
+    const activeJob = modal.sessionJob || null;
+    const isSessionRunning = Boolean(modal.busy && modal.busyMode === "session");
     const body = el("div", { className: "mg-modal-body" });
     if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    const actionRowChildren = [
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mg-btn mg-btn-primary",
+          disabled: Boolean(modal.busy),
+          onClick: () => actions.startSmartImportSession(),
+        },
+        svgIcon("sparkles", 13),
+        isSessionRunning ? t("smart.sessionRunning") : t("smart.analyzeSession"),
+      ),
+    ];
+
+    if (harnesses.length > 0) {
+      actionRowChildren.push(
+        el(
+          "select",
+          {
+            className: "mg-select",
+            "aria-label": t("smart.sessionAgentLabel"),
+            disabled: Boolean(modal.busy),
+            onChange: (e) => {
+              modal.selectedHarnessId = e.target.value;
+            },
+          },
+          harnesses.map((h) =>
+            el(
+              "option",
+              {
+                value: h.id,
+                selected: String(h.id) === String(modal.selectedHarnessId || sessionInfo.defaultHarnessId || ""),
+              },
+              h.name || h.id,
+            ),
+          ),
+        ),
+      );
+    }
+
+    actionRowChildren.push(
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mg-btn",
+          disabled: Boolean(modal.busy),
+          onClick: () => actions.runSmartImportLocal(),
+        },
+        svgIcon("search", 13),
+        modal.busy && modal.busyMode === "local" ? t("smart.analyzing") : t("smart.analyzeLocal"),
+      ),
+    );
 
     body.append(
       el("div", { className: "mg-hint" }, t("smart.hint")),
@@ -1187,126 +1244,105 @@ export function renderModal({ state, t, actions }) {
           className: "mg-textarea",
           style: { minHeight: "130px" },
           value: modal.inputText || "",
+          disabled: Boolean(modal.busy),
           placeholder: t("smart.inputPlaceholder"),
           onInput: (e) => {
             modal.inputText = e.target.value;
           },
         }),
       ),
-      el(
-        "div",
-        { style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" } },
-        el(
-          "button",
-          {
-            type: "button",
-            className: "mg-btn mg-btn-primary",
-            disabled: Boolean(modal.busy),
-            onClick: () => actions.runSmartImportAnalyze(false),
-          },
-          svgIcon("search", 13),
-          modal.busy && modal.busyMode === "local" ? t("smart.analyzing") : t("smart.analyzeLocal"),
-        ),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "mg-btn",
-            disabled: Boolean(modal.busy),
-            onClick: () => {
-              if (!aiParser.configured) {
-                modal.showInlineAiConfig = true;
-                modal.error = t("smart.aiNotConfigured");
-                actions.rerender();
-                return;
-              }
-              actions.runSmartImportAnalyze(true);
-            },
-          },
-          svgIcon("sparkles", 13),
-          modal.busy && modal.busyMode === "ai" ? t("smart.analyzing") : t("smart.analyzeAi"),
-        ),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "mg-btn mg-btn-sm",
-            onClick: () => {
-              modal.showInlineAiConfig = !modal.showInlineAiConfig;
-              actions.rerender();
-            },
-          },
-          svgIcon("sliders", 12),
-          t("smart.aiConfigInline"),
-        ),
-      ),
+      el("div", { className: "mg-smart-actions" }, ...actionRowChildren),
     );
 
-    if (modal.showInlineAiConfig) {
-      const cfg = modal.inlineAi;
+    // Subtle status bar for zero-config CodexHost session bridge (no API gateway form!)
+    if (sessionInfo.available) {
+      body.append(el("div", { className: "mg-hint" }, t("smart.sessionReadyHint")));
+    } else if (!modal.sessionInfoLoading) {
       body.append(
         el(
           "div",
-          { className: "mg-panel mg-stack", style: { gap: "8px", padding: "12px" } },
-          el("strong", { style: { fontSize: "12.5px" } }, t("settings.aiSection")),
+          { className: "mg-session-notice" },
           el(
             "div",
-            { className: "mg-grid-2" },
+            { style: { flex: "1", minWidth: 0 } },
+            el("strong", { style: { fontSize: "12px" } }, t("smart.sessionUnavailableTitle")),
+            sessionInfo.message
+              ? el("div", { className: "mg-hint", style: { marginTop: "2px" } }, sessionInfo.message)
+              : null,
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-sm",
+              disabled: Boolean(modal.busy),
+              onClick: () => actions.refreshSmartSessionInfo(),
+            },
+            svgIcon("refresh", 12),
+            t("smart.sessionRetryDetect"),
+          ),
+        ),
+      );
+    }
+
+    // Active CodexHost parsing session live progress panel
+    if (isSessionRunning) {
+      const elapsedSec = activeJob ? Math.max(0, Math.round((activeJob.elapsedMs || 0) / 1000)) : 0;
+      const agentLabel = activeJob?.harnessName || activeJob?.harnessId || "CodexHost";
+      body.append(
+        el(
+          "div",
+          { className: "mg-panel mg-session-box" },
+          el(
+            "div",
+            { className: "mg-card-top" },
             el(
               "div",
-              { className: "mg-field" },
-              el("label", {}, t("settings.aiBaseUrl")),
-              el("input", {
-                className: "mg-input mg-mono",
-                value: cfg.baseUrl,
-                placeholder: "https://api.openai.com/v1",
-                onInput: (e) => {
-                  cfg.baseUrl = e.target.value;
-                },
-              }),
+              { className: "mg-card-title-row" },
+              el("span", { className: "mg-pulse-dot" }),
+              el(
+                "strong",
+                { style: { fontSize: "12.5px" } },
+                activeJob
+                  ? t("smart.sessionWorking", { agent: agentLabel, sec: elapsedSec })
+                  : t("smart.sessionStarting"),
+              ),
             ),
             el(
               "div",
-              { className: "mg-field" },
-              el("label", {}, t("settings.aiModel")),
-              el("input", {
-                className: "mg-input mg-mono",
-                value: cfg.model,
-                placeholder: "gpt-4o-mini",
-                onInput: (e) => {
-                  cfg.model = e.target.value;
+              { className: "mg-card-actions" },
+              activeJob?.deepLink
+                ? el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "mg-btn mg-btn-sm",
+                      onClick: async () => {
+                        await copyToClipboard(activeJob.deepLink);
+                        actions.toast(t("action.copied"));
+                      },
+                    },
+                    svgIcon("copy", 12),
+                    t("smart.sessionCopyLink"),
+                  )
+                : null,
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-danger mg-btn-sm",
+                  onClick: () => actions.cancelSmartImportSession(),
                 },
-              }),
+                t("smart.sessionCancel"),
+              ),
             ),
           ),
-          el(
-            "div",
-            { className: "mg-field" },
-            el("label", {}, t("settings.aiApiKey")),
-            el("input", {
-              className: "mg-input mg-mono",
-              type: "password",
-              value: cfg.apiKey,
-              placeholder: aiParser.hasApiKey ? "••••••••" : "sk-...",
-              onInput: (e) => {
-                cfg.apiKey = e.target.value;
-              },
-            }),
-          ),
-          el(
-            "div",
-            { style: { display: "flex", justifyContent: "flex-end", gap: "8px" } },
-            el(
-              "button",
-              {
-                type: "button",
-                className: "mg-btn mg-btn-primary mg-btn-sm",
-                disabled: Boolean(modal.busy),
-                onClick: () => actions.saveInlineAiAndAnalyze(),
-              },
-              t("settings.aiSave"),
-            ),
-          ),
+          activeJob?.progress
+            ? el("div", { className: "mg-hint mg-mono", style: { marginTop: "6px" } }, activeJob.progress)
+            : null,
+          activeJob?.pendingQuestion
+            ? el("div", { className: "mg-hint", style: { marginTop: "6px", color: "var(--mg-warn)" } }, t("smart.sessionPendingQuestion"))
+            : null,
         ),
       );
     }
@@ -1314,7 +1350,41 @@ export function renderModal({ state, t, actions }) {
     const res = modal.result;
     if (res) {
       body.append(
-        el("div", { className: "mg-panel", style: { padding: "10px 12px" } }, res.summary || ""),
+        el(
+          "div",
+          { className: "mg-panel", style: { padding: "10px 12px" } },
+          el(
+            "div",
+            { className: "mg-card-top", style: { alignItems: "center" } },
+            el("span", {}, res.summary || ""),
+            res.mode === "codexhost-session"
+              ? el(
+                  "div",
+                  { className: "mg-card-actions" },
+                  el(
+                    "span",
+                    { className: "mg-badge mg-badge-ok" },
+                    t("smart.sessionDoneTag", { agent: res.harnessName || res.harnessId || "CodexHost" }),
+                  ),
+                  res.deepLink
+                    ? el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "mg-btn mg-btn-sm",
+                          onClick: async () => {
+                            await copyToClipboard(res.deepLink);
+                            actions.toast(t("action.copied"));
+                          },
+                        },
+                        svgIcon("copy", 11),
+                        t("smart.sessionCopyLink"),
+                      )
+                    : null,
+                )
+              : null,
+          ),
+        ),
       );
 
       // Placeholder quick-fill wizard

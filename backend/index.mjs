@@ -21,14 +21,10 @@ import {
   slugify,
 } from "../shared/models.mjs";
 import { inspectAiTargets, listAllTargets, syncGatewayToTarget } from "./ai-targets.mjs";
+import { SmartImportSessionManager } from "./codexhost-session.mjs";
 import { LocalMcpGatewayServer } from "./gateway-server.mjs";
 import { OAuthManager } from "./oauth.mjs";
-import {
-  extractFromDocumentLocal,
-  extractWithUserAiGateway,
-  fetchDocumentContent,
-  testAiGatewayConfig,
-} from "./smart-import.mjs";
+import { extractFromDocumentLocal, fetchDocumentContent } from "./smart-import.mjs";
 import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
 import { executeCustomApi } from "./upstream-api.mjs";
 import { UpstreamAuthRequiredError, UpstreamMcpManager } from "./upstream-mcp.mjs";
@@ -43,7 +39,15 @@ function cleanStringRecord(obj) {
   return out;
 }
 
-export function createGatewayController({ dataDir, home = os.homedir(), platform = process.platform }) {
+export function createGatewayController({
+  dataDir,
+  home = os.homedir(),
+  platform = process.platform,
+  codexHostDataDir = "",
+  codexHostEnv = process.env,
+  describeHarness = null,
+  parserWorkDir = "",
+}) {
   const store = new GatewayStore(dataDir, { home });
   const oauthManager = new OAuthManager({
     getStorageDir: () => store.activeDataDir,
@@ -60,6 +64,25 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     );
     return next;
   };
+  const smartSessionManager = new SmartImportSessionManager({
+    dataDir,
+    home,
+    platform,
+    codexHostDataDir,
+    env: codexHostEnv,
+    describeHarness,
+    parserWorkDir,
+    getPreferredHarnessId: () => store.state?.sessionParser?.preferredHarnessId || "",
+    setPreferredHarnessId: (harnessId) =>
+      serialize(async () => {
+        if (!store.state) return;
+        store.state.sessionParser = {
+          ...(store.state.sessionParser || {}),
+          preferredHarnessId: String(harnessId ?? "").trim(),
+        };
+        await store.saveState();
+      }),
+  });
 
   async function executeCatalogTool(tool, args) {
     if (tool.sourceType === "mcp") {
@@ -91,18 +114,13 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     const catalog = buildCatalogSnapshot(store.state);
     const targets = await inspectAiTargets(store.state, { home, platform });
     const backups = await store.listBackups();
-    const ai = store.state.aiParser || { baseUrl: "", apiKey: "", model: "" };
+    const codexHostSession = await smartSessionManager.getInfo();
     return {
       gateway: {
         ...store.state.gateway,
         status: gatewayServer.getStatus(),
       },
-      aiParser: {
-        baseUrl: ai.baseUrl || "",
-        model: ai.model || "",
-        hasApiKey: Boolean(ai.apiKey),
-        configured: Boolean(ai.baseUrl && ai.model),
-      },
+      codexHostSession,
       oauthStatusByUpstream: oauthManager.getPublicStatusMap(),
       storage: store.getStorageInfo(),
       categories: catalog.categoryStats,
@@ -601,36 +619,28 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     });
   }
 
-  // ---------- User-Configured AI Parser Gateway ----------
-  async function saveAiParserConfig(params = {}) {
-    return serialize(async () => {
-      const cur = store.state.aiParser || { baseUrl: "", apiKey: "", model: "" };
-      const baseUrl = params.baseUrl !== undefined ? String(params.baseUrl).trim() : cur.baseUrl;
-      const model = params.model !== undefined ? String(params.model).trim() : cur.model;
-      let apiKey = cur.apiKey;
-      if (params.clearApiKey === true) {
-        apiKey = "";
-      } else if (typeof params.apiKey === "string" && params.apiKey.trim()) {
-        apiKey = params.apiKey.trim();
-      }
-      store.state.aiParser = { baseUrl, apiKey, model };
-      await store.saveState();
-      return { overview: await buildOverview() };
-    });
+  // ---------- Smart Quick Import (Local Doc Extractor + Zero-Config CodexHost Session) ----------
+  async function getCodexHostSessionInfo() {
+    return await smartSessionManager.getInfo();
   }
 
-  async function testAiParser(params = {}) {
-    const cur = store.state.aiParser || {};
-    const cfg = {
-      baseUrl: String(params.baseUrl ?? cur.baseUrl ?? "").trim(),
-      apiKey: String(params.apiKey || cur.apiKey || "").trim(),
-      model: String(params.model ?? cur.model ?? "").trim(),
-    };
-    return await testAiGatewayConfig(cfg);
+  async function startSmartImportSession({ inputText = "", docUrl = "", harnessId = "" } = {}) {
+    return await smartSessionManager.start({ inputText, docUrl, harnessId });
   }
 
-  // ---------- Smart Quick Import (Local Doc Extractor + AI Fallback) ----------
-  async function smartImportAnalyze({ inputText = "", docUrl = "", useAi = false } = {}) {
+  async function pollSmartImportSession({ jobId } = {}) {
+    return await smartSessionManager.poll({ jobId });
+  }
+
+  async function cancelSmartImportSession({ jobId } = {}) {
+    return await smartSessionManager.cancel({ jobId });
+  }
+
+  async function smartImportAnalyze({ inputText = "", docUrl = "", useSession = false, harnessId = "" } = {}) {
+    if (useSession) {
+      return await smartSessionManager.analyzeAndWait({ inputText, docUrl, harnessId });
+    }
+
     let rawText = String(inputText ?? "").trim();
     let resolvedUrl = String(docUrl ?? "").trim();
 
@@ -646,17 +656,6 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
 
     if (!rawText) {
       throw new Error("Please paste a documentation URL or documentation text");
-    }
-
-    if (useAi) {
-      const aiConfig = store.state.aiParser || {};
-      if (!aiConfig.baseUrl || !aiConfig.model) {
-        const err = new Error("AI gateway is not configured yet. Please configure your own AI Base URL, API Key, and Model first.");
-        err.code = "AI_NOT_CONFIGURED";
-        throw err;
-      }
-      const res = await extractWithUserAiGateway({ rawText, sourceUrl: resolvedUrl, aiConfig });
-      return { ...res, resolvedUrl };
     }
 
     const res = extractFromDocumentLocal(rawText, resolvedUrl);
@@ -969,6 +968,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
   }
 
   async function dispose() {
+    smartSessionManager.dispose();
     oauthManager.dispose();
     mcpManager.dispose();
     await gatewayServer.stop();
@@ -993,8 +993,10 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     testTool,
     updateGatewayConfig,
     setStorageLocation,
-    saveAiParserConfig,
-    testAiParser,
+    getCodexHostSessionInfo,
+    startSmartImportSession,
+    pollSmartImportSession,
+    cancelSmartImportSession,
     smartImportAnalyze,
     smartImportCommit,
     oauthStart,
@@ -1013,6 +1015,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
     parseCurl: (curlText) => parseCurlCommand(curlText),
     gatewayServer,
     oauthManager,
+    smartSessionManager,
     store,
   };
 }
@@ -1020,6 +1023,7 @@ export function createGatewayController({ dataDir, home = os.homedir(), platform
 export async function activate(ctx) {
   const controller = createGatewayController({
     dataDir: ctx.dataDir,
+    describeHarness: ctx.harnesses ? (id) => ctx.harnesses.describe(id) : null,
   });
   await controller.init();
 
@@ -1054,8 +1058,10 @@ export async function activate(ctx) {
   ctx.handle("tools/test", wrap((p) => controller.testTool(p)));
   ctx.handle("gateway/update", wrap((p) => controller.updateGatewayConfig(p)));
   ctx.handle("storage/set", wrap((p) => controller.setStorageLocation(p)));
-  ctx.handle("ai-parser/save", wrap((p) => controller.saveAiParserConfig(p)));
-  ctx.handle("ai-parser/test", wrap((p) => controller.testAiParser(p)));
+  ctx.handle("smart-import/session-info", wrap(() => controller.getCodexHostSessionInfo()));
+  ctx.handle("smart-import/session-start", wrap((p) => controller.startSmartImportSession(p)));
+  ctx.handle("smart-import/session-status", wrap((p) => controller.pollSmartImportSession(p)));
+  ctx.handle("smart-import/session-cancel", wrap((p) => controller.cancelSmartImportSession(p)));
   ctx.handle("smart-import/analyze", wrap((p) => controller.smartImportAnalyze(p)));
   ctx.handle("smart-import/commit", wrap((p) => controller.smartImportCommit(p)));
   ctx.handle("oauth/start", wrap((p) => controller.oauthStart(p)));

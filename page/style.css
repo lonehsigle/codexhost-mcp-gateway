@@ -811,6 +811,55 @@
   font-size: 12px;
 }
 
+/* Smart Import CodexHost Session */
+.mg-smart-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mg-session-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(217, 119, 6, 0.08);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  color: var(--mg-text);
+}
+
+.mg-session-box {
+  padding: 11px 12px;
+  border-color: rgba(37, 99, 235, 0.32);
+  background: rgba(37, 99, 235, 0.05);
+}
+
+.mg-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mg-accent);
+  display: inline-block;
+  flex-shrink: 0;
+  animation: mg-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes mg-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.82);
+  }
+}
+
 /* Toasts */
 .mg-toast-stack {
   position: fixed;

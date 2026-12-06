@@ -26,9 +26,9 @@
 - **自定义数据存放位置 & 在线调试台**
   - 支持在「网关与存储」页面自由指定本地存放目录（支持 `~` 路径），一键迁移已有配置、OAuth 令牌与备份，或随时恢复默认目录。
   - 内置工具试跑调试台与网关调用审计日志，上游 API Key 与 OAuth 令牌全部封存在本地网关内，不向外部 AI 配置文件泄露真实密钥。
-- **小白友好「智能导入」+ 自定义 AI 接口网关解析**
-  - 粘贴任意接口文档链接（含 GitHub 仓库）、整段 Markdown / 命令行（`claude mcp add` / `codex mcp add` / `npx` / `uvx`）/ cURL / JSON，本地规则秒级提取候选 MCP 与 HTTP API，并自动标出 `<YOUR_API_KEY>` 等占位符生成傻瓜填空表；
-  - 遇到纯自然语言或复杂文档时，可在设置中填入你自己的 OpenAI 兼容 AI 接口网关（Base URL / API Key / Model），一键由 AI 结构化解析导入。
+- **小白友好「智能导入」+ 零配置 CodexHost 会话智能解析**
+  - 粘贴任意接口文档链接（含 GitHub 仓库）、整段 Markdown / 命令行（`claude mcp add` / `codex mcp add` / `npx` / `uvx`）/ cURL / JSON，支持本地规则秒级提取候选 MCP 与 HTTP API，并自动标出 `<YOUR_API_KEY>` 等占位符生成傻瓜填空表；
+  - 遇到纯自然语言或复杂文档时，**无需填写任何 AI 网关、Base URL 或 API Key**，直接点击「调用会话智能解析」即可复用当前 CodexHost 已就绪的会话 Agent（支持下拉切换 Harness、查看实时进度、复制会话链接或随时取消），解析完成后自动回填候选列表与密钥填空表。
 - **远程 MCP 实时浏览器 OAuth 2.1 授权与自动续期**
   - 探测远程 MCP 遇到 HTTP 401 时自动识别并弹出浏览器登录授权（纯 Node 实现 RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256）；不支持动态注册的平台自动提供固定回环回调地址与手动 Client ID 表单；授权完成后自动拉取工具清单，并在后台及 401 时静默刷新续期，一次登录全端与群聊共享。
 

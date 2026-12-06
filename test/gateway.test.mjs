@@ -12,13 +12,14 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { patchCodexToml } from "../backend/ai-targets.mjs";
+import { readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { createGatewayController } from "../backend/index.mjs";
 import { extractFromDocumentLocal } from "../backend/smart-import.mjs";
 import { parseCurlCommand, parseMcpServersJson, parseOpenApiSpec } from "../shared/models.mjs";
@@ -213,6 +214,7 @@ test("full gateway lifecycle: CRUD, stdio+HTTP MCP & HTTP API aggregation, progr
     dataDir: defaultDataDir,
     home: fakeHome,
     platform: "darwin",
+    codexHostEnv: {},
   });
 
   try {
@@ -453,6 +455,7 @@ test("full gateway lifecycle: CRUD, stdio+HTTP MCP & HTTP API aggregation, progr
       dataDir: defaultDataDir,
       home: fakeHome,
       platform: "darwin",
+      codexHostEnv: {},
     });
     try {
       await controller2.store.init();
@@ -484,7 +487,7 @@ test("packed extension ZIP exists and satisfies CodexHost manifestVersion 2 limi
   assert.deepEqual([...iconBytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
 });
 
-test("smart import extracts CLI/JSON/cURL docs locally with placeholders and supports user-configured AI gateway fallback", async () => {
+test("smart import extracts CLI/JSON/cURL locally and parses prose docs via zero-config CodexHost session", async () => {
   const messyDoc = `
 # Vendor Integration Guide
 
@@ -517,87 +520,264 @@ curl -X GET "https://api.vendor.example/v1/status?project=demo" -H "Authorizatio
   assert.equal(localRes.apis.length, 1);
   assert.ok(localRes.placeholders.length >= 3);
 
-  // Spin up mock OpenAI-compatible AI gateway to verify user-configured AI parser end-to-end
-  const mockAiServer = http.createServer(async (req, res) => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-session-test-"));
+  const codexHostDataDir = path.join(tmpBase, "codexhost-data");
+  const extensionDataDir = path.join(codexHostDataDir, "host-extension-data", "mcp-gateway");
+  const parserWorkDir = path.join(tmpBase, "parser-scratch");
+  await mkdir(extensionDataDir, { recursive: true });
+
+  const mockToken = "chc_testtoken_0123456789abcdefghijklmnopqrstuvwxyz";
+  const threadReadCounts = new Map();
+  const cancelledThreads = [];
+  let startCallIndex = 0;
+
+  // Spin up mock CodexHost local external client listener
+  const mockHostServer = http.createServer(async (req, res) => {
+    assert.equal(req.method, "POST");
+    if (req.headers.authorization !== `Bearer ${mockToken}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+      return;
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    assert.equal(req.headers.authorization, "Bearer user-ai-key");
-    const isPing = body.messages?.[0]?.content === "Reply with OK";
-    res.writeHead(200, { "Content-Type": "application/json" });
-    if (isPing) {
-      res.end(JSON.stringify({ choices: [{ message: { content: "OK" } }] }));
+
+    if (req.url === "/v1/harness/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ harnesses: ["codex", "claude"] }));
       return;
     }
-    res.end(
-      JSON.stringify({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                summary: "AI 识别出 1 个发货查询 API",
-                upstreams: [],
-                apis: [
-                  {
-                    name: "query_shipment",
-                    description: "Query shipment status by tracking number",
-                    method: "GET",
-                    url: "https://logistics.example.com/v2/shipments/{trackingNo}",
-                    auth: { type: "apikey", headerName: "X-Ship-Key", token: "<YOUR_SHIP_KEY>" },
-                    inputSchema: {
-                      type: "object",
-                      properties: { trackingNo: { type: "string" } },
-                      required: ["trackingNo"],
-                    },
-                  },
-                ],
-              }),
-            },
-          },
-        ],
-      }),
-    );
-  });
-  await new Promise((r) => mockAiServer.listen(0, "127.0.0.1", r));
-  const aiBaseUrl = `http://127.0.0.1:${mockAiServer.address().port}/v1`;
 
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-ai-test-"));
-  const controller = createGatewayController({ dataDir: tmpDir, home: tmpDir });
+    if (req.url === "/v1/delegate/start") {
+      startCallIndex += 1;
+      assert.ok(body.harnessId);
+      assert.ok(typeof body.cwd === "string" && path.isAbsolute(body.cwd));
+      assert.notEqual(path.resolve(body.cwd), path.resolve(extensionDataDir));
+      assert.match(body.task, /Return ONLY a single valid JSON object/i);
+      const threadId = `thr_parse_${startCallIndex}`;
+      threadReadCounts.set(threadId, 0);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          delegationId: `del_${startCallIndex}`,
+          threadId,
+          turnId: `turn_${startCallIndex}`,
+          harnessId: body.harnessId,
+          deepLink: `codex://threads/${threadId}`,
+          status: "running",
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/v1/thread/read") {
+      const count = (threadReadCounts.get(body.threadId) || 0) + 1;
+      threadReadCounts.set(body.threadId, count);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (body.threadId === "thr_parse_2") {
+        // Keep second thread running so we can test cancellation
+        res.end(
+          JSON.stringify({
+            threadId: body.threadId,
+            harnessId: "claude",
+            status: "running",
+            turn: { turnId: "turn_2", status: "running" },
+            progress: [{ id: "p2", turnId: "turn_2", text: "Still reading long doc..." }],
+            result: { availability: "pending" },
+          }),
+        );
+        return;
+      }
+      if (count === 1) {
+        res.end(
+          JSON.stringify({
+            threadId: body.threadId,
+            harnessId: "claude",
+            status: "running",
+            turn: { turnId: "turn_1", status: "running" },
+            progress: [{ id: "p1", turnId: "turn_1", text: "Extracting endpoints from documentation..." }],
+            result: { availability: "pending" },
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          threadId: body.threadId,
+          harnessId: "claude",
+          status: "completed",
+          turn: { turnId: "turn_1", status: "completed" },
+          progress: [],
+          result: {
+            availability: "available",
+            text: `\`\`\`json\n${JSON.stringify({
+              summary: "会话已识别出 1 个发货查询 API 与 1 个远程 MCP",
+              upstreams: [
+                {
+                  name: "docs_remote_mcp",
+                  description: "Remote documentation MCP server",
+                  transport: "http",
+                  url: "https://docs.example.com/mcp",
+                  headers: { Authorization: "Bearer <YOUR_DOCS_TOKEN>" },
+                },
+              ],
+              apis: [
+                {
+                  name: "query_shipment",
+                  description: "Query shipment status by tracking number",
+                  method: "GET",
+                  url: "https://logistics.example.com/v2/shipments/{trackingNo}",
+                  auth: { type: "apikey", headerName: "X-Ship-Key", token: "<YOUR_SHIP_KEY>" },
+                  inputSchema: {
+                    type: "object",
+                    properties: { trackingNo: { type: "string" } },
+                    required: ["trackingNo"],
+                  },
+                },
+              ],
+            })}\n\`\`\``,
+          },
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/v1/thread/cancel") {
+      cancelledThreads.push(body.threadId);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ threadId: body.threadId, turnId: null, harnessId: "claude", cancelled: true }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockHostServer.listen(0, "127.0.0.1", r));
+  const mockHostEndpoint = `http://127.0.0.1:${mockHostServer.address().port}/`;
+
+  const controller = createGatewayController({
+    dataDir: extensionDataDir,
+    home: tmpBase,
+    codexHostEnv: {},
+    parserWorkDir,
+    describeHarness: async (id) =>
+      id === "claude" ? { id: "claude", name: "Claude Code" } : { id: "codex", name: "Codex" },
+  });
+
   try {
     await controller.store.init();
     controller.store.state.gateway.enabled = false;
     await controller.store.saveState();
 
-    // Unconfigured AI parser fails with AI_NOT_CONFIGURED
+    // 1. Before cli-credentials.json exists -> unavailable with clear error
+    const infoBefore = await controller.getCodexHostSessionInfo();
+    assert.equal(infoBefore.available, false);
+    assert.equal(infoBefore.reason, "CREDENTIALS_NOT_FOUND");
     await assert.rejects(
-      () => controller.smartImportAnalyze({ inputText: "Prose API doc", useAi: true }),
-      (err) => err?.code === "AI_NOT_CONFIGURED",
+      () => controller.startSmartImportSession({ inputText: "Prose API doc" }),
+      (err) => err?.code === "CODEXHOST_UNAVAILABLE",
     );
 
-    await controller.saveAiParserConfig({
-      baseUrl: aiBaseUrl,
-      apiKey: "user-ai-key",
-      model: "gpt-4o-mini",
-    });
-    const testRes = await controller.testAiParser();
-    assert.equal(testRes.ok, true);
+    // 2. Security checks on cli-credentials.json (rejects world-readable, non-loopback, symlink)
+    const credsPath = path.join(codexHostDataDir, "cli-credentials.json");
+    if (process.platform !== "win32") {
+      await writeFile(
+        credsPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          endpoint: mockHostEndpoint,
+          token: mockToken,
+          pid: process.pid,
+          startedAt: new Date().toISOString(),
+        }),
+        { encoding: "utf8", mode: 0o644 },
+      );
+      await chmod(credsPath, 0o644);
+      assert.equal(await readCliCredentialsFile(credsPath), null);
 
-    const aiRes = await controller.smartImportAnalyze({
+      const symPath = path.join(tmpBase, "sym-creds.json");
+      await symlink(credsPath, symPath);
+      assert.equal(await readCliCredentialsFile(symPath), null);
+    }
+
+    // 3. Write valid 0600 cli-credentials.json -> auto-discovered from extensionDataDir layout
+    await writeFile(
+      credsPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        endpoint: mockHostEndpoint,
+        token: mockToken,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    if (process.platform !== "win32") {
+      await chmod(credsPath, 0o600);
+    }
+
+    const infoReady = await controller.getCodexHostSessionInfo();
+    assert.equal(infoReady.available, true);
+    assert.deepEqual(
+      infoReady.harnesses.map((h) => h.id),
+      ["codex", "claude"],
+    );
+    assert.equal(infoReady.harnesses[1].name, "Claude Code");
+    assert.equal(infoReady.defaultHarnessId, "codex");
+
+    // 4. Start CodexHost session parse with chosen harness ("claude") -> polls progress then completes
+    const started = await controller.startSmartImportSession({
       inputText: "Endpoint: GET https://logistics.example.com/v2/shipments/{trackingNo} with X-Ship-Key header.",
-      useAi: true,
+      harnessId: "claude",
     });
-    assert.equal(aiRes.mode, "ai");
-    assert.equal(aiRes.apis.length, 1);
-    assert.equal(aiRes.apis[0].name, "query_shipment");
-    assert.equal(aiRes.placeholders.length, 1);
+    assert.equal(started.state, "running");
+    assert.equal(started.harnessId, "claude");
+    assert.equal(started.harnessName, "Claude Code");
+    assert.equal(started.deepLink, "codex://threads/thr_parse_1");
+    assert.equal(controller.store.state.sessionParser.preferredHarnessId, "claude");
 
-    const committed = await controller.smartImportCommit({ apis: aiRes.apis });
+    const poll1 = await controller.pollSmartImportSession({ jobId: started.jobId });
+    assert.equal(poll1.state, "running");
+    assert.match(poll1.progress, /Extracting endpoints/);
+
+    const poll2 = await controller.pollSmartImportSession({ jobId: started.jobId });
+    assert.equal(poll2.state, "completed");
+    assert.equal(poll2.result.mode, "codexhost-session");
+    assert.equal(poll2.result.upstreams.length, 1);
+    assert.equal(poll2.result.apis.length, 1);
+    assert.equal(poll2.result.apis[0].name, "query_shipment");
+    assert.equal(poll2.result.placeholders.length, 2);
+
+    const committed = await controller.smartImportCommit({
+      upstreams: poll2.result.upstreams,
+      apis: poll2.result.apis,
+    });
+    assert.equal(committed.addedUpstreams, 1);
     assert.equal(committed.addedApis, 1);
+    assert.equal(committed.overview.upstreams.length, 1);
     assert.equal(committed.overview.apis.length, 1);
+
+    // 5. Preferred harness persists as default on next getInfo()
+    const infoAfter = await controller.getCodexHostSessionInfo();
+    assert.equal(infoAfter.defaultHarnessId, "claude");
+
+    // 6. Cancelling an in-flight parsing session calls /v1/thread/cancel
+    const started2 = await controller.startSmartImportSession({
+      inputText: "Another long documentation blob",
+    });
+    assert.equal(started2.harnessId, "claude");
+    const pollRunning = await controller.pollSmartImportSession({ jobId: started2.jobId });
+    assert.equal(pollRunning.state, "running");
+    const cancelled = await controller.cancelSmartImportSession({ jobId: started2.jobId });
+    assert.equal(cancelled.cancelled, true);
+    assert.equal(cancelled.job.state, "cancelled");
+    assert.deepEqual(cancelledThreads, ["thr_parse_2"]);
   } finally {
     await controller.dispose();
-    await new Promise((r) => mockAiServer.close(r));
-    await rm(tmpDir, { recursive: true, force: true });
+    await new Promise((r) => mockHostServer.close(r));
+    await rm(tmpBase, { recursive: true, force: true });
   }
 });
 
@@ -738,7 +918,7 @@ test("OAuth 2.1 browser flow: 401 discovery, DCR + PKCE S256 token exchange, too
   const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mcp-gw-oauth-test-"));
   const defaultDir = path.join(tmpBase, "default");
   const migratedDir = path.join(tmpBase, "migrated");
-  const controller = createGatewayController({ dataDir: defaultDir, home: tmpBase });
+  const controller = createGatewayController({ dataDir: defaultDir, home: tmpBase, codexHostEnv: {} });
 
   try {
     await controller.store.init();

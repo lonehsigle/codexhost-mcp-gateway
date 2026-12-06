@@ -35,14 +35,13 @@ export async function mount(root, api) {
     playgroundRunning: false,
     playgroundResult: null,
     gwDraft: null,
-    aiDraft: null,
-    aiTesting: false,
     revealToken: false,
     storagePathDraft: null,
     storageMigrate: true,
     importBundleText: "",
     modal: null,
     oauthPollTimer: null,
+    smartSessionPollTimer: null,
     toasts: [],
   };
 
@@ -69,6 +68,13 @@ export async function mount(root, api) {
     if (state.oauthPollTimer) {
       clearInterval(state.oauthPollTimer);
       state.oauthPollTimer = null;
+    }
+  };
+
+  const stopSmartSessionPolling = () => {
+    if (state.smartSessionPollTimer) {
+      clearInterval(state.smartSessionPollTimer);
+      state.smartSessionPollTimer = null;
     }
   };
 
@@ -114,7 +120,11 @@ export async function mount(root, api) {
       if (state.modal?.type === "oauth" && state.modal.sessionId && state.modal.step === "waiting") {
         void invoke("oauth/cancel", { sessionId: state.modal.sessionId }).catch(() => {});
       }
+      if (state.modal?.type === "smart-import" && state.modal.sessionJob?.state === "running") {
+        void invoke("smart-import/session-cancel", { jobId: state.modal.sessionJob.jobId }).catch(() => {});
+      }
       stopOAuthPolling();
+      stopSmartSessionPolling();
       state.modal = null;
       render();
     },
@@ -300,13 +310,19 @@ export async function mount(root, api) {
       }
     },
 
-    // ---------- Smart Quick Import ----------
+    // ---------- Smart Quick Import (Local Extractor + Zero-Config CodexHost Session) ----------
     openSmartImportModal: () => {
+      stopSmartSessionPolling();
       const defaultCat =
         state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
           ? state.selectedCategory
           : null;
-      const ai = state.overview?.aiParser || {};
+      const cachedSession = state.overview?.codexHostSession || {
+        available: false,
+        harnesses: [],
+        defaultHarnessId: "",
+        message: "",
+      };
       state.modal = {
         type: "smart-import",
         categoryId: defaultCat,
@@ -314,74 +330,203 @@ export async function mount(root, api) {
         busy: false,
         busyMode: null,
         error: null,
-        showInlineAiConfig: false,
-        inlineAi: {
-          baseUrl: ai.baseUrl || "",
-          apiKey: "",
-          model: ai.model || "",
-        },
+        sessionInfo: cachedSession,
+        sessionInfoLoading: true,
+        selectedHarnessId: cachedSession.defaultHarnessId || cachedSession.harnesses?.[0]?.id || "",
+        sessionJob: null,
         result: null,
         selectedKeys: new Set(),
         placeholderValues: {},
       };
       render();
+      void actions.refreshSmartSessionInfo();
     },
 
-    runSmartImportAnalyze: async (useAi) => {
+    refreshSmartSessionInfo: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "smart-import") return;
+      modal.sessionInfoLoading = true;
+      render();
+      try {
+        const res = await invoke("smart-import/session-info");
+        if (state.modal !== modal) return;
+        const info = {
+          available: Boolean(res.available),
+          reason: res.reason || null,
+          message: res.message || "",
+          harnesses: Array.isArray(res.harnesses) ? res.harnesses : [],
+          defaultHarnessId: res.defaultHarnessId || "",
+          preferredHarnessId: res.preferredHarnessId || "",
+        };
+        modal.sessionInfo = info;
+        if (state.overview) {
+          state.overview.codexHostSession = info;
+        }
+        if (
+          !modal.selectedHarnessId ||
+          !info.harnesses.some((h) => h.id === modal.selectedHarnessId)
+        ) {
+          modal.selectedHarnessId = info.defaultHarnessId || info.harnesses[0]?.id || "";
+        }
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.sessionInfo = {
+            available: false,
+            reason: err?.code || "HOST_UNREACHABLE",
+            message: err instanceof Error ? err.message : String(err),
+            harnesses: [],
+            defaultHarnessId: "",
+          };
+        }
+      } finally {
+        if (state.modal === modal) {
+          modal.sessionInfoLoading = false;
+          render();
+        }
+      }
+    },
+
+    applySmartImportResult: (modal, res) => {
+      modal.result = res;
+      modal.selectedKeys = new Set();
+      (res.upstreams || []).forEach((_, idx) => modal.selectedKeys.add(`mcp:${idx}`));
+      (res.apis || []).forEach((_, idx) => modal.selectedKeys.add(`api:${idx}`));
+      modal.placeholderValues = {};
+      for (const ph of res.placeholders || []) {
+        modal.placeholderValues[ph.id] = "";
+      }
+    },
+
+    runSmartImportLocal: async () => {
       const modal = state.modal;
       if (!modal || modal.type !== "smart-import") return;
       modal.busy = true;
-      modal.busyMode = useAi ? "ai" : "local";
+      modal.busyMode = "local";
       modal.error = null;
       render();
       try {
         const res = await invoke("smart-import/analyze", {
           inputText: modal.inputText || "",
-          useAi: Boolean(useAi),
+          useSession: false,
         });
-        modal.result = res;
-        modal.selectedKeys = new Set();
-        (res.upstreams || []).forEach((_, idx) => modal.selectedKeys.add(`mcp:${idx}`));
-        (res.apis || []).forEach((_, idx) => modal.selectedKeys.add(`api:${idx}`));
-        modal.placeholderValues = {};
-        for (const ph of res.placeholders || []) {
-          modal.placeholderValues[ph.id] = "";
-        }
+        if (state.modal !== modal) return;
+        actions.applySmartImportResult(modal, res);
       } catch (err) {
-        if (err?.code === "AI_NOT_CONFIGURED") {
-          modal.showInlineAiConfig = true;
+        if (state.modal === modal) {
+          modal.error = err instanceof Error ? err.message : String(err);
         }
-        modal.error = err instanceof Error ? err.message : String(err);
       } finally {
-        modal.busy = false;
-        modal.busyMode = null;
-        render();
+        if (state.modal === modal) {
+          modal.busy = false;
+          modal.busyMode = null;
+          render();
+        }
       }
     },
 
-    saveInlineAiAndAnalyze: async () => {
+    startSmartImportSession: async () => {
       const modal = state.modal;
       if (!modal || modal.type !== "smart-import") return;
+      if (!(modal.inputText || "").trim()) {
+        modal.error = t("error.requiredFields");
+        render();
+        return;
+      }
+
+      stopSmartSessionPolling();
       modal.busy = true;
+      modal.busyMode = "session";
       modal.error = null;
+      modal.sessionJob = null;
       render();
+
       try {
-        const res = await invoke("ai-parser/save", modal.inlineAi);
-        applyOverview(res.overview);
-        state.aiDraft = null;
-        modal.showInlineAiConfig = false;
-        toast(t("toast.saved"));
-        if ((modal.inputText || "").trim()) {
-          modal.busy = false;
-          await actions.runSmartImportAnalyze(true);
+        const started = await invoke("smart-import/session-start", {
+          inputText: modal.inputText || "",
+          harnessId: modal.selectedHarnessId || "",
+        });
+        if (state.modal !== modal) {
+          void invoke("smart-import/session-cancel", { jobId: started.jobId }).catch(() => {});
           return;
         }
-      } catch (err) {
-        modal.error = err instanceof Error ? err.message : String(err);
-      } finally {
-        modal.busy = false;
+        modal.sessionJob = started;
+        modal.selectedHarnessId = started.harnessId || modal.selectedHarnessId;
         render();
+
+        const pollOnce = async () => {
+          if (state.modal !== modal || !modal.sessionJob || modal.sessionJob.jobId !== started.jobId) {
+            stopSmartSessionPolling();
+            return;
+          }
+          try {
+            const st = await invoke("smart-import/session-status", { jobId: started.jobId });
+            if (state.modal !== modal || modal.sessionJob?.jobId !== started.jobId) {
+              stopSmartSessionPolling();
+              return;
+            }
+            modal.sessionJob = st;
+            if (st.state === "completed") {
+              stopSmartSessionPolling();
+              modal.busy = false;
+              modal.busyMode = null;
+              if (st.result) {
+                actions.applySmartImportResult(modal, st.result);
+              }
+              render();
+            } else if (st.state === "error") {
+              stopSmartSessionPolling();
+              modal.busy = false;
+              modal.busyMode = null;
+              modal.error = st.error || "CodexHost session analysis failed";
+              render();
+            } else if (st.state === "cancelled") {
+              stopSmartSessionPolling();
+              modal.busy = false;
+              modal.busyMode = null;
+              render();
+            } else {
+              render();
+            }
+          } catch {
+            // Keep polling on transient IPC hiccup
+          }
+        };
+
+        state.smartSessionPollTimer = setInterval(() => {
+          void pollOnce();
+        }, 1200);
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.busy = false;
+          modal.busyMode = null;
+          modal.error = err instanceof Error ? err.message : String(err);
+          if (err?.code === "CODEXHOST_UNAVAILABLE" || err?.code === "NO_HARNESS_AVAILABLE") {
+            void actions.refreshSmartSessionInfo();
+          }
+          render();
+        }
       }
+    },
+
+    cancelSmartImportSession: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "smart-import") return;
+      stopSmartSessionPolling();
+      const jobId = modal.sessionJob?.jobId;
+      modal.busy = false;
+      modal.busyMode = null;
+      if (modal.sessionJob) {
+        modal.sessionJob = { ...modal.sessionJob, state: "cancelled" };
+      }
+      render();
+      if (jobId) {
+        try {
+          await invoke("smart-import/session-cancel", { jobId });
+        } catch {
+          // Ignore cancel errors
+        }
+      }
+      toast(t("smart.sessionCancelled"));
     },
 
     commitSmartImport: async () => {
@@ -538,35 +683,6 @@ export async function mount(root, api) {
         toast(err instanceof Error ? err.message : String(err), true);
       }
       render();
-    },
-
-    saveAiParserSettings: async () => {
-      const d = state.aiDraft;
-      if (!d) return;
-      try {
-        const res = await invoke("ai-parser/save", d);
-        applyOverview(res.overview);
-        state.aiDraft = null;
-        toast(t("toast.saved"));
-      } catch (err) {
-        toast(err instanceof Error ? err.message : String(err), true);
-      }
-      render();
-    },
-
-    testAiParserConfig: async () => {
-      const d = state.aiDraft || {};
-      state.aiTesting = true;
-      render();
-      try {
-        const res = await invoke("ai-parser/test", d);
-        toast(t("toast.aiTestOk", { ms: res.durationMs ?? 0 }));
-      } catch (err) {
-        toast(err instanceof Error ? err.message : String(err), true);
-      } finally {
-        state.aiTesting = false;
-        render();
-      }
     },
 
     openApiModal: (apiDef) => {
@@ -1073,7 +1189,6 @@ export async function mount(root, api) {
                 state.tab = item.key;
                 if (item.key === "settings") {
                   state.gwDraft = null;
-                  state.aiDraft = null;
                   state.storagePathDraft = state.overview?.storage?.customStorageDir || "";
                 }
                 render();
@@ -1134,8 +1249,7 @@ export async function mount(root, api) {
   const onKeyDown = (e) => {
     if (e.key === "Escape" && state.modal) {
       e.preventDefault();
-      state.modal = null;
-      render();
+      actions.closeModal();
     }
   };
   window.addEventListener("keydown", onKeyDown, { signal: api.signal });
@@ -1155,6 +1269,7 @@ export async function mount(root, api) {
 
   return () => {
     stopOAuthPolling();
+    stopSmartSessionPolling();
     offLocale?.();
     offTheme?.();
     root.replaceChildren();

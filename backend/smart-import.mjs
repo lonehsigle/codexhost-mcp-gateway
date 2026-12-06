@@ -6,7 +6,7 @@
  *    OpenAPI 3 specs, and remote `/mcp` or `/sse` URLs from raw docs.
  * 3. Placeholder detector: highlights `<YOUR_API_KEY>`, `sk-xxx`, empty env vars, etc.
  *    so beginners only fill the missing secret fields without editing raw JSON.
- * 4. User-configured OpenAI-compatible AI Gateway fallback parser for messy/prose docs.
+ * 4. Shared structured-JSON normalizer used by CodexHost session parsing (`codexhost-session.mjs`).
  */
 
 import {
@@ -20,9 +20,7 @@ import {
 } from "../shared/models.mjs";
 
 const MAX_FETCH_CHARS = 200_000;
-const MAX_AI_INPUT_CHARS = 28_000;
 const FETCH_TIMEOUT_MS = 15_000;
-const AI_TIMEOUT_MS = 45_000;
 
 const PLACEHOLDER_RE =
   /^(?:<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\}|YOUR_[A-Z0-9_]+|REPLACE_[A-Z0-9_]+|INSERT_[A-Z0-9_]+|ENTER_[A-Z0-9_]+|CHANGE_ME|TODO|sk-x+|xxx+|your[-_ ]?(?:api[-_ ]?key|token|secret)|Bearer\s+(?:<[^>]+>|YOUR_[A-Z0-9_]+|xxx+|sk-x+))$/i;
@@ -452,129 +450,32 @@ export function extractFromDocumentLocal(rawText, sourceUrl = "") {
     summary:
       finalUpstreams.length + finalApis.length > 0
         ? `本地规则共识别出 ${finalUpstreams.length} 个 MCP 服务、${finalApis.length} 个 HTTP API 工具（含 ${placeholders.length} 项待填密钥/占位符）。`
-        : "本地规则未从文档中识别出标准 JSON / 命令 / cURL；你可以配置并使用「AI 辅助解析」提取纯文本接口文档。",
+        : "本地规则未从文档中识别出标准 JSON / 命令 / cURL；你可以直接点击「调用 CodexHost 会话解析」智能提取。",
     upstreams: finalUpstreams,
     apis: finalApis,
     placeholders,
   };
 }
 
-function buildChatCompletionsUrl(rawBaseUrl) {
-  const clean = String(rawBaseUrl ?? "").trim().replace(/\/+$/, "");
-  if (!/^https?:\/\//i.test(clean)) {
-    throw new Error("Invalid AI gateway Base URL (must start with http:// or https://)");
-  }
-  if (/\/chat\/completions$/i.test(clean)) return clean;
-  if (/\/v\d+(?:alpha|beta)?$/i.test(clean)) return `${clean}/chat/completions`;
-  return `${clean}/v1/chat/completions`;
-}
-
-export async function testAiGatewayConfig(aiConfig) {
-  const url = buildChatCompletionsUrl(aiConfig?.baseUrl);
-  const model = String(aiConfig?.model ?? "").trim();
-  if (!model) throw new Error("AI model name is required");
-
-  const headers = { "Content-Type": "application/json" };
-  if (aiConfig?.apiKey) headers.Authorization = `Bearer ${String(aiConfig.apiKey).trim()}`;
-
-  const startedAt = Date.now();
-  const res = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      max_tokens: 16,
-      messages: [{ role: "user", content: "Reply with OK" }],
-    }),
-    signal: AbortSignal.timeout(20_000),
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`AI gateway HTTP ${res.status}: ${text.slice(0, 220)}`);
-  }
-  const data = JSON.parse(text);
-  const reply = data?.choices?.[0]?.message?.content || "OK";
-  return { ok: true, durationMs: Date.now() - startedAt, reply: String(reply).trim().slice(0, 80) };
-}
-
 /**
- * Use the user's own OpenAI-compatible AI gateway to extract structured MCPs & HTTP APIs
- * from arbitrary prose documentation.
+ * Extracts and normalizes structured `{ summary, upstreams, apis }` JSON produced by
+ * a CodexHost parsing session into ready-to-import drafts with placeholder detection.
  */
-export async function extractWithUserAiGateway({ rawText, sourceUrl = "", aiConfig }) {
-  const url = buildChatCompletionsUrl(aiConfig?.baseUrl);
-  const model = String(aiConfig?.model ?? "").trim();
-  if (!model) throw new Error("Please configure AI model name in Gateway & Storage settings first");
+export function parseAndNormalizeAiExtraction(
+  rawContent,
+  { mode = "codexhost-session", sourceLabel = "CodexHost 会话" } = {},
+) {
+  let content = String(rawContent ?? "").trim();
+  if (!content) throw new Error("Empty response content");
 
-  const headers = { "Content-Type": "application/json" };
-  if (aiConfig?.apiKey) headers.Authorization = `Bearer ${String(aiConfig.apiKey).trim()}`;
-
-  const docExcerpt = String(rawText ?? "").slice(0, MAX_AI_INPUT_CHARS);
-  const systemPrompt = `You extract MCP server configurations and HTTP REST API endpoints from user-provided documentation into strict JSON.
-Return ONLY valid JSON with no markdown prose outside JSON, matching this exact schema:
-{
-  "summary": "1-sentence summary in Chinese",
-  "upstreams": [
-    {
-      "name": "short_identifier",
-      "description": "what this MCP does",
-      "transport": "http" | "sse" | "stdio",
-      "url": "https://... (for http/sse)",
-      "headers": { "Key": "Value or <YOUR_TOKEN>" },
-      "command": "npx/node/uvx (for stdio)",
-      "args": ["-y", "pkg"],
-      "env": { "API_KEY": "<YOUR_API_KEY>" }
-    }
-  ],
-  "apis": [
-    {
-      "name": "tool_snake_name",
-      "description": "clear description for AI models",
-      "method": "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
-      "url": "https://api.example.com/v1/items/{id}",
-      "auth": { "type": "none" | "bearer" | "apikey" | "basic", "token": "<YOUR_API_KEY>", "headerName": "X-API-Key" },
-      "headers": {},
-      "queryParams": ["q"],
-      "bodyTemplate": "",
-      "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "description": "..." } }, "required": ["id"] }
-    }
-  ]
-}
-Rules:
-- Put MCP servers in "upstreams" and ordinary HTTP REST endpoints in "apis".
-- Keep unknown secret values as "<YOUR_API_KEY>" or "<YOUR_TOKEN>" so the UI prompts the user to fill them.
-- If a remote MCP uses OAuth browser sign-in, omit fake Authorization headers.`;
-
-  const res = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model,
-      temperature: 0.1,
-      messages: [
-        { role: "system", content: systemPrompt },
-        {
-          role: "user",
-          content: `${sourceUrl ? `Source URL: ${sourceUrl}\n\n` : ""}Documentation:\n${docExcerpt}`,
-        },
-      ],
-    }),
-    signal: AbortSignal.timeout(AI_TIMEOUT_MS),
-  });
-
-  const bodyText = await res.text();
-  if (!res.ok) {
-    throw new Error(`AI gateway HTTP ${res.status}: ${bodyText.slice(0, 260)}`);
+  // Strip optional ```json ... ``` wrapper (prefer the last json code block if multiple exist)
+  const fencedMatches = [...content.matchAll(/```(?:json)?\r?\n([\s\S]*?)```/gi)];
+  if (fencedMatches.length > 0) {
+    const jsonCandidate =
+      [...fencedMatches].reverse().find((m) => m[1].trim().startsWith("{")) ||
+      fencedMatches[fencedMatches.length - 1];
+    content = jsonCandidate[1].trim();
   }
-
-  const parsedResp = JSON.parse(bodyText);
-  let content = String(parsedResp?.choices?.[0]?.message?.content ?? "").trim();
-  if (!content) throw new Error("AI gateway returned empty content");
-
-  // Strip optional ```json ... ``` wrapper
-  const fenced = content.match(/```(?:json)?\r?\n([\s\S]*?)```/i);
-  if (fenced) content = fenced[1].trim();
   const firstBrace = content.indexOf("{");
   const lastBrace = content.lastIndexOf("}");
   if (firstBrace >= 0 && lastBrace > firstBrace) {
@@ -582,6 +483,10 @@ Rules:
   }
 
   const extracted = JSON.parse(content);
+  if (!extracted || typeof extracted !== "object" || Array.isArray(extracted)) {
+    throw new Error("Expected a JSON object containing upstreams/apis");
+  }
+
   const rawUpstreams = Array.isArray(extracted.upstreams) ? extracted.upstreams : [];
   const rawApis = Array.isArray(extracted.apis) ? extracted.apis : [];
 
@@ -598,11 +503,11 @@ Rules:
         description: String(u.description || "").trim(),
         transport,
         url: transport !== "stdio" ? String(u.url || "").trim() : "",
-        headers: u.headers && typeof u.headers === "object" ? u.headers : {},
+        headers: u.headers && typeof u.headers === "object" && !Array.isArray(u.headers) ? u.headers : {},
         command: transport === "stdio" ? String(u.command || "").trim() : "",
         args: transport === "stdio" && Array.isArray(u.args) ? u.args.map(String) : [],
         cwd: "",
-        env: transport === "stdio" && u.env && typeof u.env === "object" ? u.env : {},
+        env: transport === "stdio" && u.env && typeof u.env === "object" && !Array.isArray(u.env) ? u.env : {},
       };
     });
 
@@ -626,7 +531,7 @@ Rules:
           ...(rawAuth.username ? { username: String(rawAuth.username) } : {}),
           ...(rawAuth.password ? { password: String(rawAuth.password) } : {}),
         },
-        headers: a.headers && typeof a.headers === "object" ? a.headers : {},
+        headers: a.headers && typeof a.headers === "object" && !Array.isArray(a.headers) ? a.headers : {},
         queryParams: Array.isArray(a.queryParams) ? a.queryParams.map(String) : [],
         bodyTemplate: typeof a.bodyTemplate === "string" ? a.bodyTemplate : "",
         inputSchema: ensureObjectSchema(a.inputSchema),
@@ -638,8 +543,10 @@ Rules:
   const placeholders = detectPlaceholders(finalUpstreams, finalApis);
 
   return {
-    mode: "ai",
-    summary: String(extracted.summary || "").trim() || `AI 已解析出 ${finalUpstreams.length} 个 MCP 与 ${finalApis.length} 个 HTTP API。`,
+    mode,
+    summary:
+      String(extracted.summary || "").trim() ||
+      `${sourceLabel} 已解析出 ${finalUpstreams.length} 个 MCP 与 ${finalApis.length} 个 HTTP API。`,
     upstreams: finalUpstreams,
     apis: finalApis,
     placeholders,

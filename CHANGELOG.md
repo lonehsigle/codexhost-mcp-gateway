@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 - 2026-12-06
+
+- **Zero-Config CodexHost Session Parsing for Smart Import**: Removed the redundant custom OpenAI-compatible AI gateway settings (Base URL / API Key / Model) from both Settings and Smart Import. The plugin now automatically discovers the running CodexHost local session bridge (`cli-credentials.json`), lists available CodexHost Harnesses, and lets users click **Parse with CodexHost Session** directly to dispatch a read-only parsing session with live progress, thread link copy, cancellation, and automatic candidate + secret placeholder fill-back.
+- **Hardened Credentials & Isolation**: Strictly validates same-user `0600` non-symlink loopback `cli-credentials.json` with live PID verification, and runs parsing sessions in an isolated scratch directory so upstream gateway secrets in `gateway-state.json` / `oauth-tokens.json` are never exposed.
+
 ## 0.2.0 - 2026-12-05
 
 - **Smart Quick Import (Local + User AI Gateway)**: Paste any documentation URL (including GitHub repos), raw Markdown/prose docs, CLI commands (`claude mcp add`, `codex mcp add`, `npx`, `uvx`), cURL snippets, or JSON to auto-extract MCP servers & HTTP APIs with a beginner-friendly secret placeholder fill wizard.
