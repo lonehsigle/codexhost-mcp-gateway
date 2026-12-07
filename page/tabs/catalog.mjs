@@ -17,23 +17,36 @@ function upstreamNeedsAttention(upstream, oauthMap, missingEnvMap) {
   return false;
 }
 
+function feedNeedsAttention(feed, missingEnvMap) {
+  if (feed.enabled === false) return false;
+  if (feed.lastProbeError) return true;
+  if ((missingEnvMap[`rss:${feed.id}`] || []).length > 0) return true;
+  if (!feed.lastProbedAt) return true;
+  return false;
+}
+
 export function renderCatalogTab({ state, t, actions }) {
   const overview = state.overview;
   const categories = overview.categories || [];
   const upstreams = overview.upstreams || [];
   const apis = overview.apis || [];
+  const feeds = overview.feeds || [];
   const allTools = overview.tools || [];
+  const rssTools = allTools.filter((tool) => tool.sourceType === "rss");
   const oauthMap = overview.oauthStatusByUpstream || {};
   const missingEnvMap = overview.missingEnvByResource || {};
   const catById = new Map(categories.map((c) => [c.id, c]));
   const newLocalCount = overview.localScan?.newImportableCount || 0;
 
   const uncategorizedCount =
-    upstreams.filter((u) => !u.categoryId).length + apis.filter((a) => !a.categoryId).length;
-  const totalResources = upstreams.length + apis.length;
+    upstreams.filter((u) => !u.categoryId).length +
+    apis.filter((a) => !a.categoryId).length +
+    feeds.filter((f) => !f.categoryId).length;
+  const totalResources = upstreams.length + apis.length + feeds.length;
   const attentionCount =
     upstreams.filter((u) => upstreamNeedsAttention(u, oauthMap, missingEnvMap)).length +
-    apis.filter((a) => a.enabled !== false && (missingEnvMap[`api:${a.id}`] || []).length > 0).length;
+    apis.filter((a) => a.enabled !== false && (missingEnvMap[`api:${a.id}`] || []).length > 0).length +
+    feeds.filter((f) => feedNeedsAttention(f, missingEnvMap)).length;
   const enabledUpstreams = upstreams.filter((u) => u.enabled !== false);
 
   // ---------- Left Categories Sidebar ----------
@@ -79,7 +92,8 @@ export function renderCatalogTab({ state, t, actions }) {
   for (const cat of categories) {
     const resourceCount =
       upstreams.filter((u) => u.categoryId === cat.id).length +
-      apis.filter((a) => a.categoryId === cat.id).length;
+      apis.filter((a) => a.categoryId === cat.id).length +
+      feeds.filter((f) => f.categoryId === cat.id).length;
     catList.append(
       el(
         "div",
@@ -283,6 +297,7 @@ export function renderCatalogTab({ state, t, actions }) {
       el("option", { value: "all", selected: state.typeFilter === "all" }, t("catalog.filterAll")),
       el("option", { value: "mcp", selected: state.typeFilter === "mcp" }, t("catalog.filterMcp")),
       el("option", { value: "api", selected: state.typeFilter === "api" }, t("catalog.filterApi")),
+      el("option", { value: "rss", selected: state.typeFilter === "rss" }, t("catalog.filterRss")),
     ),
     el(
       "select",
@@ -317,6 +332,7 @@ export function renderCatalogTab({ state, t, actions }) {
       if (kind === "api" && !(item.enabled !== false && (missingEnvMap[`api:${item.id}`] || []).length > 0)) {
         return false;
       }
+      if (kind === "rss" && !feedNeedsAttention(item, missingEnvMap)) return false;
     }
     if (state.selectedCategory === "uncategorized") {
       if (item.categoryId) return false;
@@ -330,6 +346,7 @@ export function renderCatalogTab({ state, t, actions }) {
       item.description,
       item.url,
       item.command,
+      ...(Array.isArray(item.tags) ? item.tags : []),
       ...relatedTools.map((rt) => `${rt.exposedName} ${rt.originalName} ${rt.description}`),
     ]
       .filter(Boolean)
@@ -733,6 +750,256 @@ export function renderCatalogTab({ state, t, actions }) {
     );
   }
 
+  // Render RSS Aggregation Built-in Tools summary bar + RSS feed governance cards
+  const visibleFeeds = feeds.filter((feed) => matchesFilter(feed, "rss", []));
+  if (rssTools.length > 0 && (visibleFeeds.length > 0 || state.typeFilter === "rss")) {
+    const enabledFeedCount = overview.enabledFeedCount ?? feeds.filter((f) => f.enabled !== false).length;
+    const hubToolsBox = el("div", { className: "mg-tools-box" });
+    hubToolsBox.append(
+      el(
+        "div",
+        { className: "mg-tools-bar" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-tools-toggle",
+            onClick: () => {
+              state.rssHubExpanded = !state.rssHubExpanded;
+              actions.rerender();
+            },
+          },
+          svgIcon(state.rssHubExpanded ? "chevronDown" : "chevronRight", 13),
+          t("catalog.toolsHeader", { count: rssTools.length }),
+        ),
+        el(
+          "span",
+          { className: "mg-badge mg-badge-rss" },
+          t("catalog.rssHubCount", { enabled: enabledFeedCount, total: feeds.length }),
+        ),
+      ),
+    );
+    if (state.rssHubExpanded) {
+      const rows = el("div", { className: "mg-tool-rows" });
+      for (const tool of rssTools) {
+        rows.append(
+          el(
+            "div",
+            { className: `mg-tool-row ${!tool.enabled ? "is-disabled" : ""}` },
+            el(
+              "div",
+              { className: "mg-tool-info" },
+              el(
+                "div",
+                { className: "mg-card-title-row" },
+                el("span", { className: "mg-tool-name" }, tool.exposedName),
+                tool.estimatedTokens
+                  ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
+                  : null,
+                tool.hasOverride ? el("span", { className: "mg-badge mg-badge-warn" }, t("catalog.overrideTag")) : null,
+              ),
+              el("div", { className: "mg-tool-desc" }, tool.description),
+            ),
+            el(
+              "div",
+              { className: "mg-card-actions" },
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: `mg-switch ${tool.overrideEnabled !== false ? "is-on" : ""}`,
+                  role: "switch",
+                  "aria-checked": String(tool.overrideEnabled !== false),
+                  "aria-label": `${tool.exposedName} ${tool.overrideEnabled !== false ? t("action.disable") : t("action.enable")}`,
+                  onClick: () => actions.toggleToolEnabled(tool),
+                },
+                el("span", { className: "mg-switch-thumb" }),
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm",
+                  onClick: () => actions.openPlaygroundForTool(tool),
+                },
+                svgIcon("play", 12),
+                t("action.test"),
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm",
+                  onClick: () => actions.openToolOverrideModal(tool),
+                },
+                svgIcon("sliders", 12),
+                t("catalog.toolOverride"),
+              ),
+            ),
+          ),
+        );
+      }
+      hubToolsBox.append(rows);
+    }
+
+    cards.append(
+      el(
+        "article",
+        { className: "mg-card mg-rss-hub-card" },
+        el(
+          "div",
+          { className: "mg-card-top" },
+          el(
+            "div",
+            { style: { minWidth: 0, flex: "1" } },
+            el(
+              "div",
+              { className: "mg-card-title-row" },
+              svgIcon("rss", 14),
+              el("h4", { className: "mg-card-title" }, t("catalog.rssHubTitle")),
+              el("span", { className: "mg-badge mg-badge-rss" }, "Mode A"),
+            ),
+            el("div", { className: "mg-card-sub" }, t("catalog.rssHubDesc")),
+          ),
+        ),
+        hubToolsBox,
+      ),
+    );
+  }
+
+  for (const feed of visibleFeeds) {
+    shownCount += 1;
+    const cat = feed.categoryId ? catById.get(feed.categoryId) : null;
+    const feedMissingEnvs = missingEnvMap[`rss:${feed.id}`] || [];
+    const probing = state.probingFeedIds.has(feed.id);
+    const formatLabel = feed.detectedFormat ? `${t("catalog.typeRss")} · ${feed.detectedFormat.toUpperCase()}` : t("catalog.typeRss");
+
+    cards.append(
+      el(
+        "article",
+        { className: `mg-card ${feed.enabled === false ? "is-disabled" : ""}` },
+        el(
+          "div",
+          { className: "mg-card-top" },
+          el(
+            "div",
+            { style: { minWidth: 0, flex: "1" } },
+            el(
+              "div",
+              { className: "mg-card-title-row" },
+              el("h4", { className: "mg-card-title" }, feed.name),
+              el("span", { className: "mg-badge mg-badge-rss" }, formatLabel),
+              cat
+                ? el(
+                    "span",
+                    { className: "mg-badge" },
+                    el("span", {
+                      className: "mg-cat-dot",
+                      style: { width: "6px", height: "6px", background: cat.color },
+                    }),
+                    cat.name,
+                  )
+                : el("span", { className: "mg-badge" }, t("catalog.uncategorized")),
+              el(
+                "span",
+                { className: `mg-badge ${feed.enabled !== false ? "mg-badge-ok" : ""}` },
+                feed.enabled !== false ? t("action.enabled") : t("action.disabled"),
+              ),
+              ...(Array.isArray(feed.tags) ? feed.tags.slice(0, 3) : []).map((tag) =>
+                el("span", { className: "mg-badge" }, `#${tag}`),
+              ),
+              feedMissingEnvs.length > 0
+                ? el(
+                    "span",
+                    {
+                      className: "mg-badge mg-badge-warn",
+                      title: t("catalog.missingEnvTitle", { vars: feedMissingEnvs.join(", ") }),
+                    },
+                    t("catalog.missingEnvBadge", { count: feedMissingEnvs.length }),
+                  )
+                : null,
+            ),
+            el("div", { className: "mg-card-endpoint" }, feed.url),
+            feed.description ? el("div", { className: "mg-card-sub" }, feed.description) : null,
+            feed.lastProbeError
+              ? el(
+                  "div",
+                  { className: "mg-card-sub", style: { color: "var(--mg-danger)" } },
+                  t("catalog.probeFailed", { error: feed.lastProbeError }),
+                )
+              : feed.lastProbedAt
+                ? el(
+                    "div",
+                    { className: "mg-card-sub" },
+                    t("catalog.feedItemCount", {
+                      count: feed.lastItemCount || 0,
+                      time: formatShortTime(feed.lastProbedAt),
+                    }),
+                  )
+                : el("div", { className: "mg-card-sub" }, t("catalog.feedNotProbed")),
+          ),
+          el(
+            "div",
+            { className: "mg-card-actions" },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm",
+                disabled: probing,
+                onClick: () => actions.probeFeed(feed.id),
+              },
+              svgIcon("refresh", 12),
+              probing ? t("action.probing") : t("action.probeFeed"),
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm mg-btn-ghost",
+                onClick: () => actions.openFeedDrawer(feed),
+              },
+              svgIcon("externalLink", 12),
+              t("action.viewProbe"),
+            ),
+            el("span", { className: "mg-action-divider", "aria-hidden": "true" }),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm mg-btn-ghost",
+                onClick: () => actions.toggleFeed(feed.id),
+              },
+              feed.enabled !== false ? t("action.disable") : t("action.enable"),
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-icon-btn",
+                title: t("action.edit"),
+                "aria-label": t("action.edit"),
+                onClick: () => actions.openFeedModal(feed, "form"),
+              },
+              svgIcon("edit", 13),
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-icon-btn is-danger",
+                title: t("action.delete"),
+                "aria-label": t("action.delete"),
+                onClick: () => actions.confirmDeleteFeed(feed),
+              },
+              svgIcon("trash", 13),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   const rightMain = el("div", {});
   if (activeCat) {
     const baseUrl =
@@ -821,6 +1088,12 @@ export function renderCatalogTab({ state, t, actions }) {
                 { type: "button", className: "mg-btn", onClick: () => actions.openApiModal(null) },
                 svgIcon("globe", 13),
                 t("action.addApi"),
+              ),
+              el(
+                "button",
+                { type: "button", className: "mg-btn", onClick: () => actions.openFeedModal(null, "presets") },
+                svgIcon("rss", 13),
+                t("action.addRss"),
               ),
             ),
       ),

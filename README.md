@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icon.png" alt="MCP Unified Gateway" width="80" height="80" />
   <h1>MCP Unified Gateway（MCP 聚合网关）</h1>
-  <p><strong>把市面上任意 MCP 与 HTTP API 自由分类，聚合为本地唯一 MCP 网关的 CodexHost Desktop &amp; Web 跨端插件</strong></p>
+  <p><strong>把市面上任意 MCP、HTTP API 与 RSS/Atom/Reddit 订阅源自由分类，聚合为本地唯一 MCP 网关的 CodexHost Desktop &amp; Web 跨端插件</strong></p>
 </div>
 
 ---
@@ -24,7 +24,11 @@
   - 自动检测未定义的 `${ENV_VAR}` 环境变量并在卡片右上角给出告警徽章；全量配置导出默认勾选 `<REDACTED>` 脱敏防止意外泄露密钥；自动备份支持恢复前在线查看完整快照源码。
 - **CodexHost Web 一级侧边栏直达 + Desktop 跨端页面 + 键盘快捷键**
   - 同时声明 `web`（通过 `api.panels.register({ placement: "main" })` 挂载至 CH Web 左侧一级导航栏）与 `page`（Codex Desktop 插件页面）双入口；支持 `/` 搜索、`N` 新增 MCP、`R` 刷新、`Esc` 关闭抽屉。
-- **任意 MCP + 任意 HTTP API 统一接入、本机一键收拢与右侧抽屉工作台**
+- **模式 A 零依赖 RSS / Atom / JSON Feed / Reddit 聚合与分类硬隔离**
+  - 无论在网关内管理多少条 RSS 订阅源，对外恒定仅暴露 3 个精炼聚合工具（`rss_list_feeds`、`rss_fetch_feeds`、`rss_fetch_item`），支持单工具即时开关与在线调试台试跑；
+  - 纯 Node 零依赖解析 RSS 2.0、Atom 1.0、JSON Feed 1.1 与 Reddit 公开 `.json`（带点赞/评论/Flair，失败自动回退 `.rss`），支持按需拉取 + 内存 TTL 缓存（不存文章库）、`${ENV_VAR}` 私有源请求头托管、SSRF 安全防护与 OPML 批量导入/导出；
+  - 分类直连端点 `/mcp/c/<slug>` 强制锁定分类作用域：无 RSS 源的分类零工具污染，有 RSS 源的分类严格隔离在当前分类下，供各单聊/群聊 Agent 或自定义应用按分类自由调度。
+- **任意 MCP + 任意 HTTP API + RSS 统一接入、本机一键收拢与右侧抽屉工作台**
   - **本机已有 MCP 一键扫描导入**：自动扫描本机已安装的各 AI 客户端配置文件，按指纹合并去重并标注来源，一键将分散的 MCP 收拢进聚合网关统一归类；自动展开 VS Code `${userHome}` 变量，并自动跳过厂商内置 MCP（如 Codex `node_repl`）与本网关/CodexHost 本地回环条目防套娃。
   - **上游 MCP**：支持 `stdio`、`Streamable HTTP`、`SSE`，内置带行号代码编辑器与实时识别预览的 JSON 批量导入（附官方 MCP Registry / MCP.so 目录入口）、`stdio` 路径预检诊断、单条与批量并发探测拉取 `tools/list`、右侧滑出「探测结果与工具清单」抽屉，以及**单工具级独立归类、别名覆写与高危工具开关**。
   - **自定义 HTTP API**：支持路径参数 `{param}`、Query、JSON/模板 Body、Bearer / API-Key / Basic 鉴权，内置**粘贴 cURL 一键自动解析**与 **OpenAPI 3.x / Swagger JSON 批量导入**。

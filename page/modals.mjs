@@ -20,6 +20,7 @@ import {
   parseCurlCommand,
   parseKeyValueLines,
   parseMcpServersJson,
+  parseOpmlXml,
   parseSingleLineStdioCommand,
   slugify,
 } from "../shared/models.mjs";
@@ -54,7 +55,9 @@ export function renderModal({ state, t, actions }) {
   const modal = state.modal;
   if (!modal) return null;
 
-  const isDrawer = ["mcp", "api", "tool", "tools-drawer", "raw-config", "backup-preview"].includes(modal.type);
+  const isDrawer = ["mcp", "api", "feed", "feed-drawer", "tool", "tools-drawer", "raw-config", "backup-preview"].includes(
+    modal.type,
+  );
   const close = () => actions.closeModal();
   const box = el("div", {
     className: `mg-modal ${isDrawer ? "mg-drawer" : ""}`.trim(),
@@ -1327,6 +1330,7 @@ export function renderModal({ state, t, actions }) {
   // ---------- Per-Tool Override Modal ----------
   if (modal.type === "tool") {
     const draft = modal.draft;
+    const isRssBuiltin = String(draft.toolId || "").startsWith("rss:builtin:");
     const body = el("div", { className: "mg-modal-body" });
     if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
 
@@ -1344,14 +1348,16 @@ export function renderModal({ state, t, actions }) {
         }),
         t("field.toolEnabled"),
       ),
-      el(
-        "div",
-        { className: "mg-field" },
-        el("label", {}, t("field.category")),
-        makeSelect(categoryOptions(categories, t, true), draft.categoryId, (v) => {
-          draft.categoryId = v;
-        }),
-      ),
+      !isRssBuiltin
+        ? el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.category")),
+            makeSelect(categoryOptions(categories, t, true), draft.categoryId, (v) => {
+              draft.categoryId = v;
+            }),
+          )
+        : null,
       el(
         "div",
         { className: "mg-field" },
@@ -1871,10 +1877,11 @@ export function renderModal({ state, t, actions }) {
       // Extracted items selectable checklist
       const upstreams = res.upstreams || [];
       const apis = res.apis || [];
-      if (upstreams.length + apis.length === 0) {
+      const feeds = res.feeds || [];
+      if (upstreams.length + apis.length + feeds.length === 0) {
         body.append(el("div", { className: "mg-hint" }, t("smart.emptyResultHint")));
       }
-      if (upstreams.length + apis.length > 0) {
+      if (upstreams.length + apis.length + feeds.length > 0) {
         const listBox = el(
           "div",
           { className: "mg-stack", style: { gap: "6px" } },
@@ -1949,6 +1956,41 @@ export function renderModal({ state, t, actions }) {
                     el("span", { className: "mg-badge mg-badge-method" }, apiItem.method),
                   ),
                   el("div", { className: "mg-tool-desc mg-mono" }, apiItem.url),
+                ),
+              ),
+            ),
+          );
+        });
+
+        feeds.forEach((feedItem, idx) => {
+          const key = `rss:${idx}`;
+          const checked = modal.selectedKeys.has(key);
+          listBox.append(
+            el(
+              "label",
+              { className: "mg-tool-row", style: { cursor: "pointer" } },
+              el(
+                "div",
+                { style: { display: "flex", alignItems: "center", gap: "8px", flex: "1", minWidth: 0 } },
+                el("input", {
+                  type: "checkbox",
+                  checked,
+                  onChange: (e) => {
+                    if (e.target.checked) modal.selectedKeys.add(key);
+                    else modal.selectedKeys.delete(key);
+                    actions.rerender();
+                  },
+                }),
+                el(
+                  "div",
+                  { style: { minWidth: 0 } },
+                  el(
+                    "div",
+                    { className: "mg-card-title-row" },
+                    el("span", { className: "mg-tool-name" }, feedItem.name),
+                    el("span", { className: "mg-badge mg-badge-rss" }, "RSS"),
+                  ),
+                  el("div", { className: "mg-tool-desc mg-mono" }, feedItem.url),
                 ),
               ),
             ),
@@ -2458,6 +2500,531 @@ export function renderModal({ state, t, actions }) {
           },
           t("modal.backupRestoreNow"),
         ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- RSS Feed CRUD + Curated Presets + OPML Import/Export Drawer ----------
+  if (modal.type === "feed") {
+    const draft = modal.draft;
+    const mode = modal.mode || (draft.id ? "form" : "presets");
+    const body = el("div", { className: "mg-modal-body" });
+    if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
+
+    if (!draft.id) {
+      body.append(
+        el(
+          "div",
+          { className: "mg-tabs-bar" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "presets" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "presets";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.feedTabPresets"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "form" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "form";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.feedTabForm"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-tab-pill ${mode === "opml" ? "is-active" : ""}`,
+              onClick: () => {
+                modal.mode = "opml";
+                modal.error = null;
+                actions.rerender();
+              },
+            },
+            t("modal.feedTabOpml"),
+          ),
+        ),
+      );
+    }
+
+    if (mode === "presets") {
+      const isZh = String(state.locale ?? "").toLowerCase().startsWith("zh");
+      const allPresets = Array.isArray(state.overview?.rssPresets) ? state.overview.rssPresets : [];
+      const resultsBox = el("div", { className: "mg-stack", style: { gap: "6px" } });
+      const searchInput = el("input", {
+        type: "text",
+        className: "mg-input mg-search-input",
+        value: modal.presetQuery || "",
+        placeholder: t("modal.feedPresetsPlaceholder"),
+        dataset: { preserveFocus: "rss-presets-search" },
+      });
+
+      const refreshPresetList = () => {
+        const ql = String(modal.presetQuery ?? "").trim().toLowerCase();
+        const matched = !ql
+          ? allPresets
+          : allPresets.filter((p) => {
+              const desc = `${p.description?.en || ""} ${p.description?.["zh-CN"] || ""}`;
+              return `${p.id} ${p.name} ${p.url} ${(p.tags || []).join(" ")} ${desc}`.toLowerCase().includes(ql);
+            });
+        if (matched.length === 0) {
+          resultsBox.replaceChildren(el("div", { className: "mg-panel mg-hint" }, t("modal.feedPresetsEmpty")));
+          return;
+        }
+        resultsBox.replaceChildren(
+          ...matched.map((item) => {
+            const desc =
+              typeof item.description === "string"
+                ? item.description
+                : isZh
+                  ? item.description?.["zh-CN"] || item.description?.en || ""
+                  : item.description?.en || item.description?.["zh-CN"] || "";
+            return el(
+              "div",
+              { className: "mg-preset-card" },
+              el(
+                "div",
+                { style: { minWidth: 0, flex: "1" } },
+                el(
+                  "div",
+                  { className: "mg-card-title-row" },
+                  el("strong", { style: { fontSize: "12.5px" } }, item.name),
+                  el("span", { className: "mg-badge mg-badge-rss" }, item.redditJsonMode ? "REDDIT · RSS" : "RSS"),
+                  ...(item.tags || []).slice(0, 2).map((tag) => el("span", { className: "mg-badge" }, `#${tag}`)),
+                ),
+                desc ? el("div", { className: "mg-tool-desc", style: { marginTop: "3px" } }, desc) : null,
+                el("div", { className: "mg-card-endpoint", style: { marginTop: "3px" } }, item.url),
+              ),
+              el(
+                "div",
+                { className: "mg-card-actions", style: { flexShrink: 0 } },
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm",
+                    disabled: Boolean(modal.busy),
+                    onClick: () => actions.applyRssPresetToForm(modal, item),
+                  },
+                  t("action.usePreset"),
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-primary mg-btn-sm",
+                    disabled: Boolean(modal.busy),
+                    onClick: () => actions.quickAddRssPreset(modal, item),
+                  },
+                  svgIcon("plus", 12),
+                  t("action.quickAdd"),
+                ),
+              ),
+            );
+          }),
+        );
+      };
+
+      searchInput.addEventListener("compositionstart", () => {
+        modal.presetComposing = true;
+      });
+      searchInput.addEventListener("compositionend", (e) => {
+        modal.presetComposing = false;
+        modal.presetQuery = e.target.value;
+        refreshPresetList();
+      });
+      searchInput.addEventListener("input", (e) => {
+        modal.presetQuery = e.target.value;
+        if (!modal.presetComposing) refreshPresetList();
+      });
+      refreshPresetList();
+
+      body.append(
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.category")),
+          makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+            draft.categoryId = v || null;
+          }),
+        ),
+        el("div", { className: "mg-search-wrap" }, svgIcon("search", 14), searchInput),
+        resultsBox,
+      );
+    } else if (mode === "opml") {
+      const opmlPreview = el("div", { className: "mg-json-preview", "aria-live": "polite" });
+      const updateOpmlPreview = (text) => {
+        const trimmed = String(text ?? "").trim();
+        if (!trimmed) {
+          opmlPreview.textContent = "";
+          opmlPreview.className = "mg-json-preview";
+          return;
+        }
+        try {
+          const parsed = parseOpmlXml(trimmed);
+          opmlPreview.className = "mg-json-preview is-ok";
+          opmlPreview.textContent = t("modal.opmlIdentified", {
+            count: parsed.length,
+            names: parsed
+              .slice(0, 6)
+              .map((item) => item.name)
+              .join(" · "),
+          });
+        } catch (err) {
+          opmlPreview.className = "mg-json-preview is-err";
+          opmlPreview.textContent = err instanceof Error ? err.message : String(err);
+        }
+      };
+      updateOpmlPreview(modal.opmlText || "");
+
+      const existingFeedCount = (state.overview?.feeds || []).length;
+      body.append(
+        el(
+          "div",
+          { className: "mg-discovery-bar" },
+          el("div", { className: "mg-hint", style: { flex: "1" } }, t("modal.opmlExportHint")),
+          existingFeedCount > 0
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm",
+                  onClick: () => actions.exportFeedsOpml(),
+                },
+                svgIcon("copy", 12),
+                t("action.exportOpml"),
+              )
+            : null,
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.category")),
+          makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+            draft.categoryId = v || null;
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.opmlPaste")),
+          codeEditor({
+            minHeight: "220px",
+            value: modal.opmlText || "",
+            dataset: { preserveFocus: "rss-opml-paste" },
+            placeholder:
+              '<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <body>\n    <outline text="r/LocalLLaMA" xmlUrl="https://www.reddit.com/r/LocalLLaMA/top/.rss?t=day" />\n  </body>\n</opml>',
+            onInput: (e) => {
+              modal.opmlText = e.target.value;
+              updateOpmlPreview(modal.opmlText);
+            },
+          }),
+        ),
+        opmlPreview,
+      );
+    } else {
+      body.append(
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.name")),
+            el("input", {
+              className: "mg-input",
+              value: draft.name,
+              placeholder: "e.g. Reddit r/LocalLLaMA",
+              onInput: (e) => {
+                draft.name = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.category")),
+            makeSelect(categoryOptions(categories, t), draft.categoryId, (v) => {
+              draft.categoryId = v || null;
+            }),
+          ),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.feedUrl")),
+          el("input", {
+            className: "mg-input mg-mono",
+            value: draft.url,
+            placeholder: "https://www.reddit.com/r/LocalLLaMA/top/.rss?t=day",
+            onInput: (e) => {
+              draft.url = e.target.value;
+            },
+          }),
+          el("div", { className: "mg-hint" }, t("field.feedUrlHint")),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.description")),
+          el("input", {
+            className: "mg-input",
+            value: draft.description,
+            onInput: (e) => {
+              draft.description = e.target.value;
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.tags")),
+          el("input", {
+            className: "mg-input",
+            value: draft.tagsText,
+            placeholder: "reddit, ai, llm",
+            onInput: (e) => {
+              draft.tagsText = e.target.value;
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.cacheTtlSec")),
+            el("input", {
+              className: "mg-input",
+              type: "number",
+              value: String(draft.cacheTtlSec ?? 600),
+              onInput: (e) => {
+                draft.cacheTtlSec = Number(e.target.value);
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.timeoutMs")),
+            el("input", {
+              className: "mg-input",
+              type: "number",
+              value: String(draft.timeoutMs ?? 15000),
+              onInput: (e) => {
+                draft.timeoutMs = Number(e.target.value) || 15000;
+              },
+            }),
+          ),
+        ),
+        el(
+          "label",
+          { className: "mg-checkbox-row" },
+          el("input", {
+            type: "checkbox",
+            checked: Boolean(draft.redditJsonMode),
+            onChange: (e) => {
+              draft.redditJsonMode = e.target.checked;
+            },
+          }),
+          t("field.redditJsonMode"),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.userAgent")),
+          el("input", {
+            className: "mg-input mg-mono",
+            value: draft.userAgent,
+            placeholder: "Optional custom User-Agent",
+            onInput: (e) => {
+              draft.userAgent = e.target.value;
+            },
+          }),
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("field.headers")),
+          el("textarea", {
+            className: "mg-textarea",
+            value: draft.headersText,
+            placeholder: "Authorization: Bearer ${RSS_TOKEN}",
+            onInput: (e) => {
+              draft.headersText = e.target.value;
+            },
+          }),
+        ),
+      );
+    }
+
+    const footerBtns = [el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel"))];
+    if (mode === "opml") {
+      footerBtns.push(
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy),
+            onClick: () => actions.submitOpmlImport(),
+          },
+          t("action.importOpml"),
+        ),
+      );
+    } else if (mode === "form") {
+      footerBtns.push(
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy),
+            onClick: () => {
+              if (!draft.url.trim()) {
+                modal.error = t("error.requiredFields");
+                actions.rerender();
+                return;
+              }
+              actions.submitFeedModal({
+                id: draft.id,
+                name: draft.name,
+                description: draft.description,
+                url: draft.url,
+                categoryId: draft.categoryId || null,
+                tags: draft.tagsText,
+                headers: parseKeyValueLines(draft.headersText, ":"),
+                userAgent: draft.userAgent,
+                cacheTtlSec: Number.isFinite(Number(draft.cacheTtlSec)) ? Number(draft.cacheTtlSec) : 600,
+                timeoutMs: Number(draft.timeoutMs) || 15000,
+                redditJsonMode: Boolean(draft.redditJsonMode),
+                enabled: draft.enabled !== false,
+              });
+            },
+          },
+          t("action.save"),
+        ),
+      );
+    }
+
+    box.append(header(draft.id ? t("modal.feedEdit") : t("modal.feedCreate")), body, el("div", { className: "mg-modal-footer" }, ...footerBtns));
+    return backdrop;
+  }
+
+  // ---------- RSS Feed Connectivity Diagnostics Drawer (no reader UI) ----------
+  if (modal.type === "feed-drawer") {
+    const feed = (state.overview?.feeds || []).find((f) => f.id === modal.feedId);
+    const probing = feed ? state.probingFeedIds.has(feed.id) : false;
+    const probeSample = feed ? state.feedProbeSamples?.[feed.id] || null : null;
+    const body = el("div", { className: "mg-modal-body" });
+
+    if (feed) {
+      body.append(
+        el(
+          "div",
+          { className: "mg-panel mg-stack", style: { gap: "6px", padding: "11px 12px" } },
+          el(
+            "div",
+            { className: "mg-card-title-row" },
+            el("strong", { style: { fontSize: "13.5px" } }, feed.name),
+            el("span", { className: "mg-badge mg-badge-rss" }, (feed.detectedFormat || "RSS").toUpperCase()),
+            feed.lastProbeError
+              ? el("span", { className: "mg-badge mg-badge-err" }, t("catalog.toolsDrawerStatusErr"))
+              : feed.lastProbedAt
+                ? el(
+                    "span",
+                    { className: "mg-badge mg-badge-ok" },
+                    t("catalog.feedDrawerStatusOk", {
+                      format: (feed.detectedFormat || "RSS").toUpperCase(),
+                      count: feed.lastItemCount || 0,
+                    }),
+                  )
+                : el("span", { className: "mg-badge" }, t("catalog.toolsDrawerStatusUntested")),
+          ),
+          el("div", { className: "mg-card-endpoint" }, feed.url),
+          feed.detectedTitle
+            ? el("div", { className: "mg-hint" }, `Title: ${feed.detectedTitle}`)
+            : null,
+          el(
+            "div",
+            { className: "mg-hint mg-mono" },
+            `TTL: ${feed.cacheTtlSec ?? 600}s · Timeout: ${feed.timeoutMs || 15000}ms${feed.redditJsonMode ? " · Reddit JSON" : ""}`,
+          ),
+          feed.lastProbeError
+            ? el("div", { className: "mg-error-box", style: { marginTop: "4px" } }, feed.lastProbeError)
+            : null,
+        ),
+      );
+
+      if (probeSample && Array.isArray(probeSample.sampleItems) && probeSample.sampleItems.length > 0) {
+        body.append(
+          el("div", { className: "mg-detail-label" }, t("catalog.feedDrawerSampleTitle")),
+          el(
+            "div",
+            { className: "mg-rss-sample-list" },
+            probeSample.sampleItems.slice(0, 5).map((item) =>
+              el(
+                "div",
+                { className: "mg-rss-sample-row" },
+                el("span", { className: "mg-rss-sample-title", title: item.title }, item.title),
+                item.publishedAt
+                  ? el("span", { className: "mg-hint mg-mono", style: { flexShrink: 0 } }, formatShortTime(item.publishedAt))
+                  : null,
+              ),
+            ),
+          ),
+        );
+      } else {
+        body.append(el("div", { className: "mg-panel mg-hint" }, t("catalog.feedDrawerSampleHint")));
+      }
+    }
+
+    box.append(
+      header(t("catalog.feedDrawerTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.close")),
+        feed
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn",
+                onClick: () => actions.openPlaygroundForRssFeed(feed),
+              },
+              svgIcon("play", 12),
+              t("catalog.feedDrawerTestDigest"),
+            )
+          : null,
+        feed
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary",
+                disabled: probing,
+                onClick: () => actions.probeFeed(feed.id),
+              },
+              svgIcon("refresh", 12),
+              probing ? t("action.probing") : t("catalog.probeAgain"),
+            )
+          : null,
       ),
     );
     return backdrop;

@@ -27,6 +27,9 @@ export async function mount(root, api) {
     statusFilter: "all",
     expandedUpstreams: new Set(),
     probingIds: new Set(),
+    probingFeedIds: new Set(),
+    feedProbeSamples: {},
+    rssHubExpanded: false,
     batchProbing: false,
     syncingTargetIds: new Set(),
     selectedTargetId: null,
@@ -629,6 +632,7 @@ export async function mount(root, api) {
       modal.selectedKeys = new Set();
       (res.upstreams || []).forEach((_, idx) => modal.selectedKeys.add(`mcp:${idx}`));
       (res.apis || []).forEach((_, idx) => modal.selectedKeys.add(`api:${idx}`));
+      (res.feeds || []).forEach((_, idx) => modal.selectedKeys.add(`rss:${idx}`));
       modal.placeholderValues = {};
       for (const ph of res.placeholders || []) {
         modal.placeholderValues[ph.id] = "";
@@ -809,6 +813,7 @@ export async function mount(root, api) {
       try {
         const upstreams = (modal.result.upstreams || []).map((u) => JSON.parse(JSON.stringify(u)));
         const apis = (modal.result.apis || []).map((a) => JSON.parse(JSON.stringify(a)));
+        const feeds = (modal.result.feeds || []).map((f) => JSON.parse(JSON.stringify(f)));
         // Apply user-filled placeholder secrets into cloned drafts
         for (const ph of modal.result.placeholders || []) {
           const val = String(modal.placeholderValues[ph.id] ?? "").trim();
@@ -831,13 +836,20 @@ export async function mount(root, api) {
             } else if (ph.fieldGroup === "headers") {
               target.headers = { ...(target.headers || {}), [ph.fieldKey]: val };
             }
+          } else if (ph.targetType === "rss" && feeds[ph.targetIndex]) {
+            const target = feeds[ph.targetIndex];
+            if (ph.fieldGroup === "headers") {
+              target.headers = { ...(target.headers || {}), [ph.fieldKey]: val };
+            }
           }
         }
         const chosenUpstreams = upstreams.filter((_, idx) => modal.selectedKeys.has(`mcp:${idx}`));
         const chosenApis = apis.filter((_, idx) => modal.selectedKeys.has(`api:${idx}`));
+        const chosenFeeds = feeds.filter((_, idx) => modal.selectedKeys.has(`rss:${idx}`));
         const res = await invoke("smart-import/commit", {
           upstreams: chosenUpstreams,
           apis: chosenApis,
+          feeds: chosenFeeds,
           categoryId: modal.categoryId || null,
         });
         applyOverview(res.overview);
@@ -1083,6 +1095,227 @@ export async function mount(root, api) {
           render();
         },
       };
+      render();
+    },
+
+    // ---------- RSS / Atom / JSON Feed Sources CRUD ----------
+    openFeedModal: (feed, initialMode = "presets") => {
+      const defaultCat =
+        state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+          ? state.selectedCategory
+          : null;
+      state.modal = {
+        type: "feed",
+        mode: feed ? "form" : initialMode,
+        presetQuery: "",
+        presetComposing: false,
+        opmlText: "",
+        error: null,
+        busy: false,
+        draft: {
+          id: feed?.id || "",
+          name: feed?.name || "",
+          description: feed?.description || "",
+          url: feed?.url || "",
+          categoryId: feed ? feed.categoryId || null : defaultCat,
+          tagsText: Array.isArray(feed?.tags) ? feed.tags.join(", ") : "",
+          headersText: formatKeyValueLines(feed?.headers, ":"),
+          userAgent: feed?.userAgent || "",
+          cacheTtlSec: feed?.cacheTtlSec ?? 600,
+          timeoutMs: feed?.timeoutMs || 15_000,
+          redditJsonMode: feed ? Boolean(feed.redditJsonMode) : true,
+          enabled: feed?.enabled !== false,
+        },
+      };
+      render();
+    },
+
+    applyRssPresetToForm: (modal, preset) => {
+      if (!modal || !preset) return;
+      const isZh = String(state.locale ?? "").toLowerCase().startsWith("zh");
+      const desc =
+        typeof preset.description === "string"
+          ? preset.description
+          : isZh
+            ? preset.description?.["zh-CN"] || preset.description?.en || ""
+            : preset.description?.en || preset.description?.["zh-CN"] || "";
+      modal.draft.name = preset.name || preset.id || "RSS Feed";
+      modal.draft.url = preset.url || "";
+      modal.draft.description = desc;
+      modal.draft.tagsText = Array.isArray(preset.tags) ? preset.tags.join(", ") : "";
+      modal.draft.redditJsonMode = Boolean(preset.redditJsonMode);
+      modal.mode = "form";
+      modal.error = null;
+      toast(t("toast.presetPrefilled", { name: preset.name || preset.id }));
+      render();
+    },
+
+    quickAddRssPreset: async (modal, preset) => {
+      if (!modal || !preset || modal.busy) return;
+      const isZh = String(state.locale ?? "").toLowerCase().startsWith("zh");
+      const desc =
+        typeof preset.description === "string"
+          ? preset.description
+          : isZh
+            ? preset.description?.["zh-CN"] || preset.description?.en || ""
+            : preset.description?.en || preset.description?.["zh-CN"] || "";
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("feeds/save", {
+          name: preset.name || preset.id || "RSS Feed",
+          description: desc,
+          url: preset.url || "",
+          categoryId: modal.draft?.categoryId || null,
+          tags: Array.isArray(preset.tags) ? preset.tags : [],
+          redditJsonMode: Boolean(preset.redditJsonMode),
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    submitFeedModal: async (payload) => {
+      const modal = state.modal;
+      if (!modal) return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("feeds/save", payload);
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    submitOpmlImport: async () => {
+      const modal = state.modal;
+      if (!modal) return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("feeds/import-opml", {
+          opmlText: modal.opmlText || "",
+          categoryId: modal.draft?.categoryId || null,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(
+          res.skipped > 0
+            ? t("toast.opmlImportSkipped", { count: res.count, skipped: res.skipped })
+            : t("toast.importedCount", { count: res.count }),
+        );
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    exportFeedsOpml: async () => {
+      try {
+        const res = await invoke("feeds/export-opml");
+        await copyToClipboard(res.opmlText || "");
+        if (state.modal?.type === "feed" && state.modal.mode === "opml") {
+          state.modal.opmlText = res.opmlText || "";
+        }
+        toast(t("toast.opmlExported", { count: res.count || 0 }));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    toggleFeed: async (id) => {
+      try {
+        const res = await invoke("feeds/toggle", { id });
+        applyOverview(res.overview);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    confirmDeleteFeed: (feed) => {
+      state.modal = {
+        type: "confirm",
+        title: t("action.delete"),
+        message: t("catalog.confirmDeleteFeed", { name: feed.name }),
+        onConfirm: async () => {
+          try {
+            const res = await invoke("feeds/delete", { id: feed.id });
+            delete state.feedProbeSamples[feed.id];
+            applyOverview(res.overview);
+            toast(t("toast.deleted"));
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), true);
+          }
+          render();
+        },
+      };
+      render();
+    },
+
+    probeFeed: async (id) => {
+      state.probingFeedIds.add(id);
+      render();
+      try {
+        const res = await invoke("feeds/probe", { id });
+        applyOverview(res.overview);
+        if (res.probe) {
+          state.feedProbeSamples[id] = res.probe;
+        }
+        toast(
+          t("toast.feedProbed", {
+            format: String(res.probe?.format || "RSS").toUpperCase(),
+            count: res.probe?.itemCount ?? 0,
+          }),
+        );
+      } catch (err) {
+        await refresh();
+        toast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.probingFeedIds.delete(id);
+        render();
+      }
+    },
+
+    openFeedDrawer: (feed) => {
+      if (!feed) return;
+      state.modal = {
+        type: "feed-drawer",
+        feedId: feed.id,
+      };
+      render();
+    },
+
+    openPlaygroundForRssFeed: (feed) => {
+      const fetchTool = (state.overview?.tools || []).find((item) => item.toolId === "rss:builtin:fetch_feeds");
+      state.tab = "playground";
+      state.playgroundToolId = fetchTool ? fetchTool.toolId : "rss:builtin:fetch_feeds";
+      state.playgroundArgsText = JSON.stringify(
+        {
+          feedIds: [feed.id],
+          limitPerFeed: 5,
+          maxItems: 10,
+        },
+        null,
+        2,
+      );
+      state.playgroundResult = null;
+      state.modal = null;
       render();
     },
 
@@ -1584,6 +1817,16 @@ export async function mount(root, api) {
             "button",
             {
               type: "button",
+              className: "mg-btn",
+              onClick: () => actions.openFeedModal(null, "presets"),
+            },
+            svgIcon("rss", 13),
+            t("action.addRss"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
               className: "mg-btn mg-btn-primary",
               onClick: () => actions.openCopyModal(null),
             },
@@ -1595,7 +1838,9 @@ export async function mount(root, api) {
     );
 
     // Segmented Navigation
-    const resourceCount = overview ? (overview.upstreams?.length || 0) + (overview.apis?.length || 0) : 0;
+    const resourceCount = overview
+      ? (overview.upstreams?.length || 0) + (overview.apis?.length || 0) + (overview.feeds?.length || 0)
+      : 0;
     const syncedTargetsCount = (overview?.targets || []).filter((tg) => tg.synced).length;
     const logsCount = overview?.logs?.length || 0;
     const navItems = [

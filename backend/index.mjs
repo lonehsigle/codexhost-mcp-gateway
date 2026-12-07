@@ -11,14 +11,17 @@ import {
   AUTH_TYPES,
   buildCatalogSnapshot,
   buildClientSnippets,
+  buildOpmlXml,
   CATEGORY_COLORS,
   ensureObjectSchema,
   findMissingEnvVars,
   FORBIDDEN_OBJ_KEYS,
   HTTP_METHODS,
+  normalizeFeedUrlInput,
   parseCurlCommand,
   parseMcpServersJson,
   parseOpenApiSpec,
+  parseOpmlXml,
   redactExportBundle,
   sanitizeToolName,
   slugify,
@@ -39,6 +42,7 @@ import { extractFromDocumentLocal, fetchDocumentContent } from "./smart-import.m
 import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
 import { executeCustomApi } from "./upstream-api.mjs";
 import { UpstreamAuthRequiredError, UpstreamMcpManager } from "./upstream-mcp.mjs";
+import { RSS_PRESETS, RssManager } from "./upstream-rss.mjs";
 
 function cleanStringRecord(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
@@ -164,6 +168,65 @@ function sanitizeImportedApi(raw, { id, categoryId }) {
   };
 }
 
+function parseTagsInput(raw) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : String(raw ?? "")
+        .split(/[,，\n]/)
+        .map((s) => s.trim());
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const clean = String(item ?? "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean.slice(0, 40));
+  }
+  return out.slice(0, 20);
+}
+
+function sanitizeImportedFeed(raw, { id, categoryId }) {
+  if (!raw || typeof raw !== "object") return null;
+  const url = String(raw.url ?? "").trim();
+  if (!/^https?:\/\//i.test(url)) return null;
+  let fallbackName = "RSS Feed";
+  try {
+    fallbackName = new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    // Ignore
+  }
+  const name = String(raw.name ?? "").trim() || fallbackName;
+  const headers = cleanStringRecord(raw.headers);
+  const redactedCount = countRedactedValues(headers);
+  const nowIso = new Date().toISOString();
+  return {
+    record: {
+      id,
+      name,
+      description: String(raw.description ?? "").trim(),
+      url,
+      categoryId,
+      tags: parseTagsInput(raw.tags),
+      headers,
+      userAgent: String(raw.userAgent ?? "").trim(),
+      timeoutMs: Math.min(Math.max(Number(raw.timeoutMs) || 15_000, 1_000), 120_000),
+      cacheTtlSec: Math.min(Math.max(Number(raw.cacheTtlSec ?? 600), 0), 86_400),
+      redditJsonMode: typeof raw.redditJsonMode === "boolean" ? raw.redditJsonMode : /reddit\.com/i.test(url),
+      enabled: raw.enabled !== false,
+      detectedFormat: typeof raw.detectedFormat === "string" ? raw.detectedFormat : "",
+      detectedTitle: typeof raw.detectedTitle === "string" ? raw.detectedTitle : "",
+      lastProbedAt: typeof raw.lastProbedAt === "string" ? raw.lastProbedAt : null,
+      lastProbeError: null,
+      lastItemCount: Number.isFinite(Number(raw.lastItemCount)) ? Number(raw.lastItemCount) : 0,
+      createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso,
+      updatedAt: nowIso,
+    },
+    redactedCount,
+  };
+}
+
 export function createGatewayController({
   dataDir,
   home = os.homedir(),
@@ -179,6 +242,9 @@ export function createGatewayController({
   });
   const mcpManager = new UpstreamMcpManager({
     getOAuthToken: (upstreamId, opts) => oauthManager.getValidAccessToken(upstreamId, opts),
+    runtimeEnv: codexHostEnv || process.env,
+  });
+  const rssManager = new RssManager({
     runtimeEnv: codexHostEnv || process.env,
   });
   let mutex = Promise.resolve();
@@ -210,7 +276,152 @@ export function createGatewayController({
       }),
   });
 
-  async function executeCatalogTool(tool, args) {
+  function resolveActiveRssFeeds({ pinnedCategorySlug = null, pinnedCategoryId = undefined } = {}) {
+    const categories = store.state.categories || [];
+    const catById = new Map(categories.map((c) => [c.id, c]));
+    const feeds = Array.isArray(store.state.feeds) ? store.state.feeds : [];
+
+    const active = feeds.filter((f) => {
+      if (f.enabled === false) return false;
+      const cat = f.categoryId ? catById.get(f.categoryId) || null : null;
+      if (cat && cat.enabled === false) return false;
+      if (pinnedCategorySlug) {
+        return pinnedCategoryId === null ? !f.categoryId : f.categoryId === pinnedCategoryId;
+      }
+      return true;
+    });
+    return { active, catById };
+  }
+
+  async function executeRssTool(tool, rawArgs = {}, execContext = {}) {
+    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+    const pinnedSlug = execContext.pinnedCategorySlug || null;
+    const pinnedCatId = pinnedSlug ? execContext.pinnedCategoryId ?? null : undefined;
+    const { active, catById } = resolveActiveRssFeeds({
+      pinnedCategorySlug: pinnedSlug,
+      pinnedCategoryId: pinnedCatId,
+    });
+
+    const filterFeedsByArgs = () => {
+      const requestedCategory = String(args.category ?? "").trim().toLowerCase();
+      if (pinnedSlug && requestedCategory && requestedCategory !== pinnedSlug.toLowerCase()) {
+        throw new Error(
+          `Category endpoint "/mcp/c/${pinnedSlug}" is isolated to category "${pinnedSlug}" and cannot query "${requestedCategory}".`,
+        );
+      }
+
+      let scoped = active;
+      if (!pinnedSlug && requestedCategory && requestedCategory !== "all" && requestedCategory !== "rss") {
+        if (requestedCategory === "uncategorized") {
+          scoped = scoped.filter((f) => !f.categoryId);
+        } else {
+          const matchedCat = (store.state.categories || []).find(
+            (c) => c.slug.toLowerCase() === requestedCategory || c.id === args.category,
+          );
+          if (!matchedCat) {
+            return [];
+          }
+          scoped = scoped.filter((f) => f.categoryId === matchedCat.id);
+        }
+      }
+
+      const tagFilter = String(args.tag ?? "").trim().toLowerCase();
+      if (tagFilter) {
+        scoped = scoped.filter((f) =>
+          (f.tags || []).some((tg) => String(tg).toLowerCase().includes(tagFilter)),
+        );
+      }
+
+      if (Array.isArray(args.feedIds) && args.feedIds.length > 0) {
+        const wanted = new Set(args.feedIds.map((id) => String(id).trim()).filter(Boolean));
+        const matched = scoped.filter((f) => wanted.has(f.id) || wanted.has(f.name));
+        if (pinnedSlug && matched.length === 0) {
+          throw new Error(
+            `None of the requested feedIds belong to category "${pinnedSlug}".`,
+          );
+        }
+        scoped = matched;
+      }
+
+      return scoped;
+    };
+
+    const wrapJson = (payload) => ({
+      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    });
+
+    if (tool.toolId === "rss:builtin:list_feeds") {
+      const scoped = filterFeedsByArgs();
+      const catCounts = new Map();
+      const items = scoped.map((f) => {
+        const cat = f.categoryId ? catById.get(f.categoryId) || null : null;
+        const catSlug = cat ? cat.slug : "uncategorized";
+        catCounts.set(catSlug, (catCounts.get(catSlug) || 0) + 1);
+        return {
+          feedId: f.id,
+          name: f.name,
+          category: catSlug,
+          categoryName: cat ? cat.name : "Uncategorized",
+          url: f.url,
+          description: f.description || "",
+          tags: f.tags || [],
+          format: f.detectedFormat || null,
+          cacheTtlSec: f.cacheTtlSec ?? 600,
+          redditJsonMode: Boolean(f.redditJsonMode),
+          lastProbedAt: f.lastProbedAt || null,
+          lastItemCount: f.lastItemCount || 0,
+        };
+      });
+      return wrapJson({
+        scope: pinnedSlug ? `/mcp/c/${pinnedSlug}` : "/mcp",
+        count: items.length,
+        categories: [...catCounts.entries()].map(([slug, count]) => ({ slug, count })),
+        feeds: items,
+      });
+    }
+
+    if (tool.toolId === "rss:builtin:fetch_feeds") {
+      const scoped = filterFeedsByArgs();
+      if (scoped.length === 0) {
+        return wrapJson({
+          scope: pinnedSlug ? `/mcp/c/${pinnedSlug}` : "/mcp",
+          feedsQueried: 0,
+          succeeded: 0,
+          failed: 0,
+          returned: 0,
+          items: [],
+          message: "No enabled RSS feeds matched the current filter/scope.",
+        });
+      }
+      const digest = await rssManager.fetchDigest(scoped, catById, {
+        query: args.query,
+        sinceHours: args.sinceHours,
+        limitPerFeed: args.limitPerFeed,
+        maxItems: args.maxItems,
+        summaryMaxChars: args.summaryMaxChars,
+        includeSummary: args.includeSummary !== false,
+        forceRefresh: Boolean(args.forceRefresh),
+      });
+      return wrapJson({
+        scope: pinnedSlug ? `/mcp/c/${pinnedSlug}` : "/mcp",
+        ...digest,
+      });
+    }
+
+    if (tool.toolId === "rss:builtin:fetch_item") {
+      const detail = await rssManager.fetchItemDetail(args.url, active, {
+        includeComments: args.includeComments !== false,
+        maxComments: args.maxComments,
+        maxChars: args.maxChars,
+        pinnedCategoryId: pinnedCatId,
+      });
+      return wrapJson(detail);
+    }
+
+    throw new Error(`Unsupported RSS tool: ${tool.toolId}`);
+  }
+
+  async function executeCatalogTool(tool, args, execContext = {}) {
     if (tool.sourceType === "mcp") {
       const upstream = store.state.upstreams.find((u) => u.id === tool.sourceId);
       if (!upstream) throw new Error(`Upstream MCP not found: ${tool.sourceId}`);
@@ -220,6 +431,9 @@ export function createGatewayController({
       const apiDef = store.state.apis.find((a) => a.id === tool.sourceId);
       if (!apiDef) throw new Error(`HTTP API tool not found: ${tool.sourceId}`);
       return await executeCustomApi(apiDef, args, { runtimeEnv: codexHostEnv || process.env });
+    }
+    if (tool.sourceType === "rss") {
+      return await executeRssTool(tool, args, execContext);
     }
     throw new Error(`Unsupported tool source: ${tool.sourceType}`);
   }
@@ -259,6 +473,10 @@ export function createGatewayController({
       const missing = findMissingEnvVars(a, runtimeEnv);
       if (missing.length > 0) missingEnvByResource[`api:${a.id}`] = missing;
     }
+    for (const f of store.state.feeds || []) {
+      const missing = findMissingEnvVars(f, runtimeEnv);
+      if (missing.length > 0) missingEnvByResource[`rss:${f.id}`] = missing;
+    }
 
     return {
       gateway: {
@@ -271,13 +489,18 @@ export function createGatewayController({
       categories: catalog.categoryStats,
       upstreams: store.state.upstreams,
       apis: store.state.apis,
+      feeds: store.state.feeds || [],
       toolOverrides: store.state.toolOverrides,
       tools: catalog.tools,
+      rssTools: catalog.rssTools || [],
       tokenBudget: catalog.tokenBudget,
       missingEnvByResource,
       presets: MCP_PRESETS,
+      rssPresets: RSS_PRESETS,
       enabledToolCount: catalog.enabledTools.length,
       totalToolCount: catalog.tools.length,
+      enabledFeedCount: catalog.activeFeedCount || 0,
+      totalFeedCount: (store.state.feeds || []).length,
       targets,
       localScan,
       backups,
@@ -339,6 +562,9 @@ export function createGatewayController({
       }
       for (const a of store.state.apis) {
         if (a.categoryId === id) a.categoryId = null;
+      }
+      for (const f of store.state.feeds || []) {
+        if (f.categoryId === id) f.categoryId = null;
       }
       for (const ov of Object.values(store.state.toolOverrides)) {
         if (ov && ov.categoryId === id) ov.categoryId = null;
@@ -779,6 +1005,246 @@ export function createGatewayController({
     });
   }
 
+  // ---------- RSS / Atom / JSON Feed Sources CRUD ----------
+  async function saveFeed(params = {}) {
+    return serialize(async () => {
+      const rawUrl = String(params.url ?? "").trim();
+      const url = params.autoNormalizeReddit !== false
+        ? normalizeFeedUrlInput(rawUrl, { convertReddit: true })
+        : rawUrl;
+      if (!/^https?:\/\//i.test(url)) throw new Error("Valid http(s) RSS/Atom feed URL is required");
+      let fallbackName = "RSS Feed";
+      try {
+        fallbackName = new URL(url).hostname.replace(/^www\./, "");
+      } catch {
+        // Keep fallback
+      }
+      const name = String(params.name ?? "").trim() || fallbackName;
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : "";
+      if (!Array.isArray(store.state.feeds)) store.state.feeds = [];
+      const existing = id ? store.state.feeds.find((f) => f.id === id) : null;
+      const categoryId =
+        params.categoryId && store.state.categories.some((c) => c.id === params.categoryId)
+          ? params.categoryId
+          : null;
+      const nextHeaders = cleanStringRecord(params.headers);
+      const nextUserAgent = String(params.userAgent ?? "").trim();
+      const nextRedditJsonMode =
+        typeof params.redditJsonMode === "boolean" ? params.redditJsonMode : /reddit\.com/i.test(url);
+      const sourceChanged =
+        Boolean(existing) &&
+        (existing.url !== url ||
+          existing.userAgent !== nextUserAgent ||
+          Boolean(existing.redditJsonMode) !== nextRedditJsonMode ||
+          JSON.stringify(existing.headers || {}) !== JSON.stringify(nextHeaders));
+
+      const record = {
+        id: existing?.id || generateId("rss"),
+        name,
+        description: String(params.description ?? "").trim(),
+        url,
+        categoryId,
+        tags: parseTagsInput(params.tags),
+        headers: nextHeaders,
+        userAgent: nextUserAgent,
+        timeoutMs: Math.min(Math.max(Number(params.timeoutMs) || 15_000, 1_000), 120_000),
+        cacheTtlSec: Math.min(Math.max(Number(params.cacheTtlSec ?? 600), 0), 86_400),
+        redditJsonMode: nextRedditJsonMode,
+        enabled: params.enabled !== false,
+        detectedFormat: sourceChanged ? "" : existing?.detectedFormat || "",
+        detectedTitle: sourceChanged ? "" : existing?.detectedTitle || "",
+        lastProbedAt: sourceChanged ? null : existing?.lastProbedAt || null,
+        lastProbeError: sourceChanged ? null : existing?.lastProbeError || null,
+        lastItemCount: sourceChanged ? 0 : existing?.lastItemCount || 0,
+        createdAt: existing?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (existing) {
+        const idx = store.state.feeds.findIndex((f) => f.id === existing.id);
+        store.state.feeds[idx] = record;
+        rssManager.evict(existing.id);
+      } else {
+        store.state.feeds.push(record);
+      }
+      await store.saveState();
+      return { feed: record, overview: await buildOverview() };
+    });
+  }
+
+  async function toggleFeed({ id, enabled } = {}) {
+    return serialize(async () => {
+      const item = (store.state.feeds || []).find((f) => f.id === id);
+      if (!item) throw new Error("RSS feed not found");
+      item.enabled = enabled !== undefined ? Boolean(enabled) : !item.enabled;
+      item.updatedAt = new Date().toISOString();
+      if (!item.enabled) rssManager.evict(item.id);
+      await store.saveState();
+      return { feed: item, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteFeed({ id } = {}) {
+    return serialize(async () => {
+      if (!Array.isArray(store.state.feeds)) store.state.feeds = [];
+      const before = store.state.feeds.length;
+      store.state.feeds = store.state.feeds.filter((f) => f.id !== id);
+      if (store.state.feeds.length === before) throw new Error("RSS feed not found");
+      rssManager.evict(id);
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
+  async function probeFeed({ id } = {}) {
+    const item = (store.state.feeds || []).find((f) => f.id === id);
+    if (!item) throw new Error("RSS feed not found");
+    const snapshot = { ...item };
+    try {
+      const probe = await rssManager.probeFeed(snapshot);
+      return await serialize(async () => {
+        const live = (store.state.feeds || []).find((f) => f.id === id);
+        if (live) {
+          live.detectedFormat = probe.format || "";
+          live.detectedTitle = probe.title || "";
+          live.lastProbedAt = new Date().toISOString();
+          live.lastProbeError = null;
+          live.lastItemCount = probe.itemCount || 0;
+          live.updatedAt = new Date().toISOString();
+          await store.saveState();
+        }
+        return { probe, overview: await buildOverview() };
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await serialize(async () => {
+        const live = (store.state.feeds || []).find((f) => f.id === id);
+        if (live) {
+          live.lastProbedAt = new Date().toISOString();
+          live.lastProbeError = msg;
+          await store.saveState();
+        }
+      });
+      throw new Error(msg);
+    }
+  }
+
+  async function probeFeedsBatch({ ids = [] } = {}) {
+    const feeds = Array.isArray(store.state.feeds) ? store.state.feeds : [];
+    const requested =
+      Array.isArray(ids) && ids.length > 0
+        ? feeds.filter((f) => ids.includes(f.id))
+        : feeds.filter((f) => f.enabled !== false);
+
+    const queue = requested.map((f) => ({ ...f }));
+    const results = [];
+    let passed = 0;
+    let failed = 0;
+    const concurrency = Math.min(4, Math.max(1, queue.length));
+
+    const worker = async () => {
+      while (queue.length > 0) {
+        const snapshot = queue.shift();
+        if (!snapshot) break;
+        try {
+          const probe = await rssManager.probeFeed(snapshot);
+          await serialize(async () => {
+            const live = (store.state.feeds || []).find((f) => f.id === snapshot.id);
+            if (live) {
+              live.detectedFormat = probe.format || "";
+              live.detectedTitle = probe.title || "";
+              live.lastProbedAt = new Date().toISOString();
+              live.lastProbeError = null;
+              live.lastItemCount = probe.itemCount || 0;
+              live.updatedAt = new Date().toISOString();
+            }
+          });
+          passed += 1;
+          results.push({ id: snapshot.id, name: snapshot.name, ok: true, format: probe.format, itemCount: probe.itemCount });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await serialize(async () => {
+            const live = (store.state.feeds || []).find((f) => f.id === snapshot.id);
+            if (live) {
+              live.lastProbedAt = new Date().toISOString();
+              live.lastProbeError = msg;
+            }
+          });
+          failed += 1;
+          results.push({ id: snapshot.id, name: snapshot.name, ok: false, error: msg });
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    await serialize(() => store.saveState());
+    return {
+      total: results.length,
+      passed,
+      failed,
+      results,
+      overview: await buildOverview(),
+    };
+  }
+
+  async function importFeedsOpml({ opmlText, categoryId = null } = {}) {
+    return serialize(async () => {
+      const drafts = parseOpmlXml(opmlText);
+      const validCat =
+        categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
+      if (!Array.isArray(store.state.feeds)) store.state.feeds = [];
+      const existingUrls = new Set(store.state.feeds.map((f) => String(f.url || "").trim().toLowerCase()));
+      const imported = [];
+      let skipped = 0;
+
+      for (const draft of drafts) {
+        const url = normalizeFeedUrlInput(draft.url, { convertReddit: true });
+        const key = url.toLowerCase();
+        if (existingUrls.has(key)) {
+          skipped += 1;
+          continue;
+        }
+        existingUrls.add(key);
+        const nowIso = new Date().toISOString();
+        const record = {
+          id: generateId("rss"),
+          name: draft.name,
+          description: draft.description || "",
+          url,
+          categoryId: validCat,
+          tags: parseTagsInput(draft.tags),
+          headers: {},
+          userAgent: "",
+          timeoutMs: 15_000,
+          cacheTtlSec: 600,
+          redditJsonMode: /reddit\.com/i.test(url),
+          enabled: true,
+          detectedFormat: "",
+          detectedTitle: "",
+          lastProbedAt: null,
+          lastProbeError: null,
+          lastItemCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        store.state.feeds.push(record);
+        imported.push(record);
+      }
+
+      if (imported.length > 0) {
+        await store.saveState();
+      }
+      return { count: imported.length, skipped, feeds: imported, overview: await buildOverview() };
+    });
+  }
+
+  function exportFeedsOpml() {
+    return {
+      opmlText: buildOpmlXml(store.state.feeds || [], store.state.categories || []),
+      count: (store.state.feeds || []).length,
+    };
+  }
+
   // ---------- Per-Tool Override CRUD ----------
   async function saveToolOverride(params = {}) {
     return serialize(async () => {
@@ -966,10 +1432,22 @@ export function createGatewayController({
     let resolvedUrl = String(docUrl ?? "").trim();
 
     if (!rawText && resolvedUrl) {
-      const fetched = await fetchDocumentContent(resolvedUrl);
-      rawText = fetched.text;
-      resolvedUrl = fetched.resolvedUrl;
+      try {
+        const fetched = await fetchDocumentContent(resolvedUrl);
+        rawText = fetched.text;
+        resolvedUrl = fetched.resolvedUrl;
+      } catch (err) {
+        const directFallback = extractFromDocumentLocal(resolvedUrl, resolvedUrl);
+        if ((directFallback.feeds || []).length > 0) {
+          return { ...directFallback, resolvedUrl };
+        }
+        throw err;
+      }
     } else if (/^https?:\/\/\S+$/i.test(rawText) && !rawText.includes("\n")) {
+      const directCheck = extractFromDocumentLocal(rawText, rawText);
+      if ((directCheck.feeds || []).length > 0) {
+        return { ...directCheck, resolvedUrl: rawText };
+      }
       const fetched = await fetchDocumentContent(rawText);
       rawText = fetched.text;
       resolvedUrl = fetched.resolvedUrl;
@@ -983,12 +1461,13 @@ export function createGatewayController({
     return { ...res, resolvedUrl };
   }
 
-  async function smartImportCommit({ upstreams = [], apis = [], categoryId = null } = {}) {
+  async function smartImportCommit({ upstreams = [], apis = [], feeds = [], categoryId = null } = {}) {
     return serialize(async () => {
       const validCat =
         categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
       let addedUpstreams = 0;
       let addedApis = 0;
+      let addedFeeds = 0;
 
       for (const u of Array.isArray(upstreams) ? upstreams : []) {
         if (!u || !u.name) continue;
@@ -1051,11 +1530,50 @@ export function createGatewayController({
         addedApis += 1;
       }
 
+      if (!Array.isArray(store.state.feeds)) store.state.feeds = [];
+      const existingFeedUrls = new Set(store.state.feeds.map((f) => String(f.url || "").trim().toLowerCase()));
+      for (const f of Array.isArray(feeds) ? feeds : []) {
+        if (!f || !/^https?:\/\//i.test(String(f.url || "").trim())) continue;
+        const normalizedUrl = normalizeFeedUrlInput(String(f.url).trim(), { convertReddit: true });
+        if (existingFeedUrls.has(normalizedUrl.toLowerCase())) continue;
+        existingFeedUrls.add(normalizedUrl.toLowerCase());
+        const nowIso = new Date().toISOString();
+        let fallbackName = "RSS Feed";
+        try {
+          fallbackName = new URL(normalizedUrl).hostname.replace(/^www\./, "");
+        } catch {
+          // Ignore
+        }
+        store.state.feeds.push({
+          id: generateId("rss"),
+          name: String(f.name || "").trim() || fallbackName,
+          description: String(f.description || "").trim(),
+          url: normalizedUrl,
+          categoryId: validCat,
+          tags: parseTagsInput(f.tags),
+          headers: cleanStringRecord(f.headers),
+          userAgent: String(f.userAgent || "").trim(),
+          timeoutMs: 15_000,
+          cacheTtlSec: 600,
+          redditJsonMode: typeof f.redditJsonMode === "boolean" ? f.redditJsonMode : /reddit\.com/i.test(normalizedUrl),
+          enabled: true,
+          detectedFormat: "",
+          detectedTitle: "",
+          lastProbedAt: null,
+          lastProbeError: null,
+          lastItemCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        addedFeeds += 1;
+      }
+
       await store.saveState();
       return {
         addedUpstreams,
         addedApis,
-        count: addedUpstreams + addedApis,
+        addedFeeds,
+        count: addedUpstreams + addedApis + addedFeeds,
         overview: await buildOverview(),
       };
     });
@@ -1282,6 +1800,7 @@ export function createGatewayController({
       categories: store.state.categories,
       upstreams: store.state.upstreams,
       apis: store.state.apis,
+      feeds: store.state.feeds || [],
       toolOverrides: store.state.toolOverrides,
       customTargets: store.state.customTargets,
     };
@@ -1356,6 +1875,20 @@ export function createGatewayController({
         nextApis.push(sanitized.record);
       }
 
+      const nextFeeds = replace ? [] : [...(store.state.feeds || [])];
+      const existingFeedUrls = new Set(nextFeeds.map((f) => String(f.url || "").trim().toLowerCase()));
+      for (const feed of Array.isArray(parsed.feeds) ? parsed.feeds : []) {
+        const newId = generateId("rss");
+        const mappedCat = feed?.categoryId ? catIdMap.get(String(feed.categoryId)) ?? null : null;
+        const sanitized = sanitizeImportedFeed(feed, { id: newId, categoryId: mappedCat });
+        if (!sanitized) continue;
+        const dedupeKey = sanitized.record.url.toLowerCase();
+        if (existingFeedUrls.has(dedupeKey)) continue;
+        existingFeedUrls.add(dedupeKey);
+        redactedCount += sanitized.redactedCount;
+        nextFeeds.push(sanitized.record);
+      }
+
       const nextToolOverrides = replace ? {} : { ...store.state.toolOverrides };
       if (parsed.toolOverrides && typeof parsed.toolOverrides === "object" && !Array.isArray(parsed.toolOverrides)) {
         for (const [rawKey, rawOv] of Object.entries(parsed.toolOverrides)) {
@@ -1373,6 +1906,8 @@ export function createGatewayController({
             const oldApiId = rawKey.slice(4);
             const newApiId = apiIdMap.get(oldApiId);
             if (newApiId) mappedKey = `api:${newApiId}`;
+          } else if (rawKey.startsWith("rss:builtin:")) {
+            mappedKey = rawKey;
           }
           if (!mappedKey) continue;
           const cleanOv = {};
@@ -1410,10 +1945,12 @@ export function createGatewayController({
 
       if (replace) {
         for (const oldUp of store.state.upstreams) mcpManager.evict(oldUp.id);
+        rssManager.clear();
       }
       store.state.categories = nextCategories;
       store.state.upstreams = nextUpstreams;
       store.state.apis = nextApis;
+      store.state.feeds = nextFeeds;
       store.state.toolOverrides = nextToolOverrides;
       store.state.customTargets = nextCustomTargets;
 
@@ -1429,6 +1966,7 @@ export function createGatewayController({
 
   async function dispose() {
     clearRegistryCache();
+    rssManager.clear();
     await smartSessionManager.dispose();
     oauthManager.dispose();
     mcpManager.dispose();
@@ -1454,6 +1992,13 @@ export function createGatewayController({
     importOpenApi,
     toggleApi,
     deleteApi,
+    saveFeed,
+    toggleFeed,
+    deleteFeed,
+    probeFeed,
+    probeFeedsBatch,
+    importFeedsOpml,
+    exportFeedsOpml,
     saveToolOverride,
     enableAllUpstreamTools,
     testTool,
@@ -1484,6 +2029,7 @@ export function createGatewayController({
     parseCurl: (curlText) => parseCurlCommand(curlText),
     gatewayServer,
     oauthManager,
+    rssManager,
     smartSessionManager,
     store,
   };
@@ -1527,6 +2073,13 @@ export async function activate(ctx) {
   ctx.handle("apis/import-openapi", wrap((p) => controller.importOpenApi(p)));
   ctx.handle("apis/toggle", wrap((p) => controller.toggleApi(p)));
   ctx.handle("apis/delete", wrap((p) => controller.deleteApi(p)));
+  ctx.handle("feeds/save", wrap((p) => controller.saveFeed(p)));
+  ctx.handle("feeds/toggle", wrap((p) => controller.toggleFeed(p)));
+  ctx.handle("feeds/delete", wrap((p) => controller.deleteFeed(p)));
+  ctx.handle("feeds/probe", wrap((p) => controller.probeFeed(p)));
+  ctx.handle("feeds/probe-batch", wrap((p) => controller.probeFeedsBatch(p)));
+  ctx.handle("feeds/import-opml", wrap((p) => controller.importFeedsOpml(p)));
+  ctx.handle("feeds/export-opml", wrap(() => controller.exportFeedsOpml()));
   ctx.handle("tools/override", wrap((p) => controller.saveToolOverride(p)));
   ctx.handle("tools/enable-all-for-upstream", wrap((p) => controller.enableAllUpstreamTools(p)));
   ctx.handle("tools/test", wrap((p) => controller.testTool(p)));

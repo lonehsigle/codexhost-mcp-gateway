@@ -13,9 +13,11 @@ import {
   AUTH_TYPES,
   ensureObjectSchema,
   HTTP_METHODS,
+  normalizeFeedUrlInput,
   parseCurlCommand,
   parseMcpServersJson,
   parseOpenApiSpec,
+  parseOpmlXml,
   sanitizeToolName,
 } from "../shared/models.mjs";
 
@@ -406,7 +408,7 @@ function extractCurlSnippets(text) {
   return apis;
 }
 
-export function detectPlaceholders(upstreams, apis) {
+export function detectPlaceholders(upstreams, apis, feeds = []) {
   const placeholders = [];
   upstreams.forEach((up, idx) => {
     if (up.env && typeof up.env === "object") {
@@ -548,7 +550,144 @@ export function detectPlaceholders(upstreams, apis) {
     }
   });
 
+  (Array.isArray(feeds) ? feeds : []).forEach((feed, idx) => {
+    if (feed?.headers && typeof feed.headers === "object") {
+      for (const [k, v] of Object.entries(feed.headers)) {
+        if (isPlaceholderValue(v)) {
+          placeholders.push({
+            id: `rss:${idx}:header:${k}`,
+            targetType: "rss",
+            targetIndex: idx,
+            targetName: feed.name,
+            fieldGroup: "headers",
+            fieldKey: k,
+            label: `${feed.name} · 请求头 ${k}`,
+            currentValue: String(v ?? ""),
+          });
+        }
+      }
+    }
+  });
+
   return placeholders;
+}
+
+function dedupeFeeds(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const key = String(item?.url ?? "").trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function deriveFeedNameFromUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const redditMatch = u.pathname.match(/^\/(r\/[^/]+)/i);
+    if ((u.hostname === "reddit.com" || u.hostname.endsWith(".reddit.com")) && redditMatch) {
+      return `Reddit ${redditMatch[1]}`;
+    }
+    return u.hostname.replace(/^www\./, "");
+  } catch {
+    return "RSS Feed";
+  }
+}
+
+function extractFeedDraftsFromText(text, sourceUrl = "") {
+  const feeds = [];
+
+  // 1. OPML document
+  if (/<opml\b/i.test(text) || (/<outline\b/i.test(text) && /xmlurl\s*=/i.test(text))) {
+    try {
+      const parsed = parseOpmlXml(text);
+      for (const d of parsed) {
+        feeds.push({
+          name: d.name,
+          url: d.url,
+          description: d.description || "",
+          tags: Array.isArray(d.tags) ? d.tags : [],
+          headers: {},
+          redditJsonMode: /reddit\.com/i.test(d.url),
+        });
+      }
+      if (feeds.length > 0) return feeds;
+    } catch {
+      // Fall through
+    }
+  }
+
+  // 2. Fetched raw RSS / Atom XML or JSON Feed document from sourceUrl
+  if (sourceUrl && /^https?:\/\//i.test(sourceUrl)) {
+    const looksLikeXmlFeed =
+      /<rss(?:\s[^>]*)?>/i.test(text) ||
+      (/<feed(?:\s[^>]*)?>/i.test(text) && (/<entry(?:\s[^>]*)?>/i.test(text) || /atom/i.test(text)));
+    let jsonFeedTitle = "";
+    if (!looksLikeXmlFeed && text.startsWith("{")) {
+      try {
+        const j = JSON.parse(text);
+        if (typeof j?.version === "string" && j.version.includes("jsonfeed.org") && Array.isArray(j.items)) {
+          jsonFeedTitle = String(j.title || "").trim();
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    if (looksLikeXmlFeed || jsonFeedTitle) {
+      const titleMatch = looksLikeXmlFeed ? text.match(/<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/i) : null;
+      const rawTitle = jsonFeedTitle || (titleMatch ? titleMatch[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim() : "");
+      feeds.push({
+        name: rawTitle || deriveFeedNameFromUrl(sourceUrl),
+        url: normalizeFeedUrlInput(sourceUrl, { convertReddit: true }),
+        description: `Detected RSS/Atom feed from ${sourceUrl}`,
+        tags: /reddit\.com/i.test(sourceUrl) ? ["reddit"] : [],
+        headers: {},
+        redditJsonMode: /reddit\.com/i.test(sourceUrl),
+      });
+      return feeds;
+    }
+  }
+
+  // 3. Explicit RSS/Atom/JSON Feed URLs or Reddit subreddit URLs in raw text
+  const urlMatches = String(text ?? "").matchAll(/https?:\/\/[^\s"'`)<>]+/gi);
+  for (const m of urlMatches) {
+    const rawUrl = m[0].replace(/[.,;]+$/, "");
+    let u;
+    try {
+      u = new URL(rawUrl);
+    } catch {
+      continue;
+    }
+    const host = u.hostname.toLowerCase();
+    const pathname = u.pathname;
+    const isRedditSub =
+      (host === "reddit.com" || host.endsWith(".reddit.com")) &&
+      /^\/r\/[^/]+/i.test(pathname) &&
+      !/\/comments\//i.test(pathname);
+    const isExplicitFeed =
+      /\.(?:rss|atom)(?:$|\?)/i.test(pathname) ||
+      /\/(?:rss|atom|feed|index)\.xml$/i.test(pathname) ||
+      /\/feed\.json$/i.test(pathname) ||
+      /\/feed\/?$/i.test(pathname) ||
+      host === "hnrss.org";
+
+    if (isRedditSub || isExplicitFeed) {
+      const normalized = normalizeFeedUrlInput(rawUrl, { convertReddit: true });
+      feeds.push({
+        name: deriveFeedNameFromUrl(normalized),
+        url: normalized,
+        description: isRedditSub ? `Reddit subreddit RSS feed (${normalized})` : `RSS/Atom feed (${normalized})`,
+        tags: isRedditSub ? ["reddit"] : [],
+        headers: {},
+        redditJsonMode: isRedditSub,
+      });
+    }
+  }
+
+  return feeds;
 }
 
 function dedupeUpstreams(list) {
@@ -585,6 +724,7 @@ export function extractFromDocumentLocal(rawText, sourceUrl = "") {
   const text = String(rawText ?? "").trim();
   const upstreams = [];
   const apis = [];
+  const feeds = extractFeedDraftsFromText(text, sourceUrl);
 
   // 1. Try whole text as JSON first (mcpServers or OpenAPI)
   if (text.startsWith("{")) {
@@ -650,16 +790,23 @@ export function extractFromDocumentLocal(rawText, sourceUrl = "") {
 
   const finalUpstreams = dedupeUpstreams(upstreams);
   const finalApis = dedupeApis(apis);
-  const placeholders = detectPlaceholders(finalUpstreams, finalApis);
+  const finalFeeds = dedupeFeeds(feeds);
+  const placeholders = detectPlaceholders(finalUpstreams, finalApis, finalFeeds);
+
+  const summaryParts = [];
+  if (finalUpstreams.length > 0) summaryParts.push(`${finalUpstreams.length} 个 MCP 服务`);
+  if (finalApis.length > 0) summaryParts.push(`${finalApis.length} 个 HTTP API 工具`);
+  if (finalFeeds.length > 0) summaryParts.push(`${finalFeeds.length} 个 RSS 订阅源`);
 
   return {
     mode: "local",
     summary:
-      finalUpstreams.length + finalApis.length > 0
-        ? `本地规则共识别出 ${finalUpstreams.length} 个 MCP 服务、${finalApis.length} 个 HTTP API 工具（含 ${placeholders.length} 项待填密钥/占位符）。`
-        : "本地规则未从文档中识别出标准 JSON / 命令 / cURL；你可以直接点击「调用 CodexHost 会话解析」智能提取。",
+      summaryParts.length > 0
+        ? `本地规则共识别出 ${summaryParts.join("、")}（含 ${placeholders.length} 项待填密钥/占位符）。`
+        : "本地规则未从文档中识别出标准 JSON / 命令 / cURL / RSS；你可以直接点击「调用 CodexHost 会话解析」智能提取。",
     upstreams: finalUpstreams,
     apis: finalApis,
+    feeds: finalFeeds,
     placeholders,
   };
 }
@@ -679,7 +826,7 @@ export function parseAndNormalizeAiExtraction(
     obj &&
     typeof obj === "object" &&
     !Array.isArray(obj) &&
-    (Array.isArray(obj.upstreams) || Array.isArray(obj.apis));
+    (Array.isArray(obj.upstreams) || Array.isArray(obj.apis) || Array.isArray(obj.feeds));
 
   let extracted = null;
 
@@ -715,6 +862,7 @@ export function parseAndNormalizeAiExtraction(
 
   const rawUpstreams = Array.isArray(extracted.upstreams) ? extracted.upstreams : [];
   const rawApis = Array.isArray(extracted.apis) ? extracted.apis : [];
+  const rawFeeds = Array.isArray(extracted.feeds) ? extracted.feeds : [];
 
   const upstreams = rawUpstreams
     .filter((u) => u && typeof u === "object")
@@ -768,17 +916,33 @@ export function parseAndNormalizeAiExtraction(
       };
     });
 
+  const feeds = rawFeeds
+    .filter((f) => f && typeof f === "object" && typeof f.url === "string" && /^https?:\/\//i.test(f.url.trim()))
+    .map((f, idx) => {
+      const normalizedUrl = normalizeFeedUrlInput(f.url.trim(), { convertReddit: true });
+      return {
+        name: String(f.name || "").trim() || deriveFeedNameFromUrl(normalizedUrl) || `rss_${idx + 1}`,
+        url: normalizedUrl,
+        description: String(f.description || "").trim(),
+        tags: Array.isArray(f.tags) ? f.tags.map((t) => String(t).trim()).filter(Boolean) : [],
+        headers: f.headers && typeof f.headers === "object" && !Array.isArray(f.headers) ? f.headers : {},
+        redditJsonMode: typeof f.redditJsonMode === "boolean" ? f.redditJsonMode : /reddit\.com/i.test(normalizedUrl),
+      };
+    });
+
   const finalUpstreams = dedupeUpstreams(upstreams);
   const finalApis = dedupeApis(apis);
-  const placeholders = detectPlaceholders(finalUpstreams, finalApis);
+  const finalFeeds = dedupeFeeds(feeds);
+  const placeholders = detectPlaceholders(finalUpstreams, finalApis, finalFeeds);
 
   return {
     mode,
     summary:
       String(extracted.summary || "").trim() ||
-      `${sourceLabel} 已解析出 ${finalUpstreams.length} 个 MCP 与 ${finalApis.length} 个 HTTP API。`,
+      `${sourceLabel} 已解析出 ${finalUpstreams.length} 个 MCP、${finalApis.length} 个 HTTP API 与 ${finalFeeds.length} 个 RSS 订阅源。`,
     upstreams: finalUpstreams,
     apis: finalApis,
+    feeds: finalFeeds,
     placeholders,
   };
 }

@@ -31,7 +31,7 @@ const PROGRESSIVE_META_TOOLS = [
   {
     name: "hub_search_tools",
     description:
-      "Search enabled upstream MCP tools and custom HTTP API tools in the local gateway by optional category slug and keyword query.",
+      "Search enabled upstream MCP tools, custom HTTP API tools, and RSS aggregation tools in the local gateway by optional category slug and keyword query.",
     inputSchema: {
       type: "object",
       properties: {
@@ -70,7 +70,7 @@ const PROGRESSIVE_META_TOOLS = [
   {
     name: "hub_call_tool",
     description:
-      "Execute any enabled upstream MCP tool or custom HTTP API tool through the local unified gateway.",
+      "Execute any enabled upstream MCP tool, custom HTTP API tool, or RSS aggregation tool through the local unified gateway.",
     inputSchema: {
       type: "object",
       properties: {
@@ -360,6 +360,7 @@ export class LocalMcpGatewayServer {
         rootMode: this.getState().gateway.rootMode,
         enabledTools: catalog.enabledTools.length,
         totalTools: catalog.tools.length,
+        enabledFeeds: catalog.activeFeedCount || 0,
         categories: catalog.categoryStats.length,
       });
       return;
@@ -525,6 +526,21 @@ export class LocalMcpGatewayServer {
     return isNotification ? null : jsonRpcError(id, -32601, `Method not found: ${method}`);
   }
 
+  #getCategoryScopedTools(state, catalog, targetCat) {
+    const directTools = catalog.enabledTools.filter(
+      (t) => t.sourceType !== "rss" && (targetCat.id === null ? t.categoryId === null : t.categoryId === targetCat.id),
+    );
+    const feeds = Array.isArray(state.feeds) ? state.feeds : [];
+    const activeCatFeeds = feeds.filter(
+      (f) => f.enabled !== false && (targetCat.id === null ? !f.categoryId : f.categoryId === targetCat.id),
+    );
+    if (activeCatFeeds.length === 0) {
+      return { tools: directTools, activeCatFeeds };
+    }
+    const rssTools = catalog.enabledTools.filter((t) => t.sourceType === "rss");
+    return { tools: [...directTools, ...rssTools], activeCatFeeds };
+  }
+
   #listExposedTools(categorySlug) {
     const state = this.getState();
     const catalog = buildCatalogSnapshot(state);
@@ -535,13 +551,22 @@ export class LocalMcpGatewayServer {
           ? { id: null, slug: "uncategorized", enabled: true }
           : state.categories.find((c) => c.slug === categorySlug && c.enabled !== false);
       if (!targetCat) return [];
-      return catalog.enabledTools
-        .filter((t) => (targetCat.id === null ? t.categoryId === null : t.categoryId === targetCat.id))
-        .map((t) => ({
+      const { tools, activeCatFeeds } = this.#getCategoryScopedTools(state, catalog, targetCat);
+      return tools.map((t) => {
+        if (t.sourceType === "rss") {
+          const scopedHint = `Scoped exclusively to ${activeCatFeeds.length} enabled RSS feed(s) in category "${targetCat.slug}".`;
+          return {
+            name: t.exposedName,
+            description: `[RSS:${targetCat.slug}] ${t.description} (${scopedHint})`,
+            inputSchema: t.inputSchema,
+          };
+        }
+        return {
           name: t.exposedName,
           description: `[${t.sourceType.toUpperCase()}:${t.sourceName}] ${t.description}`,
           inputSchema: t.inputSchema,
-        }));
+        };
+      });
     }
 
     if (state.gateway.rootMode === "progressive") {
@@ -563,7 +588,12 @@ export class LocalMcpGatewayServer {
     // Progressive meta-tools at root endpoint
     if (!categorySlug && state.gateway.rootMode === "progressive") {
       if (name === "hub_list_categories") {
-        const uncategorizedCount = catalog.enabledTools.filter((t) => t.categoryId === null).length;
+        const uncategorizedDirect = catalog.enabledTools.filter(
+          (t) => t.sourceType !== "rss" && t.categoryId === null,
+        ).length;
+        const uncategorizedFeeds = (state.feeds || []).filter((f) => f.enabled !== false && !f.categoryId).length;
+        const enabledRssCount = (catalog.rssTools || []).filter((t) => t.enabled).length;
+        const uncategorizedCount = uncategorizedDirect + (uncategorizedFeeds > 0 ? enabledRssCount : 0);
         const list = catalog.categoryStats
           .filter((c) => c.enabled !== false)
           .map((c) => ({
@@ -571,19 +601,22 @@ export class LocalMcpGatewayServer {
             name: c.name,
             description: c.description || "",
             enabledTools: c.enabledTools,
+            ...(c.enabledFeeds > 0 ? { enabledFeeds: c.enabledFeeds } : {}),
             directEndpoint: this.getEndpointUrl(c.slug),
           }));
         if (uncategorizedCount > 0) {
           list.push({
             slug: "uncategorized",
             name: "Uncategorized",
-            description: "Tools without an assigned category",
+            description: "Tools and feeds without an assigned category",
             enabledTools: uncategorizedCount,
+            ...(uncategorizedFeeds > 0 ? { enabledFeeds: uncategorizedFeeds } : {}),
             directEndpoint: this.getEndpointUrl("uncategorized"),
           });
         }
         return textToolResult({
           totalEnabledTools: catalog.enabledTools.length,
+          ...(catalog.activeFeedCount > 0 ? { totalEnabledFeeds: catalog.activeFeedCount } : {}),
           categories: list,
         });
       }
@@ -594,9 +627,17 @@ export class LocalMcpGatewayServer {
         const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
         const matches = catalog.enabledTools
           .filter((t) => {
-            if (catFilter && t.categorySlug.toLowerCase() !== catFilter) return false;
+            if (catFilter) {
+              if (t.sourceType === "rss") {
+                const slugs = (t.rssCategorySlugs || []).map((s) => String(s).toLowerCase());
+                if (catFilter !== "rss" && !slugs.includes(catFilter)) return false;
+              } else if (t.categorySlug.toLowerCase() !== catFilter) {
+                return false;
+              }
+            }
             if (!query) return true;
-            const haystack = `${t.toolId} ${t.exposedName} ${t.originalName} ${t.sourceName} ${t.categoryName} ${t.description}`.toLowerCase();
+            const rssSlugs = Array.isArray(t.rssCategorySlugs) ? t.rssCategorySlugs.join(" ") : "";
+            const haystack = `${t.toolId} ${t.exposedName} ${t.originalName} ${t.sourceName} ${t.categoryName} ${rssSlugs} ${t.description}`.toLowerCase();
             return haystack.includes(query);
           })
           .slice(0, limit)
@@ -606,6 +647,7 @@ export class LocalMcpGatewayServer {
             sourceType: t.sourceType,
             sourceName: t.sourceName,
             category: t.categorySlug,
+            ...(t.sourceType === "rss" ? { rssCategories: t.rssCategorySlugs || [] } : {}),
             description: t.description,
           }));
         return textToolResult({ count: matches.length, tools: matches });
@@ -623,6 +665,7 @@ export class LocalMcpGatewayServer {
           sourceType: tool.sourceType,
           sourceName: tool.sourceName,
           category: tool.categorySlug,
+          ...(tool.sourceType === "rss" ? { rssCategories: tool.rssCategorySlugs || [] } : {}),
           description: tool.description,
           inputSchema: tool.inputSchema,
         });
@@ -638,41 +681,47 @@ export class LocalMcpGatewayServer {
         if (!tool) {
           return textToolResult({ error: `Tool not found or disabled: ${key}` }, true);
         }
-        return await this.#runAndLog(tool, toolArgs, scopeLabel);
+        return await this.#runAndLog(tool, toolArgs, scopeLabel, {});
       }
 
       // Also allow calling an exposedName directly if a client already cached it
       const directFallback = catalog.enabledTools.find((t) => t.exposedName === name || t.toolId === name);
       if (directFallback) {
-        return await this.#runAndLog(directFallback, args, scopeLabel);
+        return await this.#runAndLog(directFallback, args, scopeLabel, {});
       }
       return textToolResult({ error: `Unknown tool: ${name}` }, true);
     }
 
     // Category direct endpoint OR root direct mode
     let pool = catalog.enabledTools;
+    let execContext = {};
     if (categorySlug) {
       const targetCat =
         categorySlug === "uncategorized"
-          ? { id: null, enabled: true }
+          ? { id: null, slug: "uncategorized", enabled: true }
           : state.categories.find((c) => c.slug === categorySlug && c.enabled !== false);
       if (!targetCat) {
         return textToolResult({ error: `Unknown or disabled category: ${categorySlug}` }, true);
       }
-      pool = pool.filter((t) => (targetCat.id === null ? t.categoryId === null : t.categoryId === targetCat.id));
+      const scoped = this.#getCategoryScopedTools(state, catalog, targetCat);
+      pool = scoped.tools;
+      execContext = {
+        pinnedCategorySlug: targetCat.slug,
+        pinnedCategoryId: targetCat.id,
+      };
     }
 
     const tool = pool.find((t) => t.exposedName === name || t.toolId === name);
     if (!tool) {
       return textToolResult({ error: `Tool not found or disabled in ${scopeLabel}: ${name}` }, true);
     }
-    return await this.#runAndLog(tool, args, scopeLabel);
+    return await this.#runAndLog(tool, args, scopeLabel, execContext);
   }
 
-  async #runAndLog(tool, toolArgs, scopeLabel) {
+  async #runAndLog(tool, toolArgs, scopeLabel, execContext = {}) {
     const startedAt = Date.now();
     try {
-      const result = await this.executeCatalogTool(tool, toolArgs);
+      const result = await this.executeCatalogTool(tool, toolArgs, execContext);
       const durationMs = Date.now() - startedAt;
       await this.onCallLogged?.({
         scope: scopeLabel,
@@ -680,7 +729,7 @@ export class LocalMcpGatewayServer {
         toolName: tool.exposedName,
         sourceType: tool.sourceType,
         sourceName: tool.sourceName,
-        categorySlug: tool.categorySlug,
+        categorySlug: execContext.pinnedCategorySlug || tool.categorySlug,
         argsPreview: safeArgsPreview(toolArgs),
         ok: !result?.isError,
         durationMs,
@@ -696,7 +745,7 @@ export class LocalMcpGatewayServer {
         toolName: tool.exposedName,
         sourceType: tool.sourceType,
         sourceName: tool.sourceName,
-        categorySlug: tool.categorySlug,
+        categorySlug: execContext.pinnedCategorySlug || tool.categorySlug,
         argsPreview: safeArgsPreview(toolArgs),
         ok: false,
         durationMs,

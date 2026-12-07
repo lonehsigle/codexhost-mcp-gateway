@@ -35,16 +35,26 @@ import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../back
 import { atomicWriteJson } from "../backend/store.mjs";
 import { applyJsonBodyTemplate, executeCustomApi } from "../backend/upstream-api.mjs";
 import { preflightStdioConfig } from "../backend/upstream-mcp.mjs";
+import {
+  assertSafePublicUrl,
+  deriveRedditJsonUrl,
+  parseFeedDocument,
+  RSS_PRESETS,
+  stripHtmlToText,
+} from "../backend/upstream-rss.mjs";
 import { PLUGIN_VERSION } from "../backend/version.mjs";
 import { MESSAGES } from "../shared/i18n.mjs";
 import {
   buildGatewayBaseUrl,
+  buildOpmlXml,
   extractPathParams,
   findMissingEnvVars,
   formatHostForUrl,
+  normalizeFeedUrlInput,
   parseCurlCommand,
   parseMcpServersJson,
   parseOpenApiSpec,
+  parseOpmlXml,
   parseSingleLineStdioCommand,
   resolveEnvPlaceholders,
 } from "../shared/models.mjs";
@@ -1923,6 +1933,439 @@ test("v0.5.1 QA hardening: runtime ${ENV_VAR} expansion, bounded HTTP reads, IPv
   } finally {
     await controller.dispose();
     await new Promise((r) => envTestServer.close(r));
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.6.0 RSS parsers (RSS 2.0 / Atom / JSON Feed / Reddit JSON), OPML roundtrip, Smart Import & i18n parity", async () => {
+  // 1. i18n 1:1 key parity check
+  const zhKeys = Object.keys(MESSAGES["zh-CN"]).sort();
+  const enKeys = Object.keys(MESSAGES.en).sort();
+  assert.deepEqual(zhKeys, enKeys, "zh-CN and en localization keys must stay 1:1 symmetric");
+  assert.ok(RSS_PRESETS.length >= 10);
+
+  // 2. RSS 2.0 with CDATA, HTML stripping, entity decoding & empty description fallback to content:encoded
+  const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <channel>
+      <title><![CDATA[Tech &amp; Code Weekly]]></title>
+      <item>
+        <title>Node 24 &amp; Zero-Dep ESM</title>
+        <link>https://blog.example.com/posts/node-24</link>
+        <pubDate>Sun, 07 Dec 2026 08:00:00 GMT</pubDate>
+        <dc:creator>Alice</dc:creator>
+        <description></description>
+        <content:encoded><![CDATA[<p>Hello <b>world</b> &mdash; <script>alert(1)</script>zero deps!</p>]]></content:encoded>
+        <category>Node</category>
+        <category>ESM</category>
+      </item>
+    </channel>
+  </rss>`;
+  const parsedRss = parseFeedDocument(rssXml, { baseUrl: "https://blog.example.com/rss.xml" });
+  assert.equal(parsedRss.format, "rss");
+  assert.equal(parsedRss.title, "Tech & Code Weekly");
+  assert.equal(parsedRss.items.length, 1);
+  assert.equal(parsedRss.items[0].title, "Node 24 & Zero-Dep ESM");
+  assert.equal(parsedRss.items[0].author, "Alice");
+  assert.ok(parsedRss.items[0].summary.includes("Hello world — zero deps!"));
+  assert.equal(parsedRss.items[0].summary.includes("alert(1)"), false);
+  assert.deepEqual(parsedRss.items[0].tags, ["Node", "ESM"]);
+
+  // 3. Atom 1.0 (Reddit-style Atom)
+  const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <title>r/LocalLLaMA</title>
+    <entry>
+      <id>t3_abc123</id>
+      <title>New Open Model Release</title>
+      <link rel="alternate" type="text/html" href="https://www.reddit.com/r/LocalLLaMA/comments/abc123/new_model/" />
+      <updated>2026-12-07T09:30:00Z</updated>
+      <author><name>/u/researcher</name></author>
+      <category term="LocalLLaMA" label="LocalLLaMA" />
+      <content type="html">&lt;p&gt;Benchmarks look &lt;em&gt;great&lt;/em&gt;!&lt;/p&gt;</content>
+    </entry>
+  </feed>`;
+  const parsedAtom = parseFeedDocument(atomXml);
+  assert.equal(parsedAtom.format, "atom");
+  assert.equal(parsedAtom.title, "r/LocalLLaMA");
+  assert.equal(parsedAtom.items[0].url, "https://www.reddit.com/r/LocalLLaMA/comments/abc123/new_model/");
+  assert.equal(parsedAtom.items[0].author, "/u/researcher");
+  assert.equal(parsedAtom.items[0].summary, "Benchmarks look great!");
+
+  // 4. JSON Feed 1.1
+  const jsonFeedRaw = JSON.stringify({
+    version: "https://jsonfeed.org/version/1.1",
+    title: "Infra Notes",
+    items: [
+      {
+        id: "jf-1",
+        title: "Zero-Downtime Rollouts",
+        url: "https://infra.example.com/rollouts",
+        date_published: "2026-12-07T10:00:00Z",
+        authors: [{ name: "Bob" }],
+        summary: "Canary & progressive delivery.",
+        tags: ["infra"],
+      },
+    ],
+  });
+  const parsedJsonFeed = parseFeedDocument(jsonFeedRaw);
+  assert.equal(parsedJsonFeed.format, "jsonfeed");
+  assert.equal(parsedJsonFeed.items[0].author, "Bob");
+
+  // 5. Reddit Listing JSON + URL normalization
+  assert.equal(
+    normalizeFeedUrlInput("https://www.reddit.com/r/LocalLLaMA"),
+    "https://www.reddit.com/r/LocalLLaMA/.rss",
+  );
+  assert.equal(
+    deriveRedditJsonUrl("https://www.reddit.com/r/LocalLLaMA/top/.rss?t=day"),
+    "https://www.reddit.com/r/LocalLLaMA/top/.json?t=day&raw_json=1",
+  );
+  const redditListing = JSON.stringify({
+    kind: "Listing",
+    data: {
+      children: [
+        {
+          kind: "t3",
+          data: {
+            id: "xyz789",
+            title: "Quantization Trick &amp; Speedup",
+            permalink: "/r/LocalLLaMA/comments/xyz789/quantization_trick/",
+            url_overridden_by_dest: "https://github.com/example/quant",
+            created_utc: 1796630400,
+            author: "ml_dev",
+            selftext: "2x faster on Apple Silicon.",
+            score: 842,
+            num_comments: 95,
+            link_flair_text: "Discussion",
+            subreddit_name_prefixed: "r/LocalLLaMA",
+          },
+        },
+      ],
+    },
+  });
+  const parsedReddit = parseFeedDocument(redditListing);
+  assert.equal(parsedReddit.format, "reddit-json");
+  assert.equal(parsedReddit.items[0].title, "Quantization Trick & Speedup");
+  assert.equal(parsedReddit.items[0].meta.score, 842);
+  assert.equal(parsedReddit.items[0].meta.numComments, 95);
+  assert.equal(parsedReddit.items[0].externalUrl, "https://github.com/example/quant");
+
+  // 6. OPML roundtrip & Smart Import feed extraction
+  const opml = buildOpmlXml(
+    [
+      { name: "HN", url: "https://hnrss.org/frontpage", categoryId: "c1", description: "Hacker News" },
+      { name: "GitHub Blog", url: "https://github.blog/feed/", categoryId: null },
+    ],
+    [{ id: "c1", name: "Tech" }],
+  );
+  const parsedOpml = parseOpmlXml(opml);
+  assert.equal(parsedOpml.length, 2);
+  assert.equal(parsedOpml[0].folder, "Tech");
+  assert.equal(parsedOpml[0].url, "https://hnrss.org/frontpage");
+
+  const smartReddit = extractFromDocumentLocal("Check out https://www.reddit.com/r/programming and https://hnrss.org/frontpage");
+  assert.equal(smartReddit.feeds.length, 2);
+  assert.equal(smartReddit.feeds[0].url, "https://www.reddit.com/r/programming/.rss");
+  assert.equal(smartReddit.feeds[0].redditJsonMode, true);
+
+  const smartOpml = extractFromDocumentLocal(opml);
+  assert.equal(smartOpml.feeds.length, 2);
+
+  // 7. SSRF guard blocks loopback & cloud metadata IPs
+  await assert.rejects(() => assertSafePublicUrl("http://127.0.0.1:8080/secret"), /Blocked private\/loopback/);
+  await assert.rejects(() => assertSafePublicUrl("http://169.254.169.254/latest/meta-data/"), /Blocked private\/loopback/);
+  await assert.rejects(() => assertSafePublicUrl("http://localhost:3000/admin"), /Blocked local\/internal/);
+  assert.equal(stripHtmlToText("<p>A</p><p>B</p>"), "A\nB");
+});
+
+test("v0.6.0 Mode A RSS gateway lifecycle: fixed 3 tools, /mcp/c/<slug> category isolation, cache, SSRF guard & bundle/OPML", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mgw-rss-test-"));
+  const dataDir = path.join(tmpBase, "ext-data");
+  const fakeHome = path.join(tmpBase, "home");
+  await mkdir(fakeHome, { recursive: true });
+
+  const hitCounts = { techRss: 0, techAtom: 0, financeJson: 0, article: 0 };
+  let lastAuthHeader = "";
+  let lastUserAgent = "";
+
+  const feedServer = http.createServer((req, res) => {
+    lastAuthHeader = String(req.headers.authorization || "");
+    lastUserAgent = String(req.headers["user-agent"] || "");
+    if (req.url === "/tech.rss") {
+      hitCounts.techRss += 1;
+      res.writeHead(200, { "Content-Type": "application/rss+xml; charset=utf-8" });
+      res.end(`<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Tech RSS</title>
+          <item>
+            <title>Gateway RSS Mode A</title>
+            <link>http://127.0.0.1:${feedPort}/articles/mode-a</link>
+            <pubDate>Sun, 07 Dec 2026 11:00:00 GMT</pubDate>
+            <description><![CDATA[<p>Compact <b>3-tool</b> RSS aggregation.</p>]]></description>
+          </item>
+        </channel></rss>`);
+      return;
+    }
+    if (req.url === "/tech.atom") {
+      hitCounts.techAtom += 1;
+      res.writeHead(200, { "Content-Type": "application/atom+xml; charset=utf-8" });
+      res.end(`<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Tech Atom</title>
+          <entry>
+            <id>a-1</id>
+            <title>Atom Deep Dive</title>
+            <link rel="alternate" href="http://127.0.0.1:${feedPort}/articles/atom" />
+            <updated>2026-12-07T10:30:00Z</updated>
+            <summary>Zero-dependency Atom parser.</summary>
+          </entry>
+        </feed>`);
+      return;
+    }
+    if (req.url === "/finance.json") {
+      hitCounts.financeJson += 1;
+      res.writeHead(200, { "Content-Type": "application/feed+json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          version: "https://jsonfeed.org/version/1.1",
+          title: "Finance Wire",
+          items: [
+            {
+              id: "fin-1",
+              title: "Quarterly Earnings Report",
+              url: `http://127.0.0.1:${feedPort}/articles/earnings`,
+              date_published: "2026-12-07T11:30:00Z",
+              summary: "Confidential finance digest.",
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/articles/mode-a") {
+      hitCounts.article += 1;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<html><head><title>Mode A Article</title></head><body><article><h1>Mode A</h1><p>Full cleaned article body here.</p></article></body></html>");
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not Found");
+  });
+
+  await new Promise((resolve) => feedServer.listen(0, "127.0.0.1", resolve));
+  const feedPort = feedServer.address().port;
+
+  const controller = createGatewayController({
+    dataDir,
+    home: fakeHome,
+    codexHostEnv: { ...process.env, PRIVATE_RSS_TOKEN: "secret-rss-token-99" },
+  });
+
+  const postRpc = async (url, token, method, params = {}) => {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    assert.equal(res.status, 200);
+    return await res.json();
+  };
+
+  const probePortServer = http.createServer();
+  await new Promise((resolve) => probePortServer.listen(0, "127.0.0.1", resolve));
+  const gwPort = probePortServer.address().port;
+  await new Promise((resolve) => probePortServer.close(resolve));
+
+  try {
+    await controller.init();
+    const gwUp = await controller.updateGatewayConfig({ port: gwPort, rootMode: "progressive" });
+    const baseUrl = gwUp.overview.gateway.status.endpointUrl;
+    const token = gwUp.overview.gateway.token;
+
+    // Create 3 categories: tech (2 RSS feeds), finance (1 RSS feed), ops (1 API, 0 RSS feeds)
+    const techCat = (await controller.saveCategory({ name: "Tech", slug: "tech" })).category;
+    const finCat = (await controller.saveCategory({ name: "Finance", slug: "finance" })).category;
+    const opsCat = (await controller.saveCategory({ name: "Ops", slug: "ops" })).category;
+
+    await controller.saveApi({
+      name: "ops_ping",
+      method: "GET",
+      url: `http://127.0.0.1:${feedPort}/articles/mode-a`,
+      categoryId: opsCat.id,
+    });
+
+    const techRss = (
+      await controller.saveFeed({
+        name: "Tech RSS",
+        url: `http://127.0.0.1:${feedPort}/tech.rss`,
+        categoryId: techCat.id,
+        tags: "tech, esm",
+        headers: { Authorization: "Bearer ${PRIVATE_RSS_TOKEN}" },
+        userAgent: "CustomGatewayAgent/1.0",
+        cacheTtlSec: 300,
+      })
+    ).feed;
+    await controller.saveFeed({
+      name: "Tech Atom",
+      url: `http://127.0.0.1:${feedPort}/tech.atom`,
+      categoryId: techCat.id,
+      tags: "tech, atom",
+    });
+    const finFeed = (
+      await controller.saveFeed({
+        name: "Finance Wire",
+        url: `http://127.0.0.1:${feedPort}/finance.json`,
+        categoryId: finCat.id,
+        tags: "finance",
+      })
+    ).feed;
+
+    // Probe single feed verifies format, runtime ${ENV_VAR} expansion, custom UA & sample items
+    const probeRes = await controller.probeFeed({ id: techRss.id });
+    assert.equal(probeRes.probe.format, "rss");
+    assert.equal(probeRes.probe.itemCount, 1);
+    assert.equal(probeRes.probe.sampleItems[0].title, "Gateway RSS Mode A");
+    assert.equal(lastAuthHeader, "Bearer secret-rss-token-99");
+    assert.equal(lastUserAgent, "CustomGatewayAgent/1.0");
+
+    // Batch probe covers all 3 feeds
+    const batch = await controller.probeFeedsBatch({});
+    assert.equal(batch.total, 3);
+    assert.equal(batch.passed, 3);
+    assert.equal(batch.failed, 0);
+
+    // Fixed 3 RSS tools regardless of 3 managed feeds
+    const overview = await controller.buildOverview();
+    assert.equal(overview.feeds.length, 3);
+    assert.equal(overview.rssTools.length, 3);
+
+    // Root progressive discovery: hub_list_categories + hub_search_tools
+    const catsRpc = await postRpc(baseUrl, token, "tools/call", {
+      name: "hub_list_categories",
+      arguments: {},
+    });
+    const catsPayload = JSON.parse(catsRpc.result.content[0].text);
+    const techStat = catsPayload.categories.find((c) => c.slug === "tech");
+    assert.equal(techStat.enabledFeeds, 2);
+    assert.equal(techStat.enabledTools, 3);
+
+    const searchTech = await postRpc(baseUrl, token, "tools/call", {
+      name: "hub_search_tools",
+      arguments: { category: "tech" },
+    });
+    const searchTechData = JSON.parse(searchTech.result.content[0].text);
+    assert.equal(searchTechData.count, 3);
+
+    // Category direct endpoint /mcp/c/ops (no RSS feeds) MUST NOT expose any RSS tools
+    const opsList = await postRpc(`${baseUrl}/c/ops`, token, "tools/list");
+    assert.deepEqual(
+      opsList.result.tools.map((t) => t.name),
+      ["ops_ping"],
+    );
+
+    // Category direct endpoint /mcp/c/tech exposes exactly the 3 fixed RSS tools scoped to tech
+    const techList = await postRpc(`${baseUrl}/c/tech`, token, "tools/list");
+    assert.deepEqual(
+      techList.result.tools.map((t) => t.name),
+      ["rss_list_feeds", "rss_fetch_feeds", "rss_fetch_item"],
+    );
+    assert.ok(techList.result.tools[1].description.includes('category "tech"'));
+
+    // /mcp/c/tech -> rss_list_feeds only lists tech feeds
+    const techFeedsRpc = await postRpc(`${baseUrl}/c/tech`, token, "tools/call", {
+      name: "rss_list_feeds",
+      arguments: {},
+    });
+    const techFeedsData = JSON.parse(techFeedsRpc.result.content[0].text);
+    assert.equal(techFeedsData.count, 2);
+    assert.ok(techFeedsData.feeds.every((f) => f.category === "tech"));
+
+    // /mcp/c/tech -> rss_fetch_feeds returns only tech items, honors TTL cache, and refreshes on forceRefresh
+    const hitsBefore = hitCounts.techRss;
+    const techFetch1 = await postRpc(`${baseUrl}/c/tech`, token, "tools/call", {
+      name: "rss_fetch_feeds",
+      arguments: { limitPerFeed: 5 },
+    });
+    const techFetchData1 = JSON.parse(techFetch1.result.content[0].text);
+    assert.equal(techFetchData1.feedsQueried, 2);
+    assert.equal(techFetchData1.returned, 2);
+    assert.equal(hitCounts.techRss, hitsBefore); // Served from TTL cache populated by probe
+
+    await postRpc(`${baseUrl}/c/tech`, token, "tools/call", {
+      name: "rss_fetch_feeds",
+      arguments: { forceRefresh: true },
+    });
+    assert.equal(hitCounts.techRss, hitsBefore + 1);
+
+    // Strict category isolation: /mcp/c/tech MUST reject cross-category query or cross-category feedId
+    const crossCatRpc = await postRpc(`${baseUrl}/c/tech`, token, "tools/call", {
+      name: "rss_fetch_feeds",
+      arguments: { category: "finance" },
+    });
+    assert.equal(crossCatRpc.result.isError, true);
+    assert.match(JSON.parse(crossCatRpc.result.content[0].text).error, /isolated to category "tech"/);
+
+    const crossFeedIdRpc = await postRpc(`${baseUrl}/c/tech`, token, "tools/call", {
+      name: "rss_fetch_feeds",
+      arguments: { feedIds: [finFeed.id] },
+    });
+    assert.equal(crossFeedIdRpc.result.isError, true);
+
+    // rss_fetch_item extracts article content for in-scope item & blocks SSRF
+    const itemRpc = await postRpc(`${baseUrl}/c/tech`, token, "tools/call", {
+      name: "rss_fetch_item",
+      arguments: { url: `http://127.0.0.1:${feedPort}/articles/mode-a` },
+    });
+    assert.equal(itemRpc.result.isError, undefined);
+    const itemData = JSON.parse(itemRpc.result.content[0].text);
+    assert.equal(itemData.title, "Mode A Article");
+    assert.ok(itemData.content.includes("Full cleaned article body here."));
+
+    const ssrfRpc = await postRpc(`${baseUrl}/c/tech`, token, "tools/call", {
+      name: "rss_fetch_item",
+      arguments: { url: "http://169.254.169.254/latest/meta-data/" },
+    });
+    assert.equal(ssrfRpc.result.isError, true);
+
+    // Per-tool switch: disabling rss:builtin:fetch_item removes it from /mcp/c/tech immediately
+    await controller.saveToolOverride({ toolId: "rss:builtin:fetch_item", enabled: false });
+    const techListAfterDisable = await postRpc(`${baseUrl}/c/tech`, token, "tools/list");
+    assert.deepEqual(
+      techListAfterDisable.result.tools.map((t) => t.name),
+      ["rss_list_feeds", "rss_fetch_feeds"],
+    );
+
+    // OPML export & import deduplication
+    const exportedOpml = controller.exportFeedsOpml();
+    assert.equal(exportedOpml.count, 3);
+    const reimportOpml = await controller.importFeedsOpml({ opmlText: exportedOpml.opmlText, categoryId: techCat.id });
+    assert.equal(reimportOpml.count, 0);
+    assert.equal(reimportOpml.skipped, 3);
+
+    // Bundle export redacts secrets in feed headers & import preserves feeds + rss:builtin:* toolOverrides
+    const bundle = controller.exportBundle({ redactSecrets: true });
+    assert.equal(bundle.feeds.length, 3);
+    const exportedTechRss = bundle.feeds.find((f) => f.name === "Tech RSS");
+    assert.equal(exportedTechRss.headers.Authorization, "Bearer ${PRIVATE_RSS_TOKEN}"); // Keeps ${ENV_VAR}
+    await controller.saveFeed({
+      name: "Literal Secret Feed",
+      url: `http://127.0.0.1:${feedPort}/tech.rss?token=1`,
+      headers: { Authorization: "Bearer sk-live-raw-secret-12345" },
+    });
+    const bundle2 = controller.exportBundle({ redactSecrets: true });
+    const redactedFeed = bundle2.feeds.find((f) => f.name === "Literal Secret Feed");
+    assert.equal(redactedFeed.headers.Authorization, "Bearer <REDACTED>");
+
+    const replaceImp = await controller.importBundle({ jsonText: JSON.stringify(bundle2), replace: true });
+    assert.equal(replaceImp.redactedCount, 1);
+    assert.equal(replaceImp.overview.feeds.length, 4);
+    const restoredFetchItem = replaceImp.overview.tools.find((t) => t.toolId === "rss:builtin:fetch_item");
+    assert.equal(restoredFetchItem.overrideEnabled, false);
+  } finally {
+    await controller.dispose();
+    await new Promise((r) => feedServer.close(r));
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

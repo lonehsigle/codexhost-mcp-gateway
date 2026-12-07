@@ -316,6 +316,7 @@ export function findMissingEnvVars(resource, runtimeEnv = {}) {
   scan(resource.url);
   scan(resource.command);
   scan(resource.cwd);
+  scan(resource.userAgent);
   if (Array.isArray(resource.args)) resource.args.forEach(scan);
   if (resource.headers && typeof resource.headers === "object") {
     Object.values(resource.headers).forEach(scan);
@@ -382,6 +383,12 @@ export function redactExportBundle(bundle) {
                 : {}),
             }
           : { type: "none" },
+    }));
+  }
+  if (Array.isArray(clone.feeds)) {
+    clone.feeds = clone.feeds.map((f) => ({
+      ...f,
+      headers: redactSecretMap(f.headers),
     }));
   }
   return clone;
@@ -923,13 +930,295 @@ export function parseOpenApiSpec(rawJsonText, baseUrlOverride = "") {
 }
 
 /**
- * Compute unified flattened tool catalog across all upstream MCPs and HTTP APIs,
- * applying category assignments and per-tool overrides.
+ * Built-in RSS aggregation tools exposed in Mode A (fixed compact tool surface,
+ * regardless of how many RSS/Atom/JSON/Reddit feeds are managed inside the gateway).
+ */
+export const RSS_BUILTIN_TOOL_DEFS = [
+  {
+    toolId: "rss:builtin:list_feeds",
+    originalName: "rss_list_feeds",
+    defaultDescription:
+      "List enabled RSS/Atom/JSON/Reddit feeds configured in the gateway with their IDs, categories, tags, and last probe status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: {
+          type: "string",
+          description: "Optional category slug to filter feeds (locked automatically on /mcp/c/<slug> endpoints).",
+        },
+        tag: {
+          type: "string",
+          description: "Optional tag keyword to filter feeds.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    toolId: "rss:builtin:fetch_feeds",
+    originalName: "rss_fetch_feeds",
+    defaultDescription:
+      "Concurrently fetch, deduplicate, and clean latest items across enabled RSS/Atom/JSON/Reddit feeds in one call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: {
+          type: "string",
+          description: "Optional category slug to scope feeds (locked automatically on /mcp/c/<slug> endpoints).",
+        },
+        feedIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of feedIds (from rss_list_feeds) to query.",
+        },
+        tag: {
+          type: "string",
+          description: "Optional feed tag filter.",
+        },
+        query: {
+          type: "string",
+          description: "Optional keyword matching item title, summary, author, or tags.",
+        },
+        sinceHours: {
+          type: "integer",
+          description: "Optional lookback window in hours (e.g. 24 for the last day).",
+        },
+        limitPerFeed: {
+          type: "integer",
+          description: "Maximum items taken per feed (default 8, max 30).",
+          default: 8,
+        },
+        maxItems: {
+          type: "integer",
+          description: "Maximum total items returned after merge and sort (default 30, max 100).",
+          default: 30,
+        },
+        includeSummary: {
+          type: "boolean",
+          description: "Include cleaned text summaries for each item (default true).",
+          default: true,
+        },
+        summaryMaxChars: {
+          type: "integer",
+          description: "Max characters per item summary (default 360, max 2000).",
+          default: 360,
+        },
+        forceRefresh: {
+          type: "boolean",
+          description: "Bypass short-lived in-memory TTL cache and fetch live upstream data (default false).",
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    toolId: "rss:builtin:fetch_item",
+    originalName: "rss_fetch_item",
+    defaultDescription:
+      "Fetch cleaned article content (or Reddit post body & top comments) for a specific item URL returned by rss_fetch_feeds.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "HTTP(S) item URL returned by rss_fetch_feeds.",
+        },
+        includeComments: {
+          type: "boolean",
+          description: "For Reddit posts, also include top comments (default true).",
+          default: true,
+        },
+        maxComments: {
+          type: "integer",
+          description: "Maximum top-level comments to include for Reddit posts (default 15, max 40).",
+          default: 15,
+        },
+        maxChars: {
+          type: "integer",
+          description: "Maximum characters of article/post text to return (default 8000, max 24000).",
+          default: 8000,
+        },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+  },
+];
+
+function decodeBasicXmlEntities(str) {
+  return String(str ?? "")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&#39;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function escapeXmlAttr(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+/**
+ * Normalize a pasted feed URL (e.g. turning `https://www.reddit.com/r/LocalLLaMA`
+ * into `https://www.reddit.com/r/LocalLLaMA/.rss` when `convertReddit` is enabled).
+ */
+export function normalizeFeedUrlInput(rawUrl, { convertReddit = true } = {}) {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) return "";
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return trimmed;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return trimmed;
+  if (convertReddit) {
+    const host = u.hostname.toLowerCase();
+    if (host === "reddit.com" || host.endsWith(".reddit.com")) {
+      if (
+        /^\/(?:r|u|user)\/[^/]+/i.test(u.pathname) &&
+        !/\.(?:rss|json|xml)$/i.test(u.pathname) &&
+        !/\/comments\//i.test(u.pathname)
+      ) {
+        u.pathname = `${u.pathname.replace(/\/+$/, "")}/.rss`;
+        return u.href;
+      }
+    }
+  }
+  return u.href;
+}
+
+/**
+ * Zero-dependency OPML 1.0/2.0 parser extracting `<outline xmlUrl="...">` feeds
+ * along with optional enclosing folder titles.
+ */
+export function parseOpmlXml(xmlText) {
+  const src = String(xmlText ?? "").trim();
+  if (!src || !/<opml\b/i.test(src) && !/<outline\b/i.test(src)) {
+    throw new Error("Input does not look like an OPML document");
+  }
+  const clean = src.replace(/<!--[\s\S]*?-->/g, "");
+  const tokenRe = /<(\/?)outline\b([^>]*?)(\/?)>/gi;
+  const folderStack = [];
+  const drafts = [];
+  const seenUrls = new Set();
+
+  const parseAttrs = (raw) => {
+    const out = {};
+    for (const m of String(raw ?? "").matchAll(/([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+      out[m[1].toLowerCase()] = decodeBasicXmlEntities(m[2] ?? m[3] ?? "").trim();
+    }
+    return out;
+  };
+
+  for (const m of clean.matchAll(tokenRe)) {
+    const isClosing = m[1] === "/";
+    const attrStr = m[2] || "";
+    const selfClosing = m[3] === "/";
+    if (isClosing) {
+      if (folderStack.length > 0) folderStack.pop();
+      continue;
+    }
+    const attrs = parseAttrs(attrStr);
+    const xmlUrl = attrs.xmlurl || attrs.url || "";
+    const title = attrs.title || attrs.text || "";
+    if (xmlUrl && /^https?:\/\//i.test(xmlUrl)) {
+      const dedupeKey = xmlUrl.toLowerCase();
+      if (!seenUrls.has(dedupeKey)) {
+        seenUrls.add(dedupeKey);
+        const folder = folderStack.filter(Boolean).slice(-1)[0] || "";
+        let fallbackName = "RSS Feed";
+        try {
+          fallbackName = new URL(xmlUrl).hostname.replace(/^www\./, "");
+        } catch {
+          // Keep default
+        }
+        drafts.push({
+          name: title || fallbackName,
+          url: xmlUrl,
+          description: attrs.description || "",
+          folder,
+          tags: folder ? [folder] : [],
+        });
+      }
+      if (!selfClosing) {
+        folderStack.push("");
+      }
+    } else if (!selfClosing) {
+      folderStack.push(title);
+    }
+  }
+
+  if (drafts.length === 0) {
+    throw new Error("No valid RSS feed URLs (xmlUrl) found in OPML");
+  }
+  return drafts;
+}
+
+/**
+ * Serialize gateway RSS feeds into a standard OPML 2.0 XML document grouped by category.
+ */
+export function buildOpmlXml(feeds = [], categories = []) {
+  const catById = new Map((Array.isArray(categories) ? categories : []).map((c) => [c.id, c]));
+  const groups = new Map();
+  for (const feed of Array.isArray(feeds) ? feeds : []) {
+    if (!feed || !feed.url) continue;
+    const cat = feed.categoryId ? catById.get(feed.categoryId) || null : null;
+    const key = cat ? cat.name : "";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(feed);
+  }
+
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<opml version="2.0">',
+    "  <head>",
+    "    <title>MCP Unified Gateway RSS Subscriptions</title>",
+    `    <dateCreated>${new Date().toUTCString()}</dateCreated>`,
+    "  </head>",
+    "  <body>",
+  ];
+
+  const renderFeedOutline = (feed, indent) => {
+    const attrs = [
+      'type="rss"',
+      `text="${escapeXmlAttr(feed.name || feed.url)}"`,
+      `title="${escapeXmlAttr(feed.name || feed.url)}"`,
+      `xmlUrl="${escapeXmlAttr(feed.url)}"`,
+    ];
+    if (feed.description) attrs.push(`description="${escapeXmlAttr(feed.description)}"`);
+    lines.push(`${indent}<outline ${attrs.join(" ")} />`);
+  };
+
+  for (const [groupName, items] of groups.entries()) {
+    if (groupName) {
+      lines.push(`    <outline text="${escapeXmlAttr(groupName)}" title="${escapeXmlAttr(groupName)}">`);
+      for (const feed of items) renderFeedOutline(feed, "      ");
+      lines.push("    </outline>");
+    } else {
+      for (const feed of items) renderFeedOutline(feed, "    ");
+    }
+  }
+
+  lines.push("  </body>", "</opml>");
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Compute unified flattened tool catalog across all upstream MCPs, HTTP APIs, and
+ * built-in RSS aggregation tools (Mode A), applying category assignments and per-tool overrides.
  */
 export function buildCatalogSnapshot(state) {
   const categories = Array.isArray(state?.categories) ? state.categories : [];
   const upstreams = Array.isArray(state?.upstreams) ? state.upstreams : [];
   const apis = Array.isArray(state?.apis) ? state.apis : [];
+  const feeds = Array.isArray(state?.feeds) ? state.feeds : [];
   const overrides = state?.toolOverrides && typeof state.toolOverrides === "object" ? state.toolOverrides : {};
 
   const categoryById = new Map(categories.map((cat) => [cat.id, cat]));
@@ -1008,12 +1297,83 @@ export function buildCatalogSnapshot(state) {
     });
   }
 
+  // Mode A: Aggregate RSS feeds into fixed compact built-in tools
+  const activeFeeds = [];
+  const activeFeedCountsBySlug = new Map();
+  const activeFeedCatIds = new Set();
+  for (const feed of feeds) {
+    const cat = feed.categoryId ? categoryById.get(feed.categoryId) ?? null : null;
+    const catEnabled = cat ? cat.enabled !== false : true;
+    if (feed.enabled !== false && catEnabled) {
+      activeFeeds.push(feed);
+      const slug = cat ? cat.slug : "uncategorized";
+      activeFeedCountsBySlug.set(slug, (activeFeedCountsBySlug.get(slug) || 0) + 1);
+      activeFeedCatIds.add(cat ? cat.id : null);
+    }
+  }
+
+  const rssTools = [];
+  if (feeds.length > 0) {
+    const catSummary = [...activeFeedCountsBySlug.entries()]
+      .map(([slug, count]) => `${slug} (${count})`)
+      .join(", ");
+    const scopeHint =
+      activeFeeds.length > 0
+        ? ` Active feeds: ${activeFeeds.length}${catSummary ? ` across categories: ${catSummary}` : ""}.`
+        : " No enabled feeds currently active.";
+    for (const def of RSS_BUILTIN_TOOL_DEFS) {
+      const ov = overrides[def.toolId] || {};
+      const toolEnabled = activeFeeds.length > 0 && ov.enabled !== false;
+      const baseExposed = ov.alias?.trim()
+        ? sanitizeToolName(ov.alias.trim())
+        : sanitizeToolName(def.originalName);
+      const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+      const autoDesc =
+        def.toolId === "rss:builtin:fetch_item"
+          ? def.defaultDescription
+          : `${def.defaultDescription}${scopeHint}`;
+      const description = (ov.description?.trim() || autoDesc).trim();
+      const inputSchema = ensureObjectSchema(def.inputSchema);
+      const toolObj = {
+        toolId: def.toolId,
+        exposedName,
+        originalName: def.originalName,
+        sourceType: "rss",
+        sourceId: "rss-hub",
+        sourceName: "RSS Hub",
+        categoryId: null,
+        categorySlug: "rss",
+        categoryName: "RSS Hub",
+        rssCategoryIds: [...activeFeedCatIds],
+        rssCategorySlugs: [...activeFeedCountsBySlug.keys()],
+        activeFeedCount: activeFeeds.length,
+        description,
+        inputSchema,
+        estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
+        enabled: toolEnabled,
+        upstreamEnabled: activeFeeds.length > 0,
+        overrideEnabled: ov.enabled !== false,
+        hasOverride: Boolean(ov.alias || ov.description || ov.enabled === false),
+      };
+      tools.push(toolObj);
+      rssTools.push(toolObj);
+    }
+  }
+
+  const enabledRssTools = rssTools.filter((t) => t.enabled);
+
   const categoryStats = categories.map((cat) => {
-    const catTools = tools.filter((t) => t.categoryId === cat.id);
+    const directTools = tools.filter((t) => t.sourceType !== "rss" && t.categoryId === cat.id);
+    const catFeeds = feeds.filter((f) => f.categoryId === cat.id);
+    const catEnabledFeeds = cat.enabled !== false ? catFeeds.filter((f) => f.enabled !== false) : [];
+    const rssTotalInCat = catFeeds.length > 0 ? rssTools.length : 0;
+    const rssEnabledInCat = catEnabledFeeds.length > 0 ? enabledRssTools.length : 0;
     return {
       ...cat,
-      totalTools: catTools.length,
-      enabledTools: catTools.filter((t) => t.enabled).length,
+      totalFeeds: catFeeds.length,
+      enabledFeeds: catEnabledFeeds.length,
+      totalTools: directTools.length + rssTotalInCat,
+      enabledTools: directTools.filter((t) => t.enabled).length + rssEnabledInCat,
     };
   });
 
@@ -1029,6 +1389,8 @@ export function buildCatalogSnapshot(state) {
   return {
     tools,
     enabledTools,
+    rssTools,
+    activeFeedCount: activeFeeds.length,
     categoryStats,
     tokenBudget: {
       totalTokens,

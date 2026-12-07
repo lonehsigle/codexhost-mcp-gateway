@@ -753,6 +753,51 @@
   color: #34d399;
 }
 
+.mg-badge-rss {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
+.mg-root.is-dark .mg-badge-rss {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.26);
+}
+
+.mg-rss-hub-card {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--mg-warn) 35%, var(--mg-border));
+  background: color-mix(in srgb, var(--mg-warn-soft) 24%, var(--mg-surface));
+}
+
+.mg-rss-sample-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mg-rss-sample-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: var(--mg-radius-sm);
+  border: 1px solid var(--mg-border);
+  background: var(--mg-bg);
+  font-size: 12px;
+}
+
+.mg-rss-sample-title {
+  min-width: 0;
+  flex: 1;
+  color: var(--mg-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .mg-badge-method {
   font-family: var(--mg-mono-font);
   background: rgba(139, 92, 246, 0.12);

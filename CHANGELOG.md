@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.6.0 - 2026-12-07
+
+- **模式 A 零依赖 RSS / Atom / JSON Feed / Reddit 聚合能力**：
+  - 新增纯 Node 22 ESM 零外部依赖 RSS 聚合引擎（`backend/upstream-rss.mjs`），原生解析 **RSS 2.0**、**Atom 1.0**、**JSON Feed 1.1** 及 **Reddit 公开 `.json`**（优先拉取点赞数 `score`、评论数 `numComments` 与 Flair，失败自动无缝回退 `.rss`），支持自定义 `User-Agent`、`${ENV_VAR}` 请求头展开、有界字节读取（2 MiB）与短期内存 TTL 缓存（零本地文章数据库）。
+  - **恒定 3 工具暴露，不撑爆上下文**：无论网关内管理多少条 RSS 源，对外仅固定暴露 `rss_list_feeds`、`rss_fetch_feeds` 与 `rss_fetch_item` 三个聚合工具，完整接入单工具即时开关、对外别名/描述覆写、Token 估算、在线试跑调试台与网关审计日志。
+  - **严格分类作用域硬隔离**：通过分类直连端点 `/mcp/c/<slug>` 访问时，仅对存在启用 RSS 源的分类暴露聚合工具（无 RSS 源的分类零污染），且后端强制将拉取与条目查询作用域锁死在该分类内，拒绝跨分类参数与跨分类 `feedIds` 越权访问；`rss_fetch_item` 内置 SSRF 防护与重定向校验（阻断私网、回环及云元数据地址）。
+- **RSS 纯治理工作台、精选预设、OPML 批量导入导出与智能导入识别**：
+  - 坚持网关克制边界（不做信息流阅读器 UI）：工作台新增「添加 RSS 源」右侧抽屉（内置 12 款涵盖 Reddit / Hacker News / GitHub / AI 博客的高频预设 + 手动表单 + OPML 批量导入/导出与实时预览）、RSS 源卡片、右侧「连通性诊断」抽屉（展示格式/状态与最多 5 条验活标题样本）以及可折叠的「RSS 聚合工具（对外固定暴露）」治理卡片。
+  - 「智能导入」新增 OPML XML、RSS/Atom/JSON Feed URL 与 Reddit 板块链接（自动补全 `.rss`）的本地极速识别与占位符检测；全量导出/导入配置（`bundle/export` & `bundle/import`）完整纳入 `feeds`、请求头 `<REDACTED>` 脱敏与 `rss:builtin:*` 工具覆写规则。
+
 ## 0.5.1 - 2026-12-06
 
 - **运行期 `${ENV_VAR}` 真实展开与 OAuth 占位符兼容**：

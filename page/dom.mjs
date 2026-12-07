@@ -158,6 +158,11 @@ export function svgIcon(name, size = 15) {
       "M15 3h6v6",
       "M10 14L21 3",
     ],
+    rss: [
+      "M4 11a9 9 0 0 1 9 9",
+      "M4 4a16 16 0 0 1 16 16",
+      "M5 19a1 1 0 1 0 0.01 0",
+    ],
   };
 
   for (const d of paths[name] || paths.hub) {
