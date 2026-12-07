@@ -108,7 +108,39 @@ function parseWwwAuthenticate(headerValue) {
   return out;
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+export function assertSafeOAuthEndpointUrl(rawUrl, label = "endpoint") {
+  let u;
+  try {
+    u = new URL(String(rawUrl ?? "").trim());
+  } catch {
+    throw new OAuthError("INVALID_ENDPOINT", `Invalid OAuth ${label} URL`);
+  }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (u.protocol === "https:") {
+    return u.href;
+  }
+  if (u.protocol === "http:" && LOOPBACK_HOSTS.has(host)) {
+    return u.href;
+  }
+  throw new OAuthError(
+    "INVALID_ENDPOINT",
+    `Unsafe OAuth ${label} URL "${u.protocol}//${host}" (only https: or loopback http: is allowed)`,
+  );
+}
+
+function isSafeOAuthEndpointUrl(rawUrl) {
+  try {
+    assertSafeOAuthEndpointUrl(rawUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchJsonOptional(url, timeoutMs = DISCOVERY_TIMEOUT_MS) {
+  if (!isSafeOAuthEndpointUrl(url)) return null;
   try {
     const res = await fetch(url, {
       method: "GET",
@@ -164,7 +196,9 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
 
   const cleanPath = mcpUrl.pathname.replace(/\/+$/, "");
   const prmCandidates = [];
-  if (parsedWww.resource_metadata) prmCandidates.push(parsedWww.resource_metadata);
+  if (parsedWww.resource_metadata && isSafeOAuthEndpointUrl(parsedWww.resource_metadata)) {
+    prmCandidates.push(parsedWww.resource_metadata);
+  }
   if (cleanPath && cleanPath !== "/") {
     prmCandidates.push(`${mcpUrl.origin}/.well-known/oauth-protected-resource${cleanPath}`);
   }
@@ -176,10 +210,11 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
     if (prm && (Array.isArray(prm.authorization_servers) || prm.resource)) break;
   }
 
-  const issuerBase =
+  const rawIssuerBase =
     Array.isArray(prm?.authorization_servers) && prm.authorization_servers[0]
       ? String(prm.authorization_servers[0]).replace(/\/+$/, "")
       : mcpUrl.origin;
+  const issuerBase = isSafeOAuthEndpointUrl(rawIssuerBase) ? rawIssuerBase : mcpUrl.origin;
 
   let issuerUrl;
   try {
@@ -211,6 +246,15 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
     );
   }
 
+  const authorizationEndpoint = assertSafeOAuthEndpointUrl(
+    asMeta.authorization_endpoint,
+    "authorization_endpoint",
+  );
+  const tokenEndpoint = assertSafeOAuthEndpointUrl(asMeta.token_endpoint, "token_endpoint");
+  const registrationEndpoint = asMeta.registration_endpoint
+    ? assertSafeOAuthEndpointUrl(asMeta.registration_endpoint, "registration_endpoint")
+    : null;
+
   const scopesSupported = Array.isArray(prm?.scopes_supported)
     ? prm.scopes_supported
     : Array.isArray(asMeta.scopes_supported)
@@ -220,9 +264,9 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
   return {
     resource: typeof prm?.resource === "string" && prm.resource ? prm.resource : mcpUrl.href,
     issuer: asMeta.issuer || issuerBase,
-    authorizationEndpoint: asMeta.authorization_endpoint,
-    tokenEndpoint: asMeta.token_endpoint,
-    registrationEndpoint: asMeta.registration_endpoint || null,
+    authorizationEndpoint,
+    tokenEndpoint,
+    registrationEndpoint,
     scope: parsedWww.scope || scopesSupported.slice(0, 8).join(" ") || "",
     codeChallengeMethods: Array.isArray(asMeta.code_challenge_methods_supported)
       ? asMeta.code_challenge_methods_supported
@@ -464,6 +508,35 @@ export class OAuthManager {
         return;
       }
 
+      if (session.state !== "pending") {
+        const isDone = session.state === "authorized";
+        res.writeHead(isDone ? 200 : 409, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          renderCallbackHtml({
+            ok: isDone,
+            title: isDone ? "授权已完成 / Already Authorized" : "授权处理中 / Callback Already Handled",
+            detail: isDone
+              ? "授权已完成，可以关闭此页面并返回 CodexHost。"
+              : "当前授权回调正在处理或已结束，请勿重复提交。",
+          }),
+        );
+        return;
+      }
+
+      const returnedState = reqUrl.searchParams.get("state");
+      if (returnedState !== expectedState) {
+        // Ignore mismatched/stray requests without tearing down the active pending login session
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          renderCallbackHtml({
+            ok: false,
+            title: "校验失败 / State Mismatch",
+            detail: "Invalid OAuth state parameter. The active login session is still waiting for the valid callback.",
+          }),
+        );
+        return;
+      }
+
       const errParam = reqUrl.searchParams.get("error");
       if (errParam) {
         const errDesc = reqUrl.searchParams.get("error_description") || errParam;
@@ -481,22 +554,22 @@ export class OAuthManager {
         return;
       }
 
-      const returnedState = reqUrl.searchParams.get("state");
       const code = reqUrl.searchParams.get("code");
-      if (!code || returnedState !== expectedState) {
-        session.state = "error";
-        session.error = "Invalid OAuth state or missing authorization code";
+      if (!code) {
+        // Do not destroy the pending session on stray/prefetch requests missing `code`
         res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
         res.end(
           renderCallbackHtml({
             ok: false,
-            title: "校验失败 / State Mismatch",
-            detail: session.error,
+            title: "缺少授权码 / Missing Authorization Code",
+            detail: "Missing OAuth authorization code. Please complete sign-in in the authorization window.",
           }),
         );
-        this.#closeSessionServer(session);
         return;
       }
+
+      // Lock session synchronously before async token exchange to prevent concurrent re-entry
+      session.state = "exchanging";
 
       const form = new URLSearchParams();
       form.set("grant_type", "authorization_code");
@@ -647,6 +720,7 @@ export class OAuthManager {
       return null;
     }
     try {
+      const safeTokenEndpoint = assertSafeOAuthEndpointUrl(rec.tokenEndpoint, "token_endpoint");
       const form = new URLSearchParams();
       form.set("grant_type", "refresh_token");
       form.set("refresh_token", rec.refreshToken);
@@ -654,7 +728,7 @@ export class OAuthManager {
       if (rec.clientSecret) form.set("client_secret", rec.clientSecret);
       if (rec.resource) form.set("resource", rec.resource);
 
-      const res = await fetch(rec.tokenEndpoint, {
+      const res = await fetch(safeTokenEndpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -697,12 +771,11 @@ export class OAuthManager {
     const rec = this.records[upstreamId];
     if (!rec || !rec.accessToken) return null;
     const now = Date.now();
-    const needsRefresh =
-      forceRefresh ||
-      (typeof rec.expiresAt === "number" && rec.expiresAt <= now + TOKEN_SKEW_MS);
-    if (needsRefresh && rec.refreshToken) {
+    const isExpired = typeof rec.expiresAt === "number" && rec.expiresAt <= now + TOKEN_SKEW_MS;
+    if (forceRefresh || isExpired) {
+      if (!rec.refreshToken) return null;
       const refreshed = await this.refreshToken(upstreamId);
-      if (refreshed) return refreshed;
+      return refreshed || null;
     }
     return rec.accessToken;
   }

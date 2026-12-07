@@ -6,6 +6,7 @@
  */
 
 import { extractPathParams, resolveEnvPlaceholders } from "../shared/models.mjs";
+import { readBoundedText } from "./http-utils.mjs";
 
 const DEFAULT_API_TIMEOUT_MS = 25_000;
 const MAX_RESPONSE_CHARS = 120_000;
@@ -81,34 +82,10 @@ export function applyJsonBodyTemplate(template, args) {
 }
 
 async function readBoundedApiText(res) {
-  if (!res.body || typeof res.body.getReader !== "function") {
-    const full = await res.text();
-    return { text: full.slice(0, MAX_RESPONSE_CHARS), truncated: full.length > MAX_RESPONSE_CHARS };
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let totalBytes = 0;
-  let byteTruncated = false;
-  try {
-    while (totalBytes < MAX_RESPONSE_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      const remaining = MAX_RESPONSE_BYTES - totalBytes;
-      if (value.byteLength > remaining) {
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
-        totalBytes = MAX_RESPONSE_BYTES;
-        byteTruncated = true;
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-      totalBytes += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const decoded = Buffer.concat(chunks, totalBytes).toString("utf8");
+  const { text: decoded, truncated: byteTruncated } = await readBoundedText(res, {
+    maxBytes: MAX_RESPONSE_BYTES,
+    throwOnOverflow: false,
+  });
   const charTruncated = decoded.length > MAX_RESPONSE_CHARS;
   return {
     text: charTruncated ? decoded.slice(0, MAX_RESPONSE_CHARS) : decoded,

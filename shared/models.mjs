@@ -335,6 +335,19 @@ const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|api[_-]?key|auth|cooki
 const SENSITIVE_VAL_RE = /^(?:Bearer\s+\S|Basic\s+\S|ghp_|gho_|github_pat_|sk-|ntn_|xox[baprs]-|eyJ[A-Za-z0-9_-]{10,})/;
 const PLACEHOLDER_VAL_RE = /^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|<[A-Z0-9_]+>|YOUR_[A-Z0-9_]+)$/;
 
+const OAUTH_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+export function isSafeOAuthUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl ?? "").trim());
+    if (u.protocol === "https:") return true;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return u.protocol === "http:" && OAUTH_LOOPBACK_HOSTS.has(host);
+  } catch {
+    return false;
+  }
+}
+
 export function isSensitiveSecret(key, value) {
   const val = String(value ?? "").trim();
   if (!val || val.length < 4) return false;
@@ -359,12 +372,102 @@ export function redactSecretMap(map) {
   return out;
 }
 
+const SENSITIVE_ARG_FLAG_RE =
+  /^--?(?:api[-_]?key|token|secret|password|passwd|pwd|auth|bearer|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|cookie)$/i;
+
+export function redactUrlCredentials(rawUrl) {
+  const str = String(rawUrl ?? "");
+  if (!str || !/^[a-z][a-z0-9+.-]*:\/\//i.test(str.trim())) return str;
+  let u;
+  try {
+    u = new URL(str.trim());
+  } catch {
+    return str;
+  }
+  let changed = false;
+  if (u.password) {
+    let decodedPwd = u.password;
+    try {
+      decodedPwd = decodeURIComponent(u.password);
+    } catch {
+      // Keep raw
+    }
+    if (!PLACEHOLDER_VAL_RE.test(decodedPwd.trim())) {
+      u.password = "__MGW_REDACTED__";
+      changed = true;
+    }
+  }
+  for (const [k, v] of [...u.searchParams.entries()]) {
+    if (isSensitiveSecret(k, v)) {
+      u.searchParams.set(k, /^Bearer\s+/i.test(v.trim()) ? "Bearer __MGW_REDACTED__" : "__MGW_REDACTED__");
+      changed = true;
+    }
+  }
+  if (!changed) return str;
+  return u.href.replaceAll("__MGW_REDACTED__", "<REDACTED>");
+}
+
+export function redactArgsList(args) {
+  if (!Array.isArray(args)) return [];
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = String(args[i] ?? "");
+    const trimmed = raw.trim();
+    const prev = i > 0 ? String(args[i - 1] ?? "").trim() : "";
+
+    if (prev && SENSITIVE_ARG_FLAG_RE.test(prev) && trimmed && !trimmed.startsWith("-")) {
+      if (!PLACEHOLDER_VAL_RE.test(trimmed)) {
+        out.push(/^Bearer\s+/i.test(trimmed) ? "Bearer <REDACTED>" : "<REDACTED>");
+        continue;
+      }
+    }
+
+    const headerMatch = raw.match(/^([A-Za-z][A-Za-z0-9_-]{1,63})\s*:\s*(.+)$/);
+    if (headerMatch && !/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+      const [, hKey, hVal] = headerMatch;
+      if (isSensitiveSecret(hKey, hVal)) {
+        out.push(`${hKey}: ${/^Bearer\s+/i.test(hVal.trim()) ? "Bearer <REDACTED>" : "<REDACTED>"}`);
+        continue;
+      }
+    }
+
+    const eqIdx = raw.indexOf("=");
+    if (eqIdx > 0 && !/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+      const k = raw.slice(0, eqIdx);
+      const v = raw.slice(eqIdx + 1);
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v.trim())) {
+        out.push(`${k}=${redactUrlCredentials(v)}`);
+        continue;
+      }
+      if (isSensitiveSecret(k, v)) {
+        out.push(`${k}=${/^Bearer\s+/i.test(v.trim()) ? "Bearer <REDACTED>" : "<REDACTED>"}`);
+        continue;
+      }
+    }
+
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+      out.push(redactUrlCredentials(raw));
+      continue;
+    }
+
+    if (isSensitiveSecret("", trimmed)) {
+      out.push(/^Bearer\s+/i.test(trimmed) ? "Bearer <REDACTED>" : "<REDACTED>");
+      continue;
+    }
+
+    out.push(raw);
+  }
+  return out;
+}
+
 export function redactExportBundle(bundle) {
   if (!bundle || typeof bundle !== "object") return bundle;
   const clone = JSON.parse(JSON.stringify(bundle));
   if (Array.isArray(clone.upstreams)) {
     clone.upstreams = clone.upstreams.map((u) => ({
       ...u,
+      ...(typeof u.url === "string" && u.url ? { url: redactUrlCredentials(u.url) } : {}),
+      ...(Array.isArray(u.args) ? { args: redactArgsList(u.args) } : {}),
       env: redactSecretMap(u.env),
       headers: redactSecretMap(u.headers),
     }));
@@ -372,6 +475,7 @@ export function redactExportBundle(bundle) {
   if (Array.isArray(clone.apis)) {
     clone.apis = clone.apis.map((a) => ({
       ...a,
+      ...(typeof a.url === "string" && a.url ? { url: redactUrlCredentials(a.url) } : {}),
       headers: redactSecretMap(a.headers),
       auth:
         a.auth && typeof a.auth === "object"
@@ -388,6 +492,7 @@ export function redactExportBundle(bundle) {
   if (Array.isArray(clone.feeds)) {
     clone.feeds = clone.feeds.map((f) => ({
       ...f,
+      ...(typeof f.url === "string" && f.url ? { url: redactUrlCredentials(f.url) } : {}),
       headers: redactSecretMap(f.headers),
     }));
   }

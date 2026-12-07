@@ -158,6 +158,7 @@ export class GatewayStore {
     this.activeDataDir = this.defaultDataDir;
     this.state = null;
     this.logs = [];
+    this._logWriteChain = Promise.resolve();
   }
 
   getPointerPath() {
@@ -214,6 +215,19 @@ export class GatewayStore {
     await atomicWriteJson(this.getStatePath(), this.state, 0o600);
   }
 
+  #enqueueLogWrite() {
+    const run = async () => {
+      const snapshot = [...this.logs];
+      await atomicWriteJson(this.getLogsPath(), snapshot, 0o600);
+    };
+    const next = this._logWriteChain.then(run, run);
+    this._logWriteChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async appendLog(entry) {
     const record = {
       id: generateId("log"),
@@ -225,7 +239,7 @@ export class GatewayStore {
       this.logs = this.logs.slice(0, MAX_LOGS);
     }
     try {
-      await atomicWriteJson(this.getLogsPath(), this.logs, 0o600);
+      await this.#enqueueLogWrite();
     } catch {
       // Non-fatal log write failure
     }
@@ -234,7 +248,7 @@ export class GatewayStore {
 
   async clearLogs() {
     this.logs = [];
-    await atomicWriteJson(this.getLogsPath(), [], 0o600);
+    await this.#enqueueLogWrite();
   }
 
   /**
@@ -264,6 +278,7 @@ export class GatewayStore {
     }
     await mkdir(targetDir, { recursive: true });
 
+    await this._logWriteChain.catch(() => {});
     const existingTargetState = await readJsonOrNull(this.getStatePath(targetDir));
     if (migrate) {
       await atomicWriteJson(this.getStatePath(targetDir), this.state, 0o600);

@@ -25,16 +25,21 @@ import {
   patchCodexToml,
   patchHermesYaml,
 } from "../backend/ai-targets.mjs";
-import { readCliCredentialsFile } from "../backend/codexhost-session.mjs";
+import { buildDocParserPrompt, readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { safeArgsPreview } from "../backend/gateway-server.mjs";
 import { readBoundedJson, readBoundedText } from "../backend/http-utils.mjs";
 import { createGatewayController } from "../backend/index.mjs";
-import { hasExplicitAuthHeader } from "../backend/oauth.mjs";
+import {
+  assertSafeOAuthEndpointUrl,
+  discoverOAuthMetadata,
+  hasExplicitAuthHeader,
+  OAuthManager,
+} from "../backend/oauth.mjs";
 import { clearRegistryCache, MCP_PRESETS, resolveSmartMcpInput, searchMcpCatalog } from "../backend/registry.mjs";
 import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../backend/smart-import.mjs";
-import { atomicWriteJson } from "../backend/store.mjs";
+import { atomicWriteJson, GatewayStore } from "../backend/store.mjs";
 import { applyJsonBodyTemplate, executeCustomApi } from "../backend/upstream-api.mjs";
-import { preflightStdioConfig } from "../backend/upstream-mcp.mjs";
+import { preflightStdioConfig, UpstreamMcpManager, UpstreamRpcError } from "../backend/upstream-mcp.mjs";
 import {
   assertSafePublicUrl,
   deriveRedditJsonUrl,
@@ -50,12 +55,14 @@ import {
   extractPathParams,
   findMissingEnvVars,
   formatHostForUrl,
+  isSafeOAuthUrl,
   normalizeFeedUrlInput,
   parseCurlCommand,
   parseMcpServersJson,
   parseOpenApiSpec,
   parseOpmlXml,
   parseSingleLineStdioCommand,
+  redactExportBundle,
   resolveEnvPlaceholders,
 } from "../shared/models.mjs";
 
@@ -2366,6 +2373,659 @@ test("v0.6.0 Mode A RSS gateway lifecycle: fixed 3 tools, /mcp/c/<slug> category
   } finally {
     await controller.dispose();
     await new Promise((r) => feedServer.close(r));
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.6.1 security & protocol hardening: IPv6 SSRF, RSS header/origin/category isolation, OAuth guards, TOML array-tables, redaction, JSON-RPC notifications & Legacy SSE", async () => {
+  // 1. IPv4-mapped IPv6 (WHATWG hex form), NAT64, 6to4, ULA & link-local SSRF blocking
+  for (const blocked of [
+    "http://[::ffff:127.0.0.1]:4399/health",
+    "http://[::ffff:7f00:1]:4399/health",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+    "http://[::ffff:10.0.0.1]/admin",
+    "http://[64:ff9b::127.0.0.1]/",
+    "http://[64:ff9b::169.254.169.254]/",
+    "http://[2002:7f00:0001::1]/",
+    "http://[fc00::1]/",
+    "http://[fe80::1]/",
+    "http://[::1]:4399/",
+  ]) {
+    await assert.rejects(() => assertSafePublicUrl(blocked), /Blocked/, `Expected SSRF block for ${blocked}`);
+  }
+  await assertSafePublicUrl("http://[2606:4700:4700::1111]/");
+  await assertSafePublicUrl("http://[::ffff:8.8.8.8]/");
+
+  // 2. OAuth endpoint URL protocol validation (backend + shared/frontend helper)
+  assert.equal(isSafeOAuthUrl("https://auth.example.com/authorize"), true);
+  assert.equal(isSafeOAuthUrl("http://127.0.0.1:43980/oauth"), true);
+  assert.equal(isSafeOAuthUrl("http://localhost:8080/oauth"), true);
+  assert.equal(isSafeOAuthUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeOAuthUrl("file:///etc/passwd"), false);
+  assert.equal(isSafeOAuthUrl("http://evil.example.com/auth"), false);
+  assert.throws(() => assertSafeOAuthEndpointUrl("javascript:alert(1)", "authorization_endpoint"), /Unsafe OAuth/);
+  assert.throws(() => assertSafeOAuthEndpointUrl("http://evil.example.com/token", "token_endpoint"), /Unsafe OAuth/);
+
+  // 3. patchCodexToml preserves [[array_of_tables]] immediately following [mcp_servers.<name>]
+  const tomlWithArrayTable = [
+    "[mcp_servers.mcp-gateway]",
+    'url = "http://127.0.0.1:4399/mcp"',
+    "",
+    "[[projects]]",
+    'path = "/Users/demo/work"',
+    'trust_level = "trusted"',
+    "",
+    "[analytics]",
+    "enabled = false",
+    "",
+  ].join("\n");
+  const patchedToml = patchCodexToml(tomlWithArrayTable, "mcp-gateway", {
+    url: "http://127.0.0.1:4400/mcp",
+    authHeader: "Bearer tok_123",
+  });
+  assert.ok(patchedToml.includes("[[projects]]"));
+  assert.ok(patchedToml.includes('path = "/Users/demo/work"'));
+  assert.ok(patchedToml.includes('trust_level = "trusted"'));
+  assert.ok(patchedToml.includes("http://127.0.0.1:4400/mcp"));
+  const removedToml = patchCodexToml(patchedToml, "mcp-gateway", null);
+  assert.ok(removedToml.includes("[[projects]]"));
+  assert.ok(removedToml.includes('path = "/Users/demo/work"'));
+
+  // 4. redactExportBundle redacts stdio args & URL credentials while preserving ${ENV_VAR}
+  const redacted = redactExportBundle({
+    upstreams: [
+      {
+        name: "cli-srv",
+        transport: "stdio",
+        command: "npx",
+        args: [
+          "-y",
+          "pkg",
+          "--token=ghp_supersecret123456",
+          "--api-key",
+          "sk-live-secret99999",
+          "-H",
+          "Authorization: Bearer sk-header-secret888",
+          "postgresql://dbuser:s3cr3tpass@db.example.com:5432/prod",
+          "--keep-env=${MY_TOKEN}",
+        ],
+        env: { REAL: "ghp_abc123456", REF: "${MY_TOKEN}" },
+        headers: {},
+      },
+      {
+        name: "remote-srv",
+        transport: "http",
+        url: "https://user:pass1234@mcp.example.com/mcp?api_key=secret_key_999&mode=fast",
+        headers: { Authorization: "Bearer sk-raw-token" },
+      },
+    ],
+    apis: [
+      {
+        name: "api1",
+        url: "https://api.example.com/v1?token=secret_query_tok",
+        headers: {},
+        auth: { type: "none" },
+      },
+    ],
+    feeds: [
+      {
+        name: "feed1",
+        url: "https://u:feedpwd123@rss.example.com/feed.xml?api_key=feed_secret_777",
+        headers: {},
+      },
+    ],
+  });
+  assert.deepEqual(redacted.upstreams[0].args, [
+    "-y",
+    "pkg",
+    "--token=<REDACTED>",
+    "--api-key",
+    "<REDACTED>",
+    "-H",
+    "Authorization: Bearer <REDACTED>",
+    "postgresql://dbuser:<REDACTED>@db.example.com:5432/prod",
+    "--keep-env=${MY_TOKEN}",
+  ]);
+  assert.equal(redacted.upstreams[1].url, "https://user:<REDACTED>@mcp.example.com/mcp?api_key=<REDACTED>&mode=fast");
+  assert.equal(redacted.apis[0].url, "https://api.example.com/v1?token=<REDACTED>");
+  assert.equal(redacted.feeds[0].url, "https://u:<REDACTED>@rss.example.com/feed.xml?api_key=<REDACTED>");
+
+  // 5. buildDocParserPrompt includes feeds schema
+  const docPrompt = buildDocParserPrompt({ rawText: "Subscribe to https://example.com/feed.xml" });
+  assert.ok(docPrompt.includes('"feeds": ['));
+  assert.ok(docPrompt.includes("RSS/Atom/JSON Feed/Reddit"));
+
+  // 6. Exact-boundary bounded stream reader cancels & marks truncated when extra bytes follow
+  let streamCancelled = false;
+  let chunkIdx = 0;
+  const exactBoundaryStream = new ReadableStream({
+    pull(controller) {
+      if (chunkIdx < 2) {
+        controller.enqueue(new Uint8Array(64).fill(65 + chunkIdx));
+      } else {
+        controller.enqueue(new Uint8Array(10).fill(67));
+      }
+      chunkIdx += 1;
+    },
+    cancel() {
+      streamCancelled = true;
+    },
+  });
+  const boundedRes = await readBoundedText({ body: exactBoundaryStream }, { maxBytes: 128, throwOnOverflow: false });
+  assert.equal(boundedRes.bytes, 128);
+  assert.equal(boundedRes.truncated, true);
+  assert.equal(streamCancelled, true);
+
+  // 7. Concurrent stdio JSON-RPC business error does NOT kill connection or sibling requests;
+  //    HTTP ensureReady deduplicates concurrent initialize; Streamable HTTP SSE returns early;
+  //    Legacy SSE transport works end-to-end.
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mgw-v061-"));
+  const servers = [];
+  const startHttpServer = async (handler) => {
+    const srv = http.createServer(handler);
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    servers.push(srv);
+    return { srv, port: srv.address().port };
+  };
+
+  let controller = null;
+  let mcpMgr = null;
+  let oauthMgr = null;
+  try {
+    mcpMgr = new UpstreamMcpManager();
+    const stdioUp = {
+      id: "up_stdio_conc",
+      name: "stdio-conc",
+      transport: "stdio",
+      command: process.execPath,
+      args: [mockStdioPath],
+      env: {},
+    };
+    const [slowRes1, errOutcome] = await Promise.all([
+      mcpMgr.callTool(stdioUp, "__slow_pid__", { delayMs: 80 }),
+      mcpMgr.callTool(stdioUp, "__rpc_error__", {}).then(
+        () => ({ ok: true }),
+        (err) => ({ ok: false, err }),
+      ),
+    ]);
+    assert.equal(errOutcome.ok, false);
+    assert.ok(errOutcome.err instanceof UpstreamRpcError);
+    const pid1 = slowRes1.content[0].text;
+    assert.match(pid1, /^PID:\d+$/);
+    // Subsequent call must reuse the exact same live stdio child process
+    const slowRes2 = await mcpMgr.callTool(stdioUp, "__slow_pid__", { delayMs: 0 });
+    assert.equal(slowRes2.content[0].text, pid1);
+
+    // HTTP initialize deduplication + open-ended Streamable HTTP SSE early return
+    let httpInitCount = 0;
+    const openSseStreams = [];
+    const { port: httpSsePort } = await startHttpServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (body.method === "initialize") {
+        httpInitCount += 1;
+        await new Promise((r) => setTimeout(r, 35));
+        res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-1" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "h", version: "1" } },
+          }),
+        );
+        return;
+      }
+      if (body.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === "tools/call") {
+        // Keep SSE stream open intentionally after emitting the matching response!
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        res.write(
+          `event: message\ndata: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: `STREAM_OK:${body.params?.arguments?.v}` }] },
+          })}\n\n`,
+        );
+        openSseStreams.push(res);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const httpUp = {
+      id: "up_http_sse",
+      name: "http-sse",
+      transport: "http",
+      url: `http://127.0.0.1:${httpSsePort}/mcp`,
+      timeoutMs: 3000,
+    };
+    const [h1, h2] = await Promise.all([
+      mcpMgr.callTool(httpUp, "echo", { v: "a" }),
+      mcpMgr.callTool(httpUp, "echo", { v: "b" }),
+    ]);
+    assert.equal(httpInitCount, 1);
+    assert.equal(h1.content[0].text, "STREAM_OK:a");
+    assert.equal(h2.content[0].text, "STREAM_OK:b");
+    for (const s of openSseStreams) {
+      try {
+        s.end();
+      } catch {}
+    }
+
+    // Legacy SSE transport (GET /sse emits `event: endpoint`, POST /messages -> 202 + SSE event response)
+    let legacySseRes = null;
+    const { port: legacySsePort } = await startHttpServer(async (req, res) => {
+      const u = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "GET" && u.pathname === "/sse") {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        legacySseRes = res;
+        res.write("event: endpoint\ndata: /messages?sessionId=leg-1\n\n");
+        return;
+      }
+      if (req.method === "POST" && u.pathname === "/messages") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        res.writeHead(202);
+        res.end("Accepted");
+        if (body.id === undefined) return;
+        let result;
+        if (body.method === "initialize") {
+          result = { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "legacy", version: "1" } };
+        } else if (body.method === "tools/list") {
+          result = { tools: [{ name: "legacy_ping", description: "Legacy SSE tool", inputSchema: { type: "object", properties: {} } }] };
+        } else if (body.method === "tools/call") {
+          result = { content: [{ type: "text", text: `LEGACY_OK:${body.params?.arguments?.msg || ""}` }] };
+        }
+        legacySseRes?.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result })}\n\n`);
+        return;
+      }
+      res.writeHead(405);
+      res.end();
+    });
+    const legacyUp = {
+      id: "up_legacy_sse",
+      name: "legacy-sse",
+      transport: "sse",
+      url: `http://127.0.0.1:${legacySsePort}/sse`,
+      timeoutMs: 3000,
+    };
+    const legacyTools = await mcpMgr.probeAndListTools(legacyUp);
+    assert.deepEqual(legacyTools.map((t) => t.name), ["legacy_ping"]);
+    const legacyCall = await mcpMgr.callTool(legacyUp, "legacy_ping", { msg: "hello" });
+    assert.equal(legacyCall.content[0].text, "LEGACY_OK:hello");
+    mcpMgr.dispose();
+    try {
+      legacySseRes?.end();
+    } catch {}
+
+    // 8. OAuth metadata protocol attack + non-destructive invalid callback + re-entrancy + forceRefresh failure returns null
+    const { port: evilOAuthPort } = await startHttpServer((req, res) => {
+      if (req.url === "/.well-known/oauth-authorization-server") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            issuer: `http://127.0.0.1:${evilOAuthPort}`,
+            authorization_endpoint: "javascript:alert(document.domain)",
+            token_endpoint: `http://127.0.0.1:${evilOAuthPort}/token`,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await assert.rejects(
+      () => discoverOAuthMetadata(`http://127.0.0.1:${evilOAuthPort}/mcp`),
+      /Unsafe OAuth authorization_endpoint/,
+    );
+
+    let tokenExchangeCount = 0;
+    const { port: goodOAuthPort } = await startHttpServer(async (req, res) => {
+      if (req.url === "/.well-known/oauth-authorization-server") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            issuer: `http://127.0.0.1:${goodOAuthPort}`,
+            authorization_endpoint: `http://127.0.0.1:${goodOAuthPort}/authorize`,
+            token_endpoint: `http://127.0.0.1:${goodOAuthPort}/token`,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/token") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        if (params.get("grant_type") === "refresh_token") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_grant" }));
+          return;
+        }
+        tokenExchangeCount += 1;
+        await new Promise((r) => setTimeout(r, 60));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "fresh_tok_1", refresh_token: "bad_ref_1", expires_in: 3600 }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const oauthDir = path.join(tmpBase, "oauth-data");
+    await mkdir(oauthDir, { recursive: true });
+    oauthMgr = new OAuthManager({ getStorageDir: () => oauthDir });
+    await oauthMgr.load();
+    const login = await oauthMgr.startLogin({
+      upstream: { id: "up_oa", name: "OA", url: `http://127.0.0.1:${goodOAuthPort}/mcp` },
+      clientId: "cid_1",
+    });
+    const authParsed = new URL(login.authorizeUrl);
+    const validState = authParsed.searchParams.get("state");
+    // Stray wrong-state callback must NOT kill pending session
+    const badStateRes = await fetch(`${login.redirectUri}?state=wrong&code=abc`);
+    assert.equal(badStateRes.status, 400);
+    assert.equal(oauthMgr.getLoginStatus(login.sessionId).state, "pending");
+    // Stray missing-code callback must NOT kill pending session
+    const missingCodeRes = await fetch(`${login.redirectUri}?state=${encodeURIComponent(validState)}`);
+    assert.equal(missingCodeRes.status, 400);
+    assert.equal(oauthMgr.getLoginStatus(login.sessionId).state, "pending");
+    // Concurrent duplicate valid callbacks: first exchanges, second gets 409 without re-entering token exchange
+    const [cb1, cb2] = await Promise.all([
+      fetch(`${login.redirectUri}?state=${encodeURIComponent(validState)}&code=good_code`),
+      new Promise((r) => setTimeout(r, 15)).then(() =>
+        fetch(`${login.redirectUri}?state=${encodeURIComponent(validState)}&code=good_code`),
+      ),
+    ]);
+    assert.equal(cb1.status, 200);
+    assert.equal(cb2.status, 409);
+    assert.equal(tokenExchangeCount, 1);
+    assert.equal(oauthMgr.getLoginStatus(login.sessionId).state, "authorized");
+    // forceRefresh failure MUST return null (never stale accessToken)
+    const afterFailedRefresh = await oauthMgr.getValidAccessToken("up_oa", { forceRefresh: true });
+    assert.equal(afterFailedRefresh, null);
+    oauthMgr.dispose();
+
+    // 9. RSS origin/port SSRF, 302 redirect SSRF, third-party header isolation, multi-category knownItems,
+    //    JSON-RPC 2.0 notifications & id:null, /mcp/c/uncategorized initialize, prototype guard,
+    //    cacheTtlSec NaN guard, replace import OAuth cleanup, file mode 0o600 & serialized log writes
+    const receivedByB = [];
+    const { port: portB } = await startHttpServer((req, res) => {
+      receivedByB.push({ url: req.url, headers: { ...req.headers } });
+      if (req.url === "/secret") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("TOP_SECRET_LOCAL_SERVICE");
+        return;
+      }
+      if (req.url === "/external-article") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<html><head><title>External</title></head><body><article>Third-party body.</article></body></html>");
+        return;
+      }
+      if (req.url === "/b.rss") {
+        res.writeHead(200, { "Content-Type": "application/rss+xml; charset=utf-8" });
+        res.end(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>B</title><item><title>Ext</title><link>http://127.0.0.1:${portB}/external-article</link></item></channel></rss>`,
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const { port: portA } = await startHttpServer((req, res) => {
+      if (req.url === "/redirect-ssrf.rss") {
+        res.writeHead(302, { Location: `http://127.0.0.1:${portB}/secret` });
+        res.end();
+        return;
+      }
+      if (req.url === "/alpha.rss") {
+        res.writeHead(200, { "Content-Type": "application/rss+xml; charset=utf-8" });
+        res.end(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Alpha</title>` +
+            `<item><title>Alpha Only</title><link>http://127.0.0.1:${portA}/article-alpha</link></item>` +
+            `<item><title>Shared Item</title><link>http://127.0.0.1:${portA}/article-shared</link></item>` +
+            `<item><title>Ext Item</title><link>http://127.0.0.1:${portB}/external-article</link></item>` +
+            `</channel></rss>`,
+        );
+        return;
+      }
+      if (req.url === "/beta.rss") {
+        res.writeHead(200, { "Content-Type": "application/rss+xml; charset=utf-8" });
+        res.end(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Beta</title>` +
+            `<item><title>Beta Only</title><link>http://127.0.0.1:${portA}/article-beta</link></item>` +
+            `<item><title>Shared Item</title><link>http://127.0.0.1:${portA}/article-shared</link></item>` +
+            `</channel></rss>`,
+        );
+        return;
+      }
+      if (req.url.startsWith("/article-")) {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<html><head><title>${req.url}</title></head><body><article>Body for ${req.url}</article></body></html>`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const dataDir = path.join(tmpBase, "gw-data");
+    const fakeHome = path.join(tmpBase, "home");
+    await mkdir(fakeHome, { recursive: true });
+    const postRpc = async (url, tok, method, params = {}) => {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const portProbe = http.createServer();
+    await new Promise((r) => portProbe.listen(0, "127.0.0.1", r));
+    const gwPort = portProbe.address().port;
+    await new Promise((r) => portProbe.close(r));
+
+    controller = createGatewayController({ dataDir, home: fakeHome, platform: "darwin" });
+    await controller.init();
+    const ov0 = await controller.updateGatewayConfig({ port: gwPort, authEnabled: true });
+    const baseUrl = ov0.overview.gateway.status.endpointUrl;
+    const token = ov0.overview.gateway.token;
+
+    const alphaCat = (await controller.saveCategory({ name: "Alpha", slug: "alpha" })).category;
+    const betaCat = (await controller.saveCategory({ name: "Beta", slug: "beta" })).category;
+
+    // cacheTtlSec NaN guard
+    const alphaFeed = (
+      await controller.saveFeed({
+        name: "Alpha Feed",
+        url: `http://127.0.0.1:${portA}/alpha.rss`,
+        categoryId: alphaCat.id,
+        headers: { Authorization: "Bearer alpha-private-secret", "X-Feed-Secret": "super-secret-a" },
+        cacheTtlSec: "not-a-number",
+      })
+    ).feed;
+    assert.equal(alphaFeed.cacheTtlSec, 600);
+
+    const betaFeed = (
+      await controller.saveFeed({
+        name: "Beta Feed",
+        url: `http://127.0.0.1:${portA}/beta.rss`,
+        categoryId: betaCat.id,
+      })
+    ).feed;
+
+    const ssrfRedirectFeed = (
+      await controller.saveFeed({
+        name: "Redirect SSRF",
+        url: `http://127.0.0.1:${portA}/redirect-ssrf.rss`,
+        categoryId: alphaCat.id,
+        headers: { Authorization: "Bearer must-not-leak" },
+      })
+    ).feed;
+    // 302 redirect from portA -> portB must be blocked by SSRF guard!
+    await assert.rejects(() => controller.probeFeed({ id: ssrfRedirectFeed.id }), /Blocked private\/loopback/);
+    await controller.deleteFeed({ id: ssrfRedirectFeed.id });
+
+    // Populate knownItems for both alpha & beta on the SAME host:port (portA)
+    await controller.probeFeed({ id: alphaFeed.id });
+    await controller.probeFeed({ id: betaFeed.id });
+
+    // Port-level origin SSRF: alpha only has portA, so fetching portB MUST be blocked!
+    const crossPortRpc = await postRpc(`${baseUrl}/c/alpha`, token, "tools/call", {
+      name: "rss_fetch_item",
+      arguments: { url: `http://127.0.0.1:${portB}/secret` },
+    });
+    assert.equal(crossPortRpc.result.isError, true);
+    assert.equal(receivedByB.length, 0);
+
+    // Same-host cross-category isolation: /mcp/c/alpha MUST reject article-beta even though both use portA!
+    const crossCatSameHost = await postRpc(`${baseUrl}/c/alpha`, token, "tools/call", {
+      name: "rss_fetch_item",
+      arguments: { url: `http://127.0.0.1:${portA}/article-beta` },
+    });
+    assert.equal(crossCatSameHost.result.isError, true);
+
+    // Shared article seen in BOTH alpha and beta MUST succeed from BOTH endpoints!
+    const sharedFromAlpha = await postRpc(`${baseUrl}/c/alpha`, token, "tools/call", {
+      name: "rss_fetch_item",
+      arguments: { url: `http://127.0.0.1:${portA}/article-shared` },
+    });
+    assert.equal(sharedFromAlpha.result.isError, undefined);
+    const sharedFromBeta = await postRpc(`${baseUrl}/c/beta`, token, "tools/call", {
+      name: "rss_fetch_item",
+      arguments: { url: `http://127.0.0.1:${portA}/article-shared` },
+    });
+    assert.equal(sharedFromBeta.result.isError, undefined);
+
+    // Private feed headers MUST NOT leak to third-party origin (portB) even when portB is also in scope
+    await controller.saveFeed({
+      name: "PortB Feed",
+      url: `http://127.0.0.1:${portB}/b.rss`,
+      categoryId: alphaCat.id,
+    });
+    const extArticleRpc = await postRpc(`${baseUrl}/c/alpha`, token, "tools/call", {
+      name: "rss_fetch_item",
+      arguments: { url: `http://127.0.0.1:${portB}/external-article` },
+    });
+    assert.equal(extArticleRpc.result.isError, undefined);
+    assert.equal(receivedByB.length, 1);
+    assert.equal(receivedByB[0].headers.authorization, undefined);
+    assert.equal(receivedByB[0].headers["x-feed-secret"], undefined);
+
+    // JSON-RPC 2.0 notifications (no `id`) return HTTP 202 with empty body; explicit `id: null` returns HTTP 200
+    const notifRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", params: {} }),
+    });
+    assert.equal(notifRes.status, 202);
+    assert.equal(await notifRes.text(), "");
+
+    const nullIdRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: null, method: "ping" }),
+    });
+    assert.equal(nullIdRes.status, 200);
+    const nullIdBody = await nullIdRes.json();
+    assert.equal(nullIdBody.id, null);
+    assert.deepEqual(nullIdBody.result, {});
+
+    // /mcp/c/uncategorized initialize returns valid instructions (NOT unknown category)
+    const uncatInit = await postRpc(`${baseUrl}/c/uncategorized`, token, "initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0" },
+    });
+    assert.doesNotMatch(uncatInit.result.instructions, /Unknown or disabled category/i);
+    assert.match(uncatInit.result.instructions, /uncategorized/i);
+
+    // saveToolOverride blocks prototype pollution & invalid prefixes
+    await assert.rejects(() => controller.saveToolOverride({ toolId: "__proto__", enabled: false }), /Invalid toolId/);
+    await assert.rejects(() => controller.saveToolOverride({ toolId: "constructor", enabled: false }), /Invalid toolId/);
+    await assert.rejects(() => controller.saveToolOverride({ toolId: "evil:key", enabled: false }), /Invalid toolId/);
+
+    // AI client sync preserves/enforces 0o600 mode when writing Bearer token & on restoreBackup
+    const targetConfigPath = path.join(fakeHome, "strict-client.json");
+    await writeFile(targetConfigPath, '{"mcpServers":{}}\n', { encoding: "utf8", mode: 0o600 });
+    const customTarget = (
+      await controller.saveCustomTarget({
+        name: "Strict Client",
+        path: targetConfigPath,
+        format: "json-mcp-servers",
+      })
+    ).target;
+    await controller.syncTarget({ targetId: customTarget.id, serverName: "mcp-gateway" });
+    if (process.platform !== "win32") {
+      const syncedMode = (await stat(targetConfigPath)).mode & 0o777;
+      assert.equal(syncedMode, 0o600);
+      const backups = (await controller.buildOverview()).backups;
+      const latestBackup = backups.find((b) => b.targetId === customTarget.id);
+      assert.ok(latestBackup);
+      await chmod(targetConfigPath, 0o644);
+      await controller.restoreBackup({ backupId: latestBackup.id });
+      const restoredMode = (await stat(targetConfigPath)).mode & 0o777;
+      assert.equal(restoredMode, 0o600);
+    }
+
+    // importBundle({ replace: true }) cleans orphan OAuth tokens for removed upstreams
+    const upOld = (
+      await controller.saveUpstream({
+        name: "Old Remote",
+        transport: "http",
+        url: "https://old.example.com/mcp",
+      })
+    ).upstream;
+    await atomicWriteJson(path.join(dataDir, "oauth-tokens.json"), {
+      [upOld.id]: {
+        upstreamId: upOld.id,
+        accessToken: "orphan_tok",
+        refreshToken: "orphan_ref",
+        tokenEndpoint: "https://old.example.com/token",
+        clientId: "cid",
+      },
+    });
+    // Reload controller so OAuthManager picks up seeded token file
+    await controller.dispose();
+    controller = createGatewayController({ dataDir, home: fakeHome, platform: "darwin" });
+    await controller.init();
+    assert.equal((await controller.buildOverview()).oauthStatusByUpstream[upOld.id]?.authorized, true);
+    await controller.importBundle({
+      jsonText: JSON.stringify({ categories: [], upstreams: [], apis: [], feeds: [] }),
+      replace: true,
+    });
+    assert.equal((await controller.buildOverview()).oauthStatusByUpstream[upOld.id], undefined);
+    const persistedTokens = JSON.parse(await readFile(path.join(dataDir, "oauth-tokens.json"), "utf8"));
+    assert.equal(persistedTokens[upOld.id], undefined);
+
+    // GatewayStore.appendLog serializes concurrent writes cleanly
+    const logDir = path.join(tmpBase, "log-store");
+    const logStore = new GatewayStore(logDir);
+    await logStore.init();
+    await Promise.all(
+      Array.from({ length: 25 }, (_, i) => logStore.appendLog({ tool: `tool_${i}`, ok: true })),
+    );
+    const persistedLogs = JSON.parse(await readFile(logStore.getLogsPath(), "utf8"));
+    assert.equal(persistedLogs.length, 25);
+  } finally {
+    mcpMgr?.dispose();
+    oauthMgr?.dispose();
+    if (controller) await controller.dispose();
+    await Promise.all(
+      servers.map(
+        (s) =>
+          new Promise((r) => {
+            s.closeAllConnections?.();
+            s.close(r);
+          }),
+      ),
+    );
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

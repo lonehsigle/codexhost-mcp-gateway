@@ -446,8 +446,8 @@ export function renderTargetsTab({ state, t, actions }) {
               onClick: () =>
                 actions.syncTarget({
                   targetId: tg.id,
-                  serverName: activeServerName,
-                  categorySlug: activeScopeSlug || null,
+                  serverName: serverNameInput.value,
+                  categorySlug: targetScopeSelect.value || null,
                   remove: false,
                 }),
             },

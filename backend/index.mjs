@@ -65,6 +65,22 @@ function countRedactedValues(record) {
   return count;
 }
 
+function countRedactedInTextOrList(items) {
+  let count = 0;
+  for (const item of items) {
+    const s = String(item ?? "");
+    const matches = s.match(/<REDACTED>/gi);
+    if (matches) count += matches.length;
+  }
+  return count;
+}
+
+function normalizeCacheTtlSec(raw, fallback = 600) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const num = Number(raw);
+  return Number.isFinite(num) ? Math.min(Math.max(Math.round(num), 0), 86_400) : fallback;
+}
+
 function sanitizeImportedUpstream(raw, { id, categoryId }) {
   if (!raw || typeof raw !== "object") return null;
   const name = String(raw.name ?? "").trim();
@@ -109,7 +125,10 @@ function sanitizeImportedUpstream(raw, { id, categoryId }) {
       createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso,
       updatedAt: nowIso,
     },
-    redactedCount: countRedactedValues(env) + countRedactedValues(headers),
+    redactedCount:
+      countRedactedValues(env) +
+      countRedactedValues(headers) +
+      countRedactedInTextOrList([url, ...(transport === "stdio" && Array.isArray(raw.args) ? raw.args : [])]),
   };
 }
 
@@ -140,7 +159,7 @@ function sanitizeImportedApi(raw, { id, categoryId }) {
             }
           : { type: "none" };
   const headers = cleanStringRecord(raw.headers);
-  let redactedCount = countRedactedValues(headers);
+  let redactedCount = countRedactedValues(headers) + countRedactedInTextOrList([url]);
   if (auth.token && REDACTED_MARKER_RE.test(auth.token)) redactedCount += 1;
   if (auth.password && REDACTED_MARKER_RE.test(auth.password)) redactedCount += 1;
   const nowIso = new Date().toISOString();
@@ -199,7 +218,7 @@ function sanitizeImportedFeed(raw, { id, categoryId }) {
   }
   const name = String(raw.name ?? "").trim() || fallbackName;
   const headers = cleanStringRecord(raw.headers);
-  const redactedCount = countRedactedValues(headers);
+  const redactedCount = countRedactedValues(headers) + countRedactedInTextOrList([url]);
   const nowIso = new Date().toISOString();
   return {
     record: {
@@ -212,7 +231,7 @@ function sanitizeImportedFeed(raw, { id, categoryId }) {
       headers,
       userAgent: String(raw.userAgent ?? "").trim(),
       timeoutMs: Math.min(Math.max(Number(raw.timeoutMs) || 15_000, 1_000), 120_000),
-      cacheTtlSec: Math.min(Math.max(Number(raw.cacheTtlSec ?? 600), 0), 86_400),
+      cacheTtlSec: normalizeCacheTtlSec(raw.cacheTtlSec, 600),
       redditJsonMode: typeof raw.redditJsonMode === "boolean" ? raw.redditJsonMode : /reddit\.com/i.test(url),
       enabled: raw.enabled !== false,
       detectedFormat: typeof raw.detectedFormat === "string" ? raw.detectedFormat : "",
@@ -1048,7 +1067,7 @@ export function createGatewayController({
         headers: nextHeaders,
         userAgent: nextUserAgent,
         timeoutMs: Math.min(Math.max(Number(params.timeoutMs) || 15_000, 1_000), 120_000),
-        cacheTtlSec: Math.min(Math.max(Number(params.cacheTtlSec ?? 600), 0), 86_400),
+        cacheTtlSec: normalizeCacheTtlSec(params.cacheTtlSec, 600),
         redditJsonMode: nextRedditJsonMode,
         enabled: params.enabled !== false,
         detectedFormat: sourceChanged ? "" : existing?.detectedFormat || "",
@@ -1250,6 +1269,12 @@ export function createGatewayController({
     return serialize(async () => {
       const toolId = String(params.toolId ?? "").trim();
       if (!toolId) throw new Error("toolId is required");
+      if (
+        FORBIDDEN_OBJ_KEYS.has(toolId) ||
+        !(toolId.startsWith("mcp:") || toolId.startsWith("api:") || toolId.startsWith("rss:builtin:"))
+      ) {
+        throw new Error(`Invalid toolId: ${toolId}`);
+      }
       if (params.reset === true) {
         delete store.state.toolOverrides[toolId];
       } else {
@@ -1786,7 +1811,7 @@ export function createGatewayController({
   async function restoreBackup({ backupId } = {}) {
     return serialize(async () => {
       const doc = await store.readBackup(backupId);
-      await atomicWriteText(doc.targetPath, doc.content);
+      await atomicWriteText(doc.targetPath, doc.content, 0o600);
       return { restoredPath: doc.targetPath, overview: await buildOverview() };
     });
   }
@@ -1944,7 +1969,10 @@ export function createGatewayController({
       }
 
       if (replace) {
-        for (const oldUp of store.state.upstreams) mcpManager.evict(oldUp.id);
+        for (const oldUp of store.state.upstreams) {
+          mcpManager.evict(oldUp.id);
+          await oauthManager.deleteForUpstream(oldUp.id);
+        }
         rssManager.clear();
       }
       store.state.categories = nextCategories;

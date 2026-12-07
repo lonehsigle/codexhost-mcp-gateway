@@ -100,6 +100,15 @@ export class UpstreamAuthRequiredError extends Error {
   }
 }
 
+export class UpstreamRpcError extends Error {
+  constructor(message, code = null, data = undefined) {
+    super(message);
+    this.name = "UpstreamRpcError";
+    this.code = code;
+    if (data !== undefined) this.data = data;
+  }
+}
+
 function configFingerprint(upstream) {
   return JSON.stringify({
     transport: upstream.transport,
@@ -112,26 +121,108 @@ function configFingerprint(upstream) {
   });
 }
 
+function parseSseBlock(block) {
+  let eventType = "message";
+  const dataLines = [];
+  for (const line of String(block ?? "").split(/\r?\n/)) {
+    if (!line || line.startsWith(":")) continue;
+    if (line.startsWith("event:")) {
+      eventType = line.slice(6).trim() || "message";
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  return {
+    eventType,
+    data: dataLines.join("\n"),
+  };
+}
+
 function parseSseDataBlocks(rawText) {
   const messages = [];
   const blocks = String(rawText ?? "").split(/\r?\n\r?\n/);
   for (const block of blocks) {
-    const dataLines = [];
-    for (const line of block.split(/\r?\n/)) {
-      if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length === 0) continue;
-    const payload = dataLines.join("\n").trim();
+    const { data } = parseSseBlock(block);
+    const payload = data.trim();
     if (!payload || payload === "[DONE]") continue;
     try {
-      messages.push(JSON.parse(payload));
+      const parsed = JSON.parse(payload);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) messages.push(item);
+      } else {
+        messages.push(parsed);
+      }
     } catch {
       // Ignore non-JSON SSE comments/pings
     }
   }
   return messages;
+}
+
+async function readSseUntilRpcMatch(res, targetId, { maxBytes = MAX_HTTP_MCP_RESPONSE_BYTES } = {}) {
+  if (!res?.body || typeof res.body.getReader !== "function") {
+    const { text } = await readBoundedText(res, { maxBytes, throwOnOverflow: true });
+    const events = parseSseDataBlocks(text);
+    return events.find((e) => e && String(e.id) === String(targetId)) ?? events.at(-1) ?? null;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let buffer = "";
+  let totalBytes = 0;
+  let lastMsg = null;
+  const targetIdStr = String(targetId);
+
+  const inspectBlock = (block) => {
+    const { data } = parseSseBlock(block);
+    const payload = data.trim();
+    if (!payload || payload === "[DONE]") return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return null;
+    }
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      lastMsg = item;
+      if (Object.hasOwn(item, "id") && item.id !== undefined && String(item.id) === targetIdStr) {
+        return item;
+      }
+    }
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (!done && value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`HTTP response exceeds ${maxBytes} byte limit`);
+        }
+        buffer += decoder.decode(value, { stream: true });
+      } else if (done) {
+        buffer += decoder.decode();
+      }
+
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = done ? "" : parts.pop() ?? "";
+      for (const block of parts) {
+        const matched = inspectBlock(block);
+        if (matched) {
+          await reader.cancel().catch(() => {});
+          return matched;
+        }
+      }
+      if (done) break;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return lastMsg;
 }
 
 class StdioMcpConnection {
@@ -250,7 +341,13 @@ class StdioMcpConnection {
     clearTimeout(entry.timer);
     this.pending.delete(String(msg.id));
     if (msg.error) {
-      entry.reject(new Error(msg.error.message || `MCP error ${msg.error.code ?? ""}`));
+      entry.reject(
+        new UpstreamRpcError(
+          msg.error.message || `MCP error ${msg.error.code ?? ""}`,
+          msg.error.code ?? null,
+          msg.error.data,
+        ),
+      );
     } else {
       entry.resolve(msg.result);
     }
@@ -334,6 +431,7 @@ class HttpMcpConnection {
     this.fingerprint = configFingerprint(upstream);
     this.sessionId = null;
     this.initialized = false;
+    this.initPromise = null;
     this.nextId = 1;
   }
 
@@ -377,17 +475,24 @@ class HttpMcpConnection {
 
   async ensureReady(timeoutMs = DEFAULT_TIMEOUT_MS) {
     if (this.initialized) return;
-    await this.request(
-      "initialize",
-      {
-        protocolVersion: PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: CLIENT_INFO,
-      },
-      timeoutMs,
-    );
-    await this.notify("notifications/initialized", {}, Math.min(timeoutMs, 5000));
-    this.initialized = true;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.request(
+          "initialize",
+          {
+            protocolVersion: PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: CLIENT_INFO,
+          },
+          timeoutMs,
+        );
+        await this.notify("notifications/initialized", {}, Math.min(timeoutMs, 5000));
+        this.initialized = true;
+      })().finally(() => {
+        this.initPromise = null;
+      });
+    }
+    await this.initPromise;
   }
 
   async notify(method, params, timeoutMs = 5000) {
@@ -445,6 +550,23 @@ class HttpMcpConnection {
       );
     }
 
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+
+    if (res.ok && contentType.includes("text/event-stream")) {
+      const msg = await readSseUntilRpcMatch(res, id, { maxBytes: MAX_HTTP_MCP_RESPONSE_BYTES });
+      if (!msg) {
+        throw new Error(`Empty MCP SSE response from ${url}`);
+      }
+      if (msg.error) {
+        throw new UpstreamRpcError(
+          msg.error.message || `MCP error ${msg.error.code ?? ""}`,
+          msg.error.code ?? null,
+          msg.error.data,
+        );
+      }
+      return msg.result;
+    }
+
     const { text } = await readBoundedText(res, {
       maxBytes: MAX_HTTP_MCP_RESPONSE_BYTES,
       throwOnOverflow: true,
@@ -479,12 +601,8 @@ class HttpMcpConnection {
       throw new Error(`HTTP ${res.status} ${res.statusText}: ${text.slice(0, 240)}`);
     }
 
-    const contentType = (res.headers.get("content-type") || "").toLowerCase();
     let msg = null;
-    if (contentType.includes("text/event-stream")) {
-      const events = parseSseDataBlocks(text);
-      msg = events.find((e) => e && String(e.id) === String(id)) ?? events.at(-1) ?? null;
-    } else if (text.trim()) {
+    if (text.trim()) {
       const parsed = JSON.parse(text);
       msg = Array.isArray(parsed)
         ? parsed.find((e) => e && String(e.id) === String(id)) ?? parsed[0]
@@ -495,14 +613,455 @@ class HttpMcpConnection {
       throw new Error(`Empty MCP response from ${url}`);
     }
     if (msg.error) {
-      throw new Error(msg.error.message || `MCP error ${msg.error.code ?? ""}`);
+      throw new UpstreamRpcError(
+        msg.error.message || `MCP error ${msg.error.code ?? ""}`,
+        msg.error.code ?? null,
+        msg.error.data,
+      );
     }
     return msg.result;
   }
 
   dispose() {
     this.initialized = false;
+    this.initPromise = null;
     this.sessionId = null;
+  }
+}
+
+class LegacySseMcpConnection {
+  constructor(upstream, getOAuthToken, runtimeEnv = process.env) {
+    this.upstream = upstream;
+    this.getOAuthToken = getOAuthToken;
+    this.runtimeEnv = runtimeEnv || process.env;
+    this.fingerprint = configFingerprint(upstream);
+    this.messageEndpoint = null;
+    this.sseAbort = null;
+    this.sseReader = null;
+    this.pending = new Map();
+    this.nextId = 1;
+    this.initialized = false;
+    this.initPromise = null;
+    this.closed = false;
+    this.fallbackHttpConn = null;
+  }
+
+  #resolvedUrl() {
+    return resolveEnvPlaceholders(String(this.upstream.url ?? "").trim(), this.runtimeEnv);
+  }
+
+  #resolvedConfiguredHeaders() {
+    const out = {};
+    if (this.upstream.headers && typeof this.upstream.headers === "object") {
+      for (const [k, v] of Object.entries(this.upstream.headers)) {
+        out[k] = resolveEnvPlaceholders(String(v ?? ""), this.runtimeEnv);
+      }
+    }
+    return out;
+  }
+
+  async #headers({ includeJsonContentType = false, forceRefresh = false } = {}) {
+    const configured = this.#resolvedConfiguredHeaders();
+    const out = {
+      ...(includeJsonContentType ? { "Content-Type": "application/json" } : {}),
+      Accept: includeJsonContentType ? "application/json, text/event-stream" : "text/event-stream",
+      "MCP-Protocol-Version": PROTOCOL_VERSION,
+      ...configured,
+    };
+    if (!hasExplicitAuthHeader(configured) && typeof this.getOAuthToken === "function") {
+      const token = await this.getOAuthToken(this.upstream.id, { forceRefresh });
+      if (token) {
+        for (const k of Object.keys(out)) {
+          if (k.toLowerCase() === "authorization") delete out[k];
+        }
+        out.Authorization = `Bearer ${token}`;
+      }
+    }
+    return out;
+  }
+
+  #dispatchRpcMessage(msg) {
+    if (!msg || typeof msg !== "object" || msg.id === undefined || msg.id === null) return;
+    const entry = this.pending.get(String(msg.id));
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.pending.delete(String(msg.id));
+    if (msg.error) {
+      entry.reject(
+        new UpstreamRpcError(
+          msg.error.message || `MCP error ${msg.error.code ?? ""}`,
+          msg.error.code ?? null,
+          msg.error.data,
+        ),
+      );
+    } else {
+      entry.resolve(msg.result);
+    }
+  }
+
+  #rejectAll(err) {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  #stopSseStream() {
+    if (this.sseReader) {
+      const reader = this.sseReader;
+      this.sseReader = null;
+      reader.cancel().catch(() => {});
+    }
+    if (this.sseAbort) {
+      const ctrl = this.sseAbort;
+      this.sseAbort = null;
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore
+      }
+    }
+    this.messageEndpoint = null;
+  }
+
+  async #connectSse(timeoutMs, allowRetryOn401 = true) {
+    const sseUrl = this.#resolvedUrl();
+    if (!sseUrl) throw new Error("Missing SSE MCP URL");
+    this.#stopSseStream();
+
+    const abortCtrl = new AbortController();
+    this.sseAbort = abortCtrl;
+    const headers = await this.#headers({ includeJsonContentType: false, forceRefresh: false });
+
+    let handshakeTimer = null;
+    let res;
+    try {
+      res = await new Promise((resolve, reject) => {
+        handshakeTimer = setTimeout(() => {
+          abortCtrl.abort();
+          reject(new Error(`SSE connection timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        fetch(sseUrl, {
+          method: "GET",
+          headers,
+          signal: abortCtrl.signal,
+        }).then(resolve, reject);
+      });
+    } finally {
+      if (handshakeTimer) clearTimeout(handshakeTimer);
+    }
+
+    if (res.status === 401) {
+      await res.body?.cancel?.().catch(() => {});
+      this.#stopSseStream();
+      if (
+        allowRetryOn401 &&
+        !hasExplicitAuthHeader(this.#resolvedConfiguredHeaders()) &&
+        typeof this.getOAuthToken === "function"
+      ) {
+        const refreshed = await this.getOAuthToken(this.upstream.id, { forceRefresh: true });
+        if (refreshed) {
+          return this.#connectSse(timeoutMs, false);
+        }
+      }
+      const wwwAuth = res.headers.get("www-authenticate") || "";
+      throw new UpstreamAuthRequiredError(
+        `Upstream MCP "${this.upstream.name}" requires OAuth authorization (HTTP 401). Please sign in via MCP Unified Gateway.`,
+        wwwAuth,
+      );
+    }
+
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    // If endpoint explicitly rejects GET with 405, fall back to Streamable HTTP POST
+    if (res.status === 405) {
+      await res.body?.cancel?.().catch(() => {});
+      this.#stopSseStream();
+      this.fallbackHttpConn = new HttpMcpConnection(this.upstream, this.getOAuthToken, this.runtimeEnv);
+      return;
+    }
+
+    if (!res.ok) {
+      const { text } = await readBoundedText(res, { maxBytes: 16 * 1024, throwOnOverflow: false }).catch(() => ({
+        text: "",
+      }));
+      this.#stopSseStream();
+      throw new Error(`HTTP ${res.status} ${res.statusText}: ${text.slice(0, 240)}`);
+    }
+
+    if (!contentType.includes("text/event-stream") || !res.body || typeof res.body.getReader !== "function") {
+      await res.body?.cancel?.().catch(() => {});
+      this.#stopSseStream();
+      throw new Error(`Expected text/event-stream from SSE endpoint ${sseUrl}, got "${contentType || "unknown"}"`);
+    }
+
+    await new Promise((resolveEndpoint, rejectEndpoint) => {
+      let endpointSettled = false;
+      const epTimer = setTimeout(() => {
+        if (!endpointSettled) {
+          endpointSettled = true;
+          this.#stopSseStream();
+          rejectEndpoint(new Error(`Legacy SSE endpoint did not emit "endpoint" event within ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+
+      const finishEndpoint = (endpointHref) => {
+        if (!endpointSettled) {
+          endpointSettled = true;
+          clearTimeout(epTimer);
+          resolveEndpoint(endpointHref);
+        }
+      };
+
+      const failEndpoint = (err) => {
+        if (!endpointSettled) {
+          endpointSettled = true;
+          clearTimeout(epTimer);
+          rejectEndpoint(err);
+        }
+      };
+
+      void this.#pumpSseStream(res, sseUrl, finishEndpoint, failEndpoint);
+    });
+  }
+
+  async #pumpSseStream(res, sseUrl, onEndpoint, onFatalBeforeEndpoint) {
+    const reader = res.body.getReader();
+    this.sseReader = reader;
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    let buffer = "";
+
+    const handleBlock = (block) => {
+      const { eventType, data } = parseSseBlock(block);
+      const payload = data.trim();
+      if (!payload || payload === "[DONE]") return;
+
+      if (
+        eventType === "endpoint" ||
+        (!this.messageEndpoint && !payload.startsWith("{") && !payload.startsWith("["))
+      ) {
+        try {
+          const resolved = new URL(payload, sseUrl);
+          if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+            throw new Error(`Unsupported SSE message endpoint protocol: ${resolved.protocol}`);
+          }
+          this.messageEndpoint = resolved.href;
+          onEndpoint(resolved.href);
+        } catch (err) {
+          onFatalBeforeEndpoint(err instanceof Error ? err : new Error(String(err)));
+        }
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(payload);
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of items) {
+          this.#dispatchRpcMessage(item);
+        }
+      } catch {
+        // Ignore non-JSON SSE keepalives/comments
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (!done && value && value.byteLength > 0) {
+          buffer += decoder.decode(value, { stream: true });
+        } else if (done) {
+          buffer += decoder.decode();
+        }
+        if (buffer.length > MAX_HTTP_MCP_RESPONSE_BYTES) {
+          throw new Error(`SSE event buffer exceeded ${MAX_HTTP_MCP_RESPONSE_BYTES} byte limit`);
+        }
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = done ? "" : parts.pop() ?? "";
+        for (const block of parts) {
+          handleBlock(block);
+        }
+        if (done) break;
+      }
+      const closeErr = new Error("Legacy SSE stream closed");
+      onFatalBeforeEndpoint(closeErr);
+      this.initialized = false;
+      this.messageEndpoint = null;
+      this.#rejectAll(closeErr);
+    } catch (err) {
+      const wrapped = err instanceof Error ? err : new Error(String(err));
+      onFatalBeforeEndpoint(wrapped);
+      this.initialized = false;
+      this.messageEndpoint = null;
+      this.#rejectAll(wrapped);
+    } finally {
+      if (this.sseReader === reader) this.sseReader = null;
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  async ensureReady(timeoutMs = DEFAULT_TIMEOUT_MS) {
+    if (this.closed) throw new Error("Connection closed");
+    if (this.fallbackHttpConn) {
+      await this.fallbackHttpConn.ensureReady(timeoutMs);
+      this.initialized = this.fallbackHttpConn.initialized;
+      return;
+    }
+    if (this.initialized && this.messageEndpoint) return;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.#connectSse(timeoutMs);
+        if (this.fallbackHttpConn) {
+          await this.fallbackHttpConn.ensureReady(timeoutMs);
+          this.initialized = this.fallbackHttpConn.initialized;
+          return;
+        }
+        await this.request(
+          "initialize",
+          {
+            protocolVersion: PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: CLIENT_INFO,
+          },
+          timeoutMs,
+        );
+        await this.notify("notifications/initialized", {}, Math.min(timeoutMs, 5000));
+        this.initialized = true;
+      })().finally(() => {
+        this.initPromise = null;
+      });
+    }
+    await this.initPromise;
+  }
+
+  async notify(method, params, timeoutMs = 5000) {
+    if (this.fallbackHttpConn) {
+      return this.fallbackHttpConn.notify(method, params, timeoutMs);
+    }
+    if (!this.messageEndpoint) return;
+    try {
+      const res = await fetch(this.messageEndpoint, {
+        method: "POST",
+        headers: await this.#headers({ includeJsonContentType: true, forceRefresh: false }),
+        body: JSON.stringify({ jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      await res.body?.cancel?.().catch(() => {});
+    } catch {
+      // Best-effort notification
+    }
+  }
+
+  async request(method, params, timeoutMs = DEFAULT_TIMEOUT_MS) {
+    if (this.fallbackHttpConn) {
+      return this.fallbackHttpConn.request(method, params, timeoutMs);
+    }
+    if (!this.messageEndpoint) {
+      throw new Error("Legacy SSE message endpoint is not connected");
+    }
+
+    const id = this.nextId++;
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    });
+
+    const responsePromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(String(id));
+        reject(new Error(`Legacy SSE MCP request "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(String(id), { resolve, reject, timer });
+    });
+    // Prevent transient unhandled rejection if SSE stream closes while POST fetch is in flight
+    responsePromise.catch(() => {});
+
+    let postRes;
+    try {
+      postRes = await fetch(this.messageEndpoint, {
+        method: "POST",
+        headers: await this.#headers({ includeJsonContentType: true, forceRefresh: false }),
+        body: payload,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const entry = this.pending.get(String(id));
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pending.delete(String(id));
+        entry.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+      return responsePromise;
+    }
+
+    if (postRes.status === 401) {
+      const wwwAuth = postRes.headers.get("www-authenticate") || "";
+      await postRes.body?.cancel?.().catch(() => {});
+      const entry = this.pending.get(String(id));
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pending.delete(String(id));
+        entry.reject(
+          new UpstreamAuthRequiredError(
+            `Upstream MCP "${this.upstream.name}" requires OAuth authorization (HTTP 401). Please sign in via MCP Unified Gateway.`,
+            wwwAuth,
+          ),
+        );
+      }
+      return responsePromise;
+    }
+
+    if (!postRes.ok) {
+      const { text } = await readBoundedText(postRes, { maxBytes: 16 * 1024, throwOnOverflow: false }).catch(() => ({
+        text: "",
+      }));
+      const entry = this.pending.get(String(id));
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pending.delete(String(id));
+        entry.reject(new Error(`HTTP ${postRes.status} ${postRes.statusText}: ${text.slice(0, 240)}`));
+      }
+      return responsePromise;
+    }
+
+    // Hybrid SSE servers occasionally return synchronous JSON in POST 200 response
+    const postCt = (postRes.headers.get("content-type") || "").toLowerCase();
+    if (postRes.status === 200 && postCt.includes("application/json")) {
+      const { text } = await readBoundedText(postRes, {
+        maxBytes: MAX_HTTP_MCP_RESPONSE_BYTES,
+        throwOnOverflow: true,
+      });
+      if (text.trim()) {
+        try {
+          const parsed = JSON.parse(text);
+          const items = Array.isArray(parsed) ? parsed : [parsed];
+          for (const item of items) this.#dispatchRpcMessage(item);
+        } catch {
+          // Wait for SSE message if POST body wasn't JSON-RPC
+        }
+      }
+    } else {
+      await postRes.body?.cancel?.().catch(() => {});
+    }
+
+    return responsePromise;
+  }
+
+  dispose() {
+    this.closed = true;
+    this.initialized = false;
+    this.initPromise = null;
+    this.#stopSseStream();
+    this.#rejectAll(new Error("Legacy SSE MCP connection disposed"));
+    if (this.fallbackHttpConn) {
+      this.fallbackHttpConn.dispose();
+      this.fallbackHttpConn = null;
+    }
   }
 }
 
@@ -526,7 +1085,9 @@ export class UpstreamMcpManager {
     const conn =
       upstream.transport === "stdio"
         ? new StdioMcpConnection(upstream, this.runtimeEnv)
-        : new HttpMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv);
+        : upstream.transport === "sse"
+          ? new LegacySseMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv)
+          : new HttpMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv);
     this.connections.set(upstream.id, conn);
     return conn;
   }
@@ -557,8 +1118,10 @@ export class UpstreamMcpManager {
               : { type: "object", properties: {} },
         }));
     } catch (err) {
-      // Drop broken connection so next probe starts fresh
-      this.evict(upstream.id);
+      // Only evict on transport/connection failure; preserve healthy connections on JSON-RPC business errors
+      if (!(err instanceof UpstreamRpcError && conn.initialized)) {
+        this.evict(upstream.id);
+      }
       throw err;
     }
   }
@@ -578,7 +1141,10 @@ export class UpstreamMcpManager {
       );
       return result;
     } catch (err) {
-      this.evict(upstream.id);
+      // Never kill an initialized connection (or sibling concurrent requests) due to a JSON-RPC business/param error
+      if (!(err instanceof UpstreamRpcError && conn.initialized)) {
+        this.evict(upstream.id);
+      }
       throw err;
     }
   }

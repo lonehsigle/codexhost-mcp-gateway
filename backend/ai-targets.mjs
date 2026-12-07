@@ -10,7 +10,7 @@
  *    them into the unified gateway with one click (automatically excluding loopback & vendor built-ins).
  */
 
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -694,7 +694,7 @@ export function patchCodexToml(rawText, serverName, entryOrNull) {
   const subHeaderRe = new RegExp(
     `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')\\.`,
   );
-  const anyTableRe = /^\s*\[[^\]]+\]\s*(?:#.*)?$/;
+  const anyTableRe = /^\s*\[\[?[^\]\r\n]+\]\]?\s*(?:#.*)?$/;
 
   const lines = String(rawText ?? "").replace(/\r\n/g, "\n").split("\n");
   const kept = [];
@@ -1457,8 +1457,15 @@ export async function syncGatewayToTarget({
 }) {
   const safeName = sanitizeToolName(serverName || target.serverName || "mcp-gateway", "mcp-gateway");
   const exists = await fileExists(target.path);
+  let existingMode;
   let raw = "";
   if (exists) {
+    try {
+      const info = await stat(target.path);
+      existingMode = info.mode & 0o777;
+    } catch {
+      existingMode = undefined;
+    }
     raw = await readFile(target.path, "utf8");
     await store.createBackup({
       targetId: target.id,
@@ -1532,6 +1539,7 @@ export async function syncGatewayToTarget({
     nextText = `${JSON.stringify(parsed, null, 2)}\n`;
   }
 
-  await atomicWriteText(target.path, nextText, exists ? undefined : 0o600);
+  const writeMode = !remove && authHeader ? 0o600 : existingMode !== undefined ? existingMode : 0o600;
+  await atomicWriteText(target.path, nextText, writeMode);
   return { targetId: target.id, targetPath: target.path, serverName: safeName, removed: remove };
 }

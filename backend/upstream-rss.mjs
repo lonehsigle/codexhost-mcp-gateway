@@ -9,7 +9,10 @@
  */
 
 import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
+import zlib from "node:zlib";
 import { resolveEnvPlaceholders } from "../shared/models.mjs";
 import { readBoundedText } from "./http-utils.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
@@ -19,7 +22,16 @@ const DEFAULT_CACHE_TTL_SEC = 600;
 const MAX_FEED_BYTES = 2 * 1024 * 1024;
 const MAX_ITEM_DETAIL_BYTES = 1024 * 1024;
 const MAX_KNOWN_ITEMS = 2_000;
+const MAX_FEED_CACHE_ENTRIES = 200;
 const MAX_REDIRECTS = 5;
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "proxy-authorization",
+  "x-api-key",
+  "api-key",
+  "x-auth-token",
+]);
 
 export const DEFAULT_RSS_USER_AGENT = `Mozilla/5.0 (compatible; CodexHost-MCP-Gateway/${PLUGIN_VERSION}; +https://github.com/lonehsigle/codexhost-mcp-gateway)`;
 export const DEFAULT_REDDIT_USER_AGENT = `macos:codexhost-mcp-gateway:v${PLUGIN_VERSION} (by /u/codexhost_reader)`;
@@ -579,38 +591,142 @@ export function isRedditPostUrl(rawUrl) {
   }
 }
 
-// ---------- SSRF Guard for Arbitrary Item Fetching ----------
+// ---------- SSRF Guard for Feed & Item Fetching ----------
 
-function isPrivateOrLocalIp(ip) {
-  const clean = String(ip ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!clean) return true;
-  if (clean.startsWith("::ffff:")) {
-    return isPrivateOrLocalIp(clean.slice(7));
+function getCanonicalOrigin(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl ?? "").trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    return u.origin.toLowerCase();
+  } catch {
+    return "";
   }
-  const version = net.isIP(clean);
-  if (version === 4) {
-    const parts = clean.split(".").map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // Multicast / reserved
-    return false;
-  }
-  if (version === 6) {
-    if (clean === "::" || clean === "::1") return true;
-    if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(clean)) return true; // Unique local
-    if (/^fe[89ab][0-9a-f]:/i.test(clean)) return true; // Link-local
-    if (/^ff[0-9a-f]{2}:/i.test(clean)) return true; // Multicast
-    return false;
-  }
+}
+
+function isLocalHostname(host) {
+  const clean = String(host ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    !clean ||
+    clean === "localhost" ||
+    clean.endsWith(".localhost") ||
+    clean.endsWith(".local") ||
+    clean.endsWith(".internal")
+  );
+}
+
+function isPrivateOrLocalIpv4Octets(a, b, c, d) {
+  if (![a, b, c, d].every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT (RFC 6598)
+  if (a === 169 && b === 254) return true; // Link-local / Cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // Private (RFC 1918)
+  if (a === 192 && b === 0 && c === 0) return true; // IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 168) return true; // Private (RFC 1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // Multicast / reserved / broadcast
   return false;
 }
 
-export async function assertSafePublicUrl(rawUrl, { allowHostnames = new Set() } = {}) {
+function expandIpv6ToHeptets(rawIp) {
+  const noZone = String(rawIp ?? "").trim().toLowerCase().split("%")[0];
+  if (!noZone) return null;
+
+  let normalized = noZone;
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes(".")) {
+    const v4Part = normalized.slice(lastColon + 1);
+    const octets = v4Part.split(".").map((s) => (/^\d+$/.test(s) ? Number(s) : NaN));
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const dblParts = normalized.split("::");
+  if (dblParts.length > 2) return null;
+
+  let groups;
+  if (dblParts.length === 2) {
+    const left = dblParts[0] ? dblParts[0].split(":") : [];
+    const right = dblParts[1] ? dblParts[1].split(":") : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill("0"), ...right];
+  } else {
+    groups = normalized.split(":");
+    if (groups.length !== 8) return null;
+  }
+
+  const heptets = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    heptets.push(parseInt(g, 16));
+  }
+  return heptets;
+}
+
+function isPrivateOrLocalIp(ip) {
+  const clean = String(ip ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (!clean) return true;
+  const version = net.isIP(clean);
+  if (version === 4) {
+    const parts = clean.split(".").map(Number);
+    if (parts.length !== 4) return true;
+    return isPrivateOrLocalIpv4Octets(parts[0], parts[1], parts[2], parts[3]);
+  }
+  if (version === 6) {
+    const h = expandIpv6ToHeptets(clean);
+    if (!h) return true;
+    const isAllZero = h.every((v) => v === 0);
+    if (isAllZero) return true; // ::
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1) {
+      return true; // ::1 loopback
+    }
+    // IPv4-mapped ::ffff:0:0/96 (handles both ::ffff:127.0.0.1 and WHATWG hex ::ffff:7f00:1)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      return isPrivateOrLocalIpv4Octets((h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff);
+    }
+    // IPv4-translated ::ffff:0:0:0/96
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+      return isPrivateOrLocalIpv4Octets((h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff);
+    }
+    // Deprecated IPv4-compatible ::/96
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      return true;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      return isPrivateOrLocalIpv4Octets((h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff);
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 1) return true;
+    // 6to4 2002::/16 (embeds IPv4 in h[1], h[2])
+    if (h[0] === 0x2002) {
+      return isPrivateOrLocalIpv4Octets((h[1] >> 8) & 0xff, h[1] & 0xff, (h[2] >> 8) & 0xff, h[2] & 0xff);
+    }
+    // Teredo 2001:0000::/32
+    if (h[0] === 0x2001 && h[1] === 0x0000) return true;
+    // Discard-only 100::/64
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    // Documentation 2001:db8::/32 & Benchmarking 2001:2::/48
+    if (h[0] === 0x2001 && (h[1] === 0x0db8 || (h[1] === 0x0002 && h[2] === 0))) return true;
+    // Unique local fc00::/7
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    // Link-local fe80::/10 & deprecated site-local fec0::/10
+    if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xffc0) === 0xfec0) return true;
+    // Multicast ff00::/8
+    if ((h[0] & 0xff00) === 0xff00) return true;
+    return false;
+  }
+  return true; // Fail closed on unrecognized IP syntax
+}
+
+async function resolveAndValidateUrl(rawUrl, { allowOrigins = new Set(), allowHostnames = new Set() } = {}) {
   let u;
   try {
     u = new URL(String(rawUrl ?? "").trim());
@@ -620,42 +736,252 @@ export async function assertSafePublicUrl(rawUrl, { allowHostnames = new Set() }
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new Error(`Unsupported URL protocol: ${u.protocol}`);
   }
+  const origin = u.origin.toLowerCase();
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (allowHostnames.has(host)) {
-    return u;
+  if (allowOrigins.has(origin) || allowHostnames.has(host)) {
+    return { url: u, isExplicitlyAllowed: true, pinnedRecords: null };
   }
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+  if (isLocalHostname(host)) {
     throw new Error(`Blocked local/internal hostname: ${host}`);
   }
-  if (net.isIP(host)) {
+  const ipVersion = net.isIP(host);
+  if (ipVersion) {
     if (isPrivateOrLocalIp(host)) {
       throw new Error(`Blocked private/loopback IP address: ${host}`);
     }
-    return u;
+    return { url: u, isExplicitlyAllowed: false, pinnedRecords: [{ address: host, family: ipVersion }] };
   }
   let records = [];
   try {
     records = await dns.lookup(host, { all: true, verbatim: true });
   } catch {
-    // Allow DNS error to surface cleanly during fetch instead of masking it
-    return u;
+    // Allow DNS error to surface cleanly during connection instead of masking it
+    return { url: u, isExplicitlyAllowed: false, pinnedRecords: null };
   }
   for (const rec of records) {
     if (isPrivateOrLocalIp(rec.address)) {
       throw new Error(`Blocked DNS resolution to private/loopback address for host: ${host}`);
     }
   }
-  return u;
+  return { url: u, isExplicitlyAllowed: false, pinnedRecords: records.length > 0 ? records : null };
 }
 
-async function fetchWithSafeRedirects(rawUrl, { headers, timeoutMs, allowHostnames }) {
+export async function assertSafePublicUrl(rawUrl, { allowOrigins = new Set(), allowHostnames = new Set() } = {}) {
+  const { url } = await resolveAndValidateUrl(rawUrl, { allowOrigins, allowHostnames });
+  return url;
+}
+
+function nodeStreamToWebBody(stream, onCancel) {
+  return new ReadableStream({
+    start(controller) {
+      let closed = false;
+      const finish = () => {
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // Ignore
+          }
+        }
+      };
+      const fail = (err) => {
+        if (!closed) {
+          closed = true;
+          try {
+            controller.error(err);
+          } catch {
+            // Ignore
+          }
+        }
+      };
+      stream.on("data", (chunk) => {
+        if (closed) return;
+        try {
+          controller.enqueue(chunk);
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            stream.pause();
+          }
+        } catch {
+          closed = true;
+          onCancel?.();
+        }
+      });
+      stream.on("end", finish);
+      stream.on("close", finish);
+      stream.on("error", fail);
+    },
+    pull() {
+      stream.resume();
+    },
+    cancel() {
+      onCancel?.();
+    },
+  });
+}
+
+function stripCrossOriginHeaders(headers, customHeaderKeys = new Set()) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    const lower = k.toLowerCase();
+    if (SENSITIVE_REDIRECT_HEADERS.has(lower) || customHeaderKeys.has(lower)) {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function performPinnedRequest(parsedUrl, { headers, timeoutMs, pinnedRecords, isExplicitlyAllowed }) {
+  const isHttps = parsedUrl.protocol === "https:";
+  const transport = isHttps ? https : http;
+  const host = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+  const reqHeaders = { ...(headers || {}) };
+  if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === "accept-encoding")) {
+    reqHeaders["Accept-Encoding"] = "gzip, deflate, br";
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const signal = AbortSignal.timeout(timeoutMs);
+    const req = transport.request(
+      {
+        protocol: parsedUrl.protocol,
+        hostname: host,
+        port: parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80,
+        path: `${parsedUrl.pathname || "/"}${parsedUrl.search || ""}`,
+        method: "GET",
+        headers: reqHeaders,
+        signal,
+        ...(isHttps && !net.isIP(host) ? { servername: host } : {}),
+        lookup: (hostname, opts, cb) => {
+          const callback = typeof opts === "function" ? opts : cb;
+          const options = typeof opts === "function" ? {} : opts || {};
+          if (pinnedRecords && pinnedRecords.length > 0) {
+            if (options.all) {
+              callback(null, pinnedRecords.map((r) => ({ address: r.address, family: r.family })));
+            } else {
+              callback(null, pinnedRecords[0].address, pinnedRecords[0].family);
+            }
+            return;
+          }
+          dns.lookup(hostname, { all: true, verbatim: true }).then(
+            (recs) => {
+              if (!isExplicitlyAllowed) {
+                for (const rec of recs) {
+                  if (isPrivateOrLocalIp(rec.address)) {
+                    callback(new Error(`Blocked DNS resolution to private/loopback address for host: ${hostname}`));
+                    return;
+                  }
+                }
+              }
+              if (options.all) {
+                callback(null, recs);
+              } else if (recs[0]) {
+                callback(null, recs[0].address, recs[0].family);
+              } else {
+                callback(new Error(`DNS resolution returned no records for host: ${hostname}`));
+              }
+            },
+            (err) => callback(err),
+          );
+        },
+      },
+      (rawRes) => {
+        if (settled) {
+          rawRes.destroy();
+          return;
+        }
+        settled = true;
+        const status = rawRes.statusCode || 0;
+        const statusText = rawRes.statusMessage || "";
+        const enc = String(rawRes.headers["content-encoding"] || "")
+          .split(",")[0]
+          .trim()
+          .toLowerCase();
+
+        let bodyStream = rawRes;
+        let decompressor = null;
+        if (status >= 200 && status !== 204 && status !== 304 && (enc === "gzip" || enc === "x-gzip" || enc === "deflate" || enc === "br")) {
+          decompressor =
+            enc === "br"
+              ? zlib.createBrotliDecompress()
+              : enc === "deflate"
+                ? zlib.createInflate()
+                : zlib.createGunzip();
+          rawRes.on("error", (err) => decompressor.destroy(err));
+          rawRes.pipe(decompressor);
+          bodyStream = decompressor;
+        }
+
+        const cancelAll = () => {
+          try {
+            decompressor?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            rawRes.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            req.destroy();
+          } catch {
+            // Ignore
+          }
+        };
+
+        const headerAccessor = {
+          get(name) {
+            const val = rawRes.headers[String(name ?? "").toLowerCase()];
+            if (val === undefined) return null;
+            return Array.isArray(val) ? val.join(", ") : String(val);
+          },
+        };
+
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          statusText,
+          url: parsedUrl.href,
+          headers: headerAccessor,
+          body: nodeStreamToWebBody(bodyStream, cancelAll),
+        });
+      },
+    );
+
+    req.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    req.end();
+  });
+}
+
+async function fetchWithSafeRedirects(
+  rawUrl,
+  { headers, timeoutMs, allowOrigins = new Set(), allowHostnames = new Set(), customHeaderKeys = new Set() },
+) {
   let currentUrl = String(rawUrl);
+  let currentHeaders = { ...(headers || {}) };
+  const initialOrigin = getCanonicalOrigin(currentUrl);
+
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const parsed = await assertSafePublicUrl(currentUrl, { allowHostnames });
-    const res = await fetch(parsed.href, {
-      headers,
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+    const { url: parsed, isExplicitlyAllowed, pinnedRecords } = await resolveAndValidateUrl(currentUrl, {
+      allowOrigins,
+      allowHostnames,
+    });
+    if (hop > 0 && parsed.origin.toLowerCase() !== initialOrigin) {
+      currentHeaders = stripCrossOriginHeaders(currentHeaders, customHeaderKeys);
+    }
+    const res = await performPinnedRequest(parsed, {
+      headers: currentHeaders,
+      timeoutMs,
+      pinnedRecords,
+      isExplicitlyAllowed,
     });
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
@@ -663,7 +989,11 @@ async function fetchWithSafeRedirects(rawUrl, { headers, timeoutMs, allowHostnam
       if (!location) {
         throw new Error(`HTTP ${res.status} redirect without Location header`);
       }
-      currentUrl = new URL(location, parsed.href).href;
+      const nextUrl = new URL(location, parsed.href);
+      if (nextUrl.origin.toLowerCase() !== parsed.origin.toLowerCase()) {
+        currentHeaders = stripCrossOriginHeaders(currentHeaders, customHeaderKeys);
+      }
+      currentUrl = nextUrl.href;
       continue;
     }
     return { res, finalUrl: parsed.href };
@@ -671,9 +1001,20 @@ async function fetchWithSafeRedirects(rawUrl, { headers, timeoutMs, allowHostnam
   throw new Error(`Too many redirects (>${MAX_REDIRECTS})`);
 }
 
-function buildFeedHeaders(feed, targetUrl, runtimeEnv = process.env) {
+function getCustomHeaderKeys(feed) {
+  const keys = new Set();
+  if (feed?.headers && typeof feed.headers === "object") {
+    for (const k of Object.keys(feed.headers)) {
+      const clean = String(k).trim().toLowerCase();
+      if (clean) keys.add(clean);
+    }
+  }
+  return keys;
+}
+
+function buildFeedHeaders(feed, targetUrl, runtimeEnv = process.env, { includeCustomHeaders = true } = {}) {
   const resolvedHeaders = {};
-  if (feed.headers && typeof feed.headers === "object") {
+  if (includeCustomHeaders && feed?.headers && typeof feed.headers === "object") {
     for (const [k, v] of Object.entries(feed.headers)) {
       const key = String(k).trim();
       if (!key) continue;
@@ -681,7 +1022,7 @@ function buildFeedHeaders(feed, targetUrl, runtimeEnv = process.env) {
     }
   }
   const hasUa = Object.keys(resolvedHeaders).some((k) => k.toLowerCase() === "user-agent");
-  const customUa = resolveEnvPlaceholders(String(feed.userAgent ?? "").trim(), runtimeEnv);
+  const customUa = includeCustomHeaders ? resolveEnvPlaceholders(String(feed?.userAgent ?? "").trim(), runtimeEnv) : "";
   let targetHost = "";
   try {
     targetHost = new URL(targetUrl).hostname;
@@ -801,11 +1142,17 @@ export class RssManager {
       for (const candidateUrl of [item.url, item.externalUrl]) {
         const clean = String(candidateUrl ?? "").trim();
         if (!clean) continue;
-        this.knownItems.set(clean, {
-          feedId: feed.id,
-          categoryId: feed.categoryId || null,
-          seenAt: now,
-        });
+        let normalized = clean;
+        try {
+          normalized = new URL(clean).href;
+        } catch {
+          // Keep raw string
+        }
+        const existing = this.knownItems.get(normalized);
+        const feedIds = existing ? existing.feedIds : new Set();
+        feedIds.add(feed.id);
+        if (existing) this.knownItems.delete(normalized);
+        this.knownItems.set(normalized, { feedIds, seenAt: now });
       }
     }
     while (this.knownItems.size > MAX_KNOWN_ITEMS) {
@@ -815,9 +1162,26 @@ export class RssManager {
     }
   }
 
+  #pruneCache(now = Date.now()) {
+    for (const [key, entry] of this.cache.entries()) {
+      if (!entry || entry.expiresAt <= now) {
+        this.cache.delete(key);
+      }
+    }
+    while (this.cache.size > MAX_FEED_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (!oldestKey) break;
+      this.cache.delete(oldestKey);
+    }
+  }
+
   async fetchSingleFeed(feed, { forceRefresh = false, summaryMaxChars = 360 } = {}) {
     const now = Date.now();
-    const ttlSec = Math.min(Math.max(Number(feed.cacheTtlSec ?? DEFAULT_CACHE_TTL_SEC), 0), 86_400);
+    const rawTtl =
+      feed.cacheTtlSec === undefined || feed.cacheTtlSec === null || feed.cacheTtlSec === ""
+        ? DEFAULT_CACHE_TTL_SEC
+        : Number(feed.cacheTtlSec);
+    const ttlSec = Number.isFinite(rawTtl) ? Math.min(Math.max(rawTtl, 0), 86_400) : DEFAULT_CACHE_TTL_SEC;
     const cached = this.cache.get(feed.id);
     if (!forceRefresh && ttlSec > 0 && cached && cached.expiresAt > now) {
       const retrimmed =
@@ -854,14 +1218,18 @@ export class RssManager {
     }
     attemptUrls.push({ url: resolvedUrl, isFallback: attemptUrls.length > 0 });
 
+    const customHeaderKeys = getCustomHeaderKeys(feed);
     let lastErr = null;
     for (const attempt of attemptUrls) {
       try {
-        const headers = buildFeedHeaders(feed, attempt.url, this.runtimeEnv);
-        const res = await fetch(attempt.url, {
+        const headers = buildFeedHeaders(feed, attempt.url, this.runtimeEnv, { includeCustomHeaders: true });
+        const initialOrigin = getCanonicalOrigin(attempt.url);
+        const allowOrigins = new Set(initialOrigin ? [initialOrigin] : []);
+        const { res, finalUrl } = await fetchWithSafeRedirects(attempt.url, {
           headers,
-          redirect: "follow",
-          signal: AbortSignal.timeout(timeoutMs),
+          timeoutMs,
+          allowOrigins,
+          customHeaderKeys,
         });
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
@@ -869,12 +1237,13 @@ export class RssManager {
         }
         const { text } = await readBoundedText(res, { maxBytes: MAX_FEED_BYTES, throwOnOverflow: false });
         const parsed = parseFeedDocument(text, {
-          baseUrl: res.url || attempt.url,
+          baseUrl: finalUrl || attempt.url,
           summaryMaxChars: Math.max(summaryMaxChars, 1_000),
         });
         const fetchedAt = new Date().toISOString();
         this.#rememberItems(feed, parsed.items);
         if (ttlSec > 0) {
+          this.cache.delete(feed.id);
           this.cache.set(feed.id, {
             format: parsed.format,
             title: parsed.title,
@@ -883,6 +1252,7 @@ export class RssManager {
             fetchedAt,
             expiresAt: Date.now() + ttlSec * 1000,
           });
+          this.#pruneCache();
         }
         const trimmedItems = parsed.items.map((item) => ({
           ...item,
@@ -1031,64 +1401,89 @@ export class RssManager {
     }
 
     const parsedTarget = new URL(cleanUrl);
+    const normalizedTargetUrl = parsedTarget.href;
+    const targetOrigin = parsedTarget.origin.toLowerCase();
     const targetHost = parsedTarget.hostname.toLowerCase().replace(/^\[|\]$/g, "");
 
-    // Allow hostnames explicitly configured in the active scoped feeds (supports local RSSHub & local tests)
-    const configuredHosts = new Set();
+    // Allow ONLY exact origins (protocol + host + port) explicitly configured in active scoped feeds
+    const configuredOrigins = new Set();
+    const configuredPublicHosts = new Set();
     const scopedFeedIds = new Set();
+    const feedOriginById = new Map();
     for (const f of scopedFeeds) {
       scopedFeedIds.add(f.id);
       try {
-        const fu = new URL(resolveEnvPlaceholders(String(f.url ?? "").trim(), this.runtimeEnv));
-        configuredHosts.add(fu.hostname.toLowerCase().replace(/^\[|\]$/g, ""));
+        const resolvedFeedUrl = resolveEnvPlaceholders(String(f.url ?? "").trim(), this.runtimeEnv);
+        const fu = new URL(resolvedFeedUrl);
+        if (fu.protocol !== "http:" && fu.protocol !== "https:") continue;
+        const fOrigin = fu.origin.toLowerCase();
+        const fHost = fu.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+        configuredOrigins.add(fOrigin);
+        feedOriginById.set(f.id, fOrigin);
+        if (!isLocalHostname(fHost) && !net.isIP(fHost)) {
+          configuredPublicHosts.add(fHost);
+        }
       } catch {
         // Ignore
       }
     }
 
-    // Scope check: URL must either come from a recently seen item in scopedFeeds OR share host with a scopedFeed
-    const known = this.knownItems.get(cleanUrl);
-    const matchesKnownInScope = Boolean(known && scopedFeedIds.has(known.feedId));
-    const matchesConfiguredHost =
-      configuredHosts.has(targetHost) ||
-      [...configuredHosts].some((h) => h && (targetHost.endsWith(`.${h}`) || h.endsWith(`.${targetHost}`)));
+    // Scope check: URL must come from a known item in scopedFeeds, or match an in-scope feed origin/subdomain
+    // while NOT already known to belong exclusively to another category's feed.
+    const known = this.knownItems.get(normalizedTargetUrl) || this.knownItems.get(cleanUrl);
+    const knownFeedIds = known?.feedIds || null;
+    const matchesKnownInScope = Boolean(knownFeedIds && [...knownFeedIds].some((id) => scopedFeedIds.has(id)));
+    const knownBelongsOnlyOutsideScope = Boolean(knownFeedIds && knownFeedIds.size > 0 && !matchesKnownInScope);
+    const matchesConfiguredScope =
+      configuredOrigins.has(targetOrigin) ||
+      (!isLocalHostname(targetHost) &&
+        !net.isIP(targetHost) &&
+        [...configuredPublicHosts].some((h) => h && (targetHost === h || targetHost.endsWith(`.${h}`))));
 
-    if (pinnedCategoryId !== undefined && !matchesKnownInScope && !matchesConfiguredHost) {
-      throw new Error(
-        `URL host "${targetHost}" is outside the active category RSS scope. Fetch items with rss_fetch_feeds first or use a URL from this category's feeds.`,
-      );
+    if (pinnedCategoryId !== undefined) {
+      if (knownBelongsOnlyOutsideScope) {
+        throw new Error(
+          `URL "${cleanUrl}" belongs to an RSS feed outside the active category scope and cannot be fetched from this category endpoint.`,
+        );
+      }
+      if (!matchesKnownInScope && !matchesConfiguredScope) {
+        throw new Error(
+          `URL origin "${targetOrigin}" is outside the active category RSS scope. Fetch items with rss_fetch_feeds first or use a URL from this category's feeds.`,
+        );
+      }
     }
 
-    // Verify public/safe destination (still allows explicitly configured feed hosts such as local RSSHub)
-    await assertSafePublicUrl(cleanUrl, { allowHostnames: configuredHosts });
+    // Verify public/safe destination (still allows explicitly configured feed origins such as local RSSHub on its exact port)
+    await assertSafePublicUrl(normalizedTargetUrl, { allowOrigins: configuredOrigins });
 
     const matchedFeed =
-      (known && scopedFeeds.find((f) => f.id === known.feedId)) ||
-      scopedFeeds.find((f) => {
-        try {
-          const fu = new URL(resolveEnvPlaceholders(String(f.url ?? "").trim(), this.runtimeEnv));
-          return fu.hostname.toLowerCase() === targetHost;
-        } catch {
-          return false;
-        }
-      }) ||
+      (knownFeedIds &&
+        scopedFeeds.find((f) => knownFeedIds.has(f.id) && feedOriginById.get(f.id) === targetOrigin)) ||
+      scopedFeeds.find((f) => feedOriginById.get(f.id) === targetOrigin) ||
+      (knownFeedIds && scopedFeeds.find((f) => knownFeedIds.has(f.id))) ||
       {};
+
+    // Only forward private feed custom headers when requesting the EXACT same origin as the feed URL
+    const matchedFeedOrigin = matchedFeed.id ? feedOriginById.get(matchedFeed.id) || "" : "";
+    const includeCustomHeaders = Boolean(matchedFeedOrigin && matchedFeedOrigin === targetOrigin);
+    const customHeaderKeys = includeCustomHeaders ? getCustomHeaderKeys(matchedFeed) : new Set();
 
     const charLimit = Math.min(Math.max(Number(maxChars) || 8_000, 500), 24_000);
     const timeoutMs = Math.min(Math.max(Number(matchedFeed.timeoutMs) || DEFAULT_FEED_TIMEOUT_MS, 1_000), 120_000);
 
     // Reddit post thread JSON enrichment (post body + top comments)
-    if (isRedditPostUrl(cleanUrl)) {
-      const jsonUrl = new URL(cleanUrl);
+    if (isRedditPostUrl(normalizedTargetUrl)) {
+      const jsonUrl = new URL(normalizedTargetUrl);
       jsonUrl.pathname = `${jsonUrl.pathname.replace(/\/+$/, "")}.json`;
       jsonUrl.searchParams.set("raw_json", "1");
       jsonUrl.searchParams.set("limit", String(Math.min(Math.max(Number(maxComments) || 15, 1), 40)));
       try {
-        const headers = buildFeedHeaders(matchedFeed, jsonUrl.href, this.runtimeEnv);
+        const headers = buildFeedHeaders(matchedFeed, jsonUrl.href, this.runtimeEnv, { includeCustomHeaders });
         const { res } = await fetchWithSafeRedirects(jsonUrl.href, {
           headers,
           timeoutMs,
-          allowHostnames: configuredHosts,
+          allowOrigins: configuredOrigins,
+          customHeaderKeys,
         });
         if (res.ok) {
           const { text } = await readBoundedText(res, { maxBytes: MAX_ITEM_DETAIL_BYTES, throwOnOverflow: false });
@@ -1104,12 +1499,13 @@ export class RssManager {
       }
     }
 
-    const headers = buildFeedHeaders(matchedFeed, cleanUrl, this.runtimeEnv);
+    const headers = buildFeedHeaders(matchedFeed, normalizedTargetUrl, this.runtimeEnv, { includeCustomHeaders });
     headers.Accept = "text/html, text/markdown, text/plain, application/json;q=0.8";
-    const { res, finalUrl } = await fetchWithSafeRedirects(cleanUrl, {
+    const { res, finalUrl } = await fetchWithSafeRedirects(normalizedTargetUrl, {
       headers,
       timeoutMs,
-      allowHostnames: configuredHosts,
+      allowOrigins: configuredOrigins,
+      customHeaderKeys,
     });
     if (!res.ok) {
       await res.body?.cancel?.().catch(() => {});

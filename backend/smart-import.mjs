@@ -20,6 +20,7 @@ import {
   parseOpmlXml,
   sanitizeToolName,
 } from "../shared/models.mjs";
+import { readBoundedText } from "./http-utils.mjs";
 
 const MAX_FETCH_CHARS = 200_000;
 const MAX_FETCH_BYTES = 512 * 1024;
@@ -47,33 +48,11 @@ function isPlaceholderValue(val) {
 async function readBoundedResponseText(res, maxBytes = MAX_FETCH_BYTES) {
   const ct = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
   if (ct && BINARY_CONTENT_TYPE_RE.test(ct)) {
+    await res.body?.cancel?.().catch(() => {});
     throw new Error(`Unsupported binary document content-type: ${ct}`);
   }
-  if (!res.body || typeof res.body.getReader !== "function") {
-    return (await res.text()).slice(0, MAX_FETCH_CHARS);
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let totalBytes = 0;
-  try {
-    while (totalBytes < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      const remaining = maxBytes - totalBytes;
-      if (value.byteLength > remaining) {
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
-        totalBytes = maxBytes;
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-      totalBytes += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, totalBytes).toString("utf8").slice(0, MAX_FETCH_CHARS);
+  const { text } = await readBoundedText(res, { maxBytes, throwOnOverflow: false });
+  return text.slice(0, MAX_FETCH_CHARS);
 }
 
 function splitShellCommandLine(raw) {

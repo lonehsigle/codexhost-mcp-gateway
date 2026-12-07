@@ -4,7 +4,7 @@
  */
 
 import { createTranslator } from "../shared/i18n.mjs";
-import { buildGatewayBaseUrl, CATEGORY_COLORS, formatKeyValueLines } from "../shared/models.mjs";
+import { buildGatewayBaseUrl, CATEGORY_COLORS, formatKeyValueLines, isSafeOAuthUrl } from "../shared/models.mjs";
 import { buildSampleArgsFromSchema, copyToClipboard, el, svgIcon } from "./dom.mjs";
 import { renderModal } from "./modals.mjs";
 import { renderCatalogTab } from "./tabs/catalog.mjs";
@@ -898,6 +898,13 @@ export async function mount(root, api) {
           scope: modal.scope || "",
           callbackPort: modal.callbackPort || 0,
         });
+        if (!isSafeOAuthUrl(res.authorizeUrl)) {
+          modal.error = "Blocked unsafe OAuth authorizeUrl protocol";
+          modal.step = "manual-client";
+          modal.busy = false;
+          render();
+          return;
+        }
         modal.sessionId = res.sessionId;
         modal.authorizeUrl = res.authorizeUrl;
         modal.redirectUri = res.redirectUri;
@@ -907,7 +914,9 @@ export async function mount(root, api) {
 
         // Try opening browser window immediately (users also have a direct anchor button fallback)
         try {
-          window.open(res.authorizeUrl, "_blank", "noopener,noreferrer");
+          if (isSafeOAuthUrl(res.authorizeUrl)) {
+            window.open(res.authorizeUrl, "_blank", "noopener,noreferrer");
+          }
         } catch {
           // Handled via clickable button in modal
         }
@@ -1324,13 +1333,14 @@ export async function mount(root, api) {
       state.modal = {
         type: "tool",
         error: null,
+        defaultDescription: tool.description || "",
         draft: {
           toolId: tool.toolId,
           originalName: tool.originalName,
           exposedName: tool.exposedName,
           enabled: ov.enabled !== false,
           alias: ov.alias || "",
-          description: ov.description || tool.description || "",
+          description: ov.description || "",
           categoryId: ov.categoryId !== undefined ? ov.categoryId || "" : "__inherit__",
         },
       };
@@ -1341,7 +1351,13 @@ export async function mount(root, api) {
       const modal = state.modal;
       if (!modal) return;
       try {
-        const res = await invoke("tools/override", modal.draft);
+        const draftDesc = String(modal.draft.description ?? "").trim();
+        const defaultDesc = String(modal.defaultDescription ?? "").trim();
+        const payload = {
+          ...modal.draft,
+          description: draftDesc && draftDesc === defaultDesc ? "" : draftDesc,
+        };
+        const res = await invoke("tools/override", payload);
         applyOverview(res.overview);
         state.modal = null;
         toast(t("toast.saved"));

@@ -1,5 +1,23 @@
 # 更新日志
 
+## 0.6.1 - 2026-12-07
+
+- **RSS 引擎 SSRF 防护、私有认证头隔离与分类作用域深度加固**：
+  - 将 `isPrivateOrLocalIp` 升级为完整 128 位 IPv6 展开校验，拦截 WHATWG URL 自动十六进制规范化后的 IPv4-mapped IPv6（如 `[::ffff:7f00:1]`、`[::ffff:a9fe:a9fe]`）、IPv4-translated、NAT64（`64:ff9b::/96`）、6to4、Teredo、ULA 与链路本地地址；新增 DNS 校验结果固定连接（`performPinnedRequest`）阻断 DNS rebinding TOCTOU 窗口，并原生支持 `gzip`/`deflate`/`br` 有界解压。
+  - 为 `fetchSingleFeed` 补全安全重定向校验（`fetchWithSafeRedirects`），阻断公网 RSS 源 30x 跳转至内网/本机服务，且发生跨源重定向时自动剥离 `Authorization`、`Cookie`、`Proxy-Authorization` 及订阅源自定义请求头。
+  - 严格按完整 `origin`（含协议与端口）管理本地源白名单与私有 `feed.headers` 附带条件：调用 `rss_fetch_item` 访问第三方外链时不再泄露私有订阅源认证头，亦不可借本地 RSSHub 主机扫描本机其他端口；`knownItems` 升级为 `Set<feedId>` 多归属索引并移除反向父域匹配，彻底封堵同主机跨分类绕过 `/mcp/c/<slug>` 隔离的风险，同时为内存缓存增加容量与过期驱逐、修正非数字 `cacheTtlSec` 的 `NaN` 边界。
+- **OAuth 2.1 协议安全与回调状态机加固**：
+  - 在 `discoverOAuthMetadata`、刷新路径与前端打开浏览器前严格校验 OAuth 端点协议（仅放行 `https:` 或回环 `http://127.0.0.1` / `localhost` / `[::1]`），拦截恶意上游注入 `javascript:` 或本地 URI Scheme。
+  - OAuth 本地回调处理器增加 `exchanging` 原子状态锁防并发重入，收到错误 `state` 或缺少 `code` 的探测/预取请求时仅返回 400 而不再摧毁等待中的合法登录会话；修复 `getValidAccessToken` 在 `forceRefresh: true` 或令牌已过期且刷新失败时仍返回旧失效令牌的问题。
+- **上游 MCP 并发稳定、Legacy SSE 完整实现与协议合规**：
+  - 区分 JSON-RPC 业务错误（`UpstreamRpcError`）与传输故障，单个并发工具调用返回参数/业务错误不再误杀同连接 `stdio` 子进程与并发请求；为 `HttpMcpConnection.ensureReady` 补充 `initPromise` 初始化并发合并锁。
+  - 完整实现 Legacy MCP `sse` 传输客户端（`GET /sse` 发现 `event: endpoint` + 持续事件流收包 + 405 自动回退 + 混合同步响应兼容），并为 Streamable HTTP 的 `text/event-stream` 响应改为流式逐块解析，收到匹配 `id` 的 JSON-RPC 响应即取消流提前返回。
+  - 按 JSON-RPC 2.0 规范区分无 `id` 通知（所有方法统一返回 HTTP 202 空体）与显式 `id: null` 请求；修复 `/mcp/c/uncategorized` 在 `initialize` 时返回误导性未知分类提示的问题。
+- **数据安全、配置脱敏与前端交互修复**：
+  - 修复 `patchCodexToml` 漏匹配 TOML 数组表头（`[[projects]]` 等）导致误删后续配置的问题；AI 客户端配置同步（含 Bearer Token）与备份恢复统一保留/收紧为 `0o600` 文件权限。
+  - 补全 `redactExportBundle` 对 `upstreams[].args`（CLI 凭据参数、Header 参数、数据库连接串）与各资源 URL 内联密码/敏感查询参数的 `<REDACTED>` 脱敏；在 `saveToolOverride` 入口拦截原型污染键与非法前缀；`importBundle({ replace: true })` 同步清理被替换上游残留的孤儿 OAuth 令牌。
+  - 修复 AI 客户端同步页修改「写入后的 MCP 名称」后点击「一键写入」被陈旧闭包忽略的问题；修复工具配置弹窗误将 RSS 动态默认描述固化为永久 override 的问题；串行化 `GatewayStore.appendLog` 落盘写入，在会话解析 Prompt 中补齐 `feeds` Schema，并统一复用 `http-utils.mjs` 有界流读取器。
+
 ## 0.6.0 - 2026-12-07
 
 - **模式 A 零依赖 RSS / Atom / JSON Feed / Reddit 聚合能力**：

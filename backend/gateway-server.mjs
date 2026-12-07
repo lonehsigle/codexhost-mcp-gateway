@@ -465,10 +465,12 @@ export class LocalMcpGatewayServer {
   }
 
   async #handleRpcMessage(msg, categorySlug) {
-    if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
-      return jsonRpcError(msg?.id ?? null, -32600, "Invalid Request");
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof msg.method !== "string") {
+      const reqId = msg && typeof msg === "object" && Object.hasOwn(msg, "id") && msg.id !== undefined ? msg.id : null;
+      return jsonRpcError(reqId, -32600, "Invalid Request");
     }
-    const isNotification = msg.id === undefined || msg.id === null;
+    // JSON-RPC 2.0: a notification omits `id` (explicit `id: null` is a valid request, not a notification)
+    const isNotification = !Object.hasOwn(msg, "id") || msg.id === undefined;
     const id = msg.id;
     const method = msg.method;
     const params = msg.params && typeof msg.params === "object" ? msg.params : {};
@@ -482,14 +484,19 @@ export class LocalMcpGatewayServer {
     }
 
     if (method === "initialize") {
+      if (isNotification) return null;
       const state = this.getState();
-      const cat = categorySlug
-        ? state.categories.find((c) => c.slug === categorySlug && c.enabled !== false)
-        : null;
+      const isUncategorized = categorySlug === "uncategorized";
+      const cat =
+        categorySlug && !isUncategorized
+          ? state.categories.find((c) => c.slug === categorySlug && c.enabled !== false)
+          : null;
       const instructions = categorySlug
-        ? cat
-          ? `Category direct MCP endpoint for "${cat.name}" (${cat.slug}). Call tools directly.`
-          : `Unknown or disabled category "${categorySlug}".`
+        ? isUncategorized
+          ? 'Category direct MCP endpoint for uncategorized tools ("uncategorized"). Call tools directly.'
+          : cat
+            ? `Category direct MCP endpoint for "${cat.name}" (${cat.slug}). Call tools directly.`
+            : `Unknown or disabled category "${categorySlug}".`
         : state.gateway.rootMode === "progressive"
           ? "Local MCP Unified Gateway in progressive discovery mode. Use hub_list_categories or hub_search_tools to find tools, hub_describe_tool to inspect parameters, and hub_call_tool to execute."
           : "Local MCP Unified Gateway in direct mode. Call aggregated tools directly.";
@@ -507,6 +514,7 @@ export class LocalMcpGatewayServer {
     }
 
     if (method === "tools/list") {
+      if (isNotification) return null;
       return jsonRpcResult(id, { tools: this.#listExposedTools(categorySlug) });
     }
 
@@ -517,10 +525,10 @@ export class LocalMcpGatewayServer {
           ? params.arguments
           : {};
       if (!name) {
-        return jsonRpcError(id, -32602, "Missing tool name");
+        return isNotification ? null : jsonRpcError(id, -32602, "Missing tool name");
       }
       const result = await this.#invokeExposedTool(name, toolArgs, categorySlug);
-      return jsonRpcResult(id, result);
+      return isNotification ? null : jsonRpcResult(id, result);
     }
 
     return isNotification ? null : jsonRpcError(id, -32601, `Method not found: ${method}`);

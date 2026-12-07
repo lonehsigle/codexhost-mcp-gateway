@@ -16,6 +16,7 @@ import {
   CATEGORY_COLORS,
   formatKeyValueLines,
   HTTP_METHODS,
+  isSafeOAuthUrl,
   parseArgsInput,
   parseCurlCommand,
   parseKeyValueLines,
@@ -1378,6 +1379,7 @@ export function renderModal({ state, t, actions }) {
         el("textarea", {
           className: "mg-textarea",
           value: draft.description,
+          placeholder: modal.defaultDescription || "",
           onInput: (e) => {
             draft.description = e.target.value;
           },
@@ -2039,7 +2041,7 @@ export function renderModal({ state, t, actions }) {
     );
     if (modal.error) body.append(el("div", { className: "mg-error-box" }, modal.error));
 
-    if (modal.step === "waiting" && modal.authorizeUrl) {
+    if (modal.step === "waiting" && modal.authorizeUrl && isSafeOAuthUrl(modal.authorizeUrl)) {
       body.append(
         el("div", { className: "mg-panel", style: { padding: "12px" } }, t("oauth.waiting")),
         el(

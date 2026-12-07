@@ -65,6 +65,31 @@ rl.on("line", (line) => {
   if (msg.method === "tools/call") {
     const name = msg.params?.name;
     const args = msg.params?.arguments || {};
+    if (name === "__rpc_error__") {
+      process.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32602, message: "Invalid params test" },
+        })}\n`,
+      );
+      return;
+    }
+    if (name === "__slow_pid__") {
+      const delayMs = Math.min(Math.max(Number(args.delayMs) || 60, 0), 2000);
+      setTimeout(() => {
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: `PID:${process.pid}` }],
+            },
+          })}\n`,
+        );
+      }, delayMs);
+      return;
+    }
     if (name === "echo_upper") {
       const out = String(args.text ?? "").toUpperCase();
       process.stdout.write(
