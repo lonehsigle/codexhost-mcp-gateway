@@ -56,7 +56,20 @@ export function renderSettingsTab({ state, t, actions }) {
         ),
       ),
     ),
-    status.error ? el("div", { className: "mg-error-box" }, status.error) : null,
+    status.error
+      ? el(
+          "div",
+          { className: "mg-error-box" },
+          status.errorCode === "EADDRINUSE" || /\bEADDRINUSE\b/i.test(String(status.error))
+            ? status.suggestedPort
+              ? t("settings.portConflictHint", {
+                  port: status.port || gw.port || 4399,
+                  suggestedPort: status.suggestedPort,
+                })
+              : t("settings.portConflictHintSimple", { port: status.port || gw.port || 4399 })
+            : status.error,
+        )
+      : null,
     el(
       "div",
       { className: "mg-grid-2" },

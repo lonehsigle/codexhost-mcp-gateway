@@ -2278,6 +2278,32 @@ export async function mount(root, api) {
       render();
     },
 
+    switchGatewayPort: async (nextPort) => {
+      const port = Number(nextPort);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+      try {
+        const res = await invoke("gateway/update", { port, enabled: true, restart: true });
+        applyOverview(res.overview);
+        state.gwDraft = null;
+        const bindErr = res.overview?.gateway?.status?.error;
+        if (bindErr) {
+          toast(bindErr, true);
+        } else {
+          toast(t("toast.switchedPort", { port }));
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    openGatewaySettingsTab: () => {
+      state.tab = "settings";
+      state.gwDraft = null;
+      state.storagePathDraft = state.overview?.storage?.customStorageDir || "";
+      render();
+    },
+
     rotateToken: async () => {
       try {
         const res = await invoke("gateway/update", { rotateToken: true });
@@ -2356,9 +2382,15 @@ export async function mount(root, api) {
     const endpointUrl = status.endpointUrl || buildGatewayBaseUrl(gw.host, gw.port);
 
     // Header
+    const isPortConflict =
+      Boolean(status.error) && (status.errorCode === "EADDRINUSE" || /\bEADDRINUSE\b/i.test(String(status.error)));
+    const activePort = status.port || gw.port || 4399;
+    const activeHost = status.host || gw.host || "127.0.0.1";
     const statusClass = status.error ? "is-error" : status.running ? "" : "is-stopped";
     const statusLabel = status.error
-      ? t("status.error")
+      ? isPortConflict
+        ? t("status.portConflict", { port: activePort })
+        : t("status.error")
       : status.running
         ? t("status.running")
         : t("status.stopped");
@@ -2379,8 +2411,17 @@ export async function mount(root, api) {
               "div",
               { className: "mg-brand-meta" },
               el(
-                "span",
-                { className: `mg-status-pill ${statusClass}` },
+                status.error ? "button" : "span",
+                {
+                  ...(status.error
+                    ? {
+                        type: "button",
+                        title: status.error,
+                        onClick: () => actions.openGatewaySettingsTab(),
+                      }
+                    : {}),
+                  className: `mg-status-pill ${statusClass} ${status.error ? "is-clickable" : ""}`.trim(),
+                },
                 el("span", { className: "mg-status-dot" }),
                 statusLabel,
               ),
@@ -2474,6 +2515,81 @@ export async function mount(root, api) {
         ),
       ),
     );
+
+    // Gateway Startup Error / Port Conflict Banner (visible across all tabs)
+    if (status.error) {
+      const suggestedPort =
+        isPortConflict && Number.isInteger(status.suggestedPort) && status.suggestedPort > 0
+          ? status.suggestedPort
+          : null;
+      children.push(
+        el(
+          "section",
+          { className: "mg-gateway-alert", role: "alert" },
+          el(
+            "div",
+            { className: "mg-gateway-alert-main" },
+            el("div", { className: "mg-gateway-alert-icon" }, svgIcon("alertTriangle", 16)),
+            el(
+              "div",
+              { className: "mg-gateway-alert-body" },
+              el(
+                "strong",
+                { className: "mg-gateway-alert-title" },
+                isPortConflict
+                  ? t("banner.portConflictTitle", { port: activePort })
+                  : t("banner.gatewayErrorTitle"),
+              ),
+              el(
+                "p",
+                { className: "mg-gateway-alert-desc" },
+                isPortConflict
+                  ? t("banner.portConflictDesc", { host: activeHost, port: activePort })
+                  : t("banner.gatewayErrorDesc"),
+              ),
+              el("code", { className: "mg-gateway-alert-code mg-mono" }, status.error),
+            ),
+          ),
+          el(
+            "div",
+            { className: "mg-gateway-alert-actions" },
+            suggestedPort
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm mg-btn-primary",
+                    onClick: () => actions.switchGatewayPort(suggestedPort),
+                  },
+                  t("action.switchToPort", { port: suggestedPort }),
+                )
+              : null,
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm",
+                onClick: () => actions.restartGateway(),
+              },
+              svgIcon("refresh", 12),
+              t("action.retryStart"),
+            ),
+            state.tab !== "settings"
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm",
+                    onClick: () => actions.openGatewaySettingsTab(),
+                  },
+                  svgIcon("sliders", 12),
+                  t("action.openGatewaySettings"),
+                )
+              : null,
+          ),
+        ),
+      );
+    }
 
     // Segmented Navigation
     const resourceCount = overview

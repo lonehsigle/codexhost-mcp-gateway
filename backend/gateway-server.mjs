@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 import http from "node:http";
+import net from "node:net";
 import { buildCatalogSnapshot, buildGatewayBaseUrl, formatHostForUrl } from "../shared/models.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
@@ -187,6 +188,45 @@ async function readRequestBody(req) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function probePortAvailable(host, port) {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.unref?.();
+    tester.once("error", () => {
+      try {
+        tester.close();
+      } catch {
+        // Ignore
+      }
+      resolve(null);
+    });
+    tester.listen(port, host, () => {
+      const addr = tester.address();
+      const freePort = typeof addr === "object" && addr ? addr.port : port;
+      tester.close(() => resolve(freePort));
+    });
+  });
+}
+
+async function findAvailablePort(host, preferredPort, maxOffset = 20) {
+  const base = Number.isInteger(preferredPort) && preferredPort >= 1 && preferredPort < 65535 ? preferredPort : 4399;
+  const upper = Math.min(65535, base + maxOffset);
+  for (let p = base + 1; p <= upper; p += 1) {
+    const ok = await probePortAvailable(host, p);
+    if (ok) return ok;
+  }
+  return await probePortAvailable(host, 0);
+}
+
+function extractListenErrorCode(err, message) {
+  const rawCode = err && typeof err === "object" && typeof err.code === "string" ? err.code.trim() : "";
+  if (rawCode) return rawCode;
+  if (/\bEADDRINUSE\b/i.test(message)) return "EADDRINUSE";
+  if (/\bEACCES\b/i.test(message)) return "EACCES";
+  if (/\bEADDRNOTAVAIL\b/i.test(message)) return "EADDRNOTAVAIL";
+  return null;
+}
+
 export class LocalMcpGatewayServer {
   constructor({ getState, executeCatalogTool, listScopedPrompts = null, getScopedPrompt = null, onCallLogged }) {
     this.getState = getState;
@@ -202,6 +242,8 @@ export class LocalMcpGatewayServer {
       port: 4399,
       endpointUrl: "http://127.0.0.1:4399/mcp",
       error: null,
+      errorCode: null,
+      suggestedPort: null,
       startedAt: null,
     };
   }
@@ -226,6 +268,8 @@ export class LocalMcpGatewayServer {
         port: gw.port,
         endpointUrl: buildGatewayBaseUrl(gw.host, gw.port),
         error: null,
+        errorCode: null,
+        suggestedPort: null,
         startedAt: null,
       };
       return this.getStatus();
@@ -268,6 +312,8 @@ export class LocalMcpGatewayServer {
         port: boundPort,
         endpointUrl: buildGatewayBaseUrl(gw.host, boundPort),
         error: null,
+        errorCode: null,
+        suggestedPort: null,
         startedAt: new Date().toISOString(),
       };
       return this.getStatus();
@@ -278,12 +324,17 @@ export class LocalMcpGatewayServer {
         // Ignore
       }
       this.server = null;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errorCode = extractListenErrorCode(err, errMsg);
+      const suggestedPort = errorCode === "EADDRINUSE" ? await findAvailablePort(gw.host, gw.port) : null;
       this.status = {
         running: false,
         host: gw.host,
         port: gw.port,
         endpointUrl: buildGatewayBaseUrl(gw.host, gw.port),
-        error: err instanceof Error ? err.message : String(err),
+        error: errMsg,
+        errorCode,
+        suggestedPort,
         startedAt: null,
       };
       return this.getStatus();

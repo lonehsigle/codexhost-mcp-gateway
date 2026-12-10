@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -3458,6 +3459,68 @@ test("v0.7.0 Skills Marketplace & MCP output: install, CRUD, file sandbox, local
     assert.equal(afterDelSrc.skillSources.some((s) => s.id === customSrc.id), false);
   } finally {
     await controller.dispose();
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.2 gateway port conflict diagnostics: EADDRINUSE errorCode, suggestedPort & recovery", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mgw-port-conflict-"));
+  const blocker = net.createServer();
+  let controller = null;
+  try {
+    await new Promise((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(0, "127.0.0.1", resolve);
+    });
+    const occupiedPort = blocker.address().port;
+
+    const fakeHome = path.join(tmpBase, "home");
+    await mkdir(fakeHome, { recursive: true });
+    controller = createGatewayController({
+      dataDir: path.join(tmpBase, "data"),
+      home: fakeHome,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    await controller.init();
+
+    // Switch gateway to the occupied port to trigger EADDRINUSE
+    const conflictRes = await controller.updateGatewayConfig({ port: occupiedPort, enabled: true, restart: true });
+    const st1 = conflictRes.overview.gateway.status;
+    assert.equal(st1.running, false);
+    assert.equal(st1.errorCode, "EADDRINUSE");
+    assert.match(String(st1.error || ""), /EADDRINUSE/i);
+    assert.ok(Number.isInteger(st1.suggestedPort) && st1.suggestedPort > 0 && st1.suggestedPort !== occupiedPort);
+
+    // One-click switch to suggested free port recovers immediately
+    const switchRes = await controller.updateGatewayConfig({
+      port: st1.suggestedPort,
+      enabled: true,
+      restart: true,
+    });
+    const st2 = switchRes.overview.gateway.status;
+    assert.equal(st2.running, true);
+    assert.equal(st2.port, st1.suggestedPort);
+    assert.equal(st2.error, null);
+    assert.equal(st2.errorCode, null);
+    assert.equal(st2.suggestedPort, null);
+
+    // Release blocker and retry original port
+    await new Promise((resolve) => blocker.close(resolve));
+    const retryRes = await controller.updateGatewayConfig({ port: occupiedPort, enabled: true, restart: true });
+    const st3 = retryRes.overview.gateway.status;
+    assert.equal(st3.running, true);
+    assert.equal(st3.port, occupiedPort);
+    assert.equal(st3.error, null);
+    assert.equal(st3.errorCode, null);
+  } finally {
+    if (controller) await controller.dispose();
+    await new Promise((resolve) => {
+      try {
+        blocker.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
     await rm(tmpBase, { recursive: true, force: true });
   }
 });
