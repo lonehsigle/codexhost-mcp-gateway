@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.7.1 - 2026-12-10
+
+- **插件市场静态安全扫描兼容修复**：调整 `backend/skills-hub.mjs` 内置「Security Audit Checklist」模板说明措辞，避免文档示例触发 CodexHost 扩展市场 `Function constructor` 静态正则误报，保障官方插件市场自动校验与上架同步。
+
 ## 0.7.0 - 2026-12-10
 
 - **Skills 多源聚合市场与统一托管引擎（零外部依赖）**：

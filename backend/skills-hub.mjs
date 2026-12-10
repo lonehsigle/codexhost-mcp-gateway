@@ -370,7 +370,7 @@ triggers: [security audit, vulnerability, 安全审计, 安全检查]
 
 Perform a structured security review across trust boundaries:
 
-1. **Input & Command Boundaries**: No \`shell: true\`, \`eval\`, \`new Function\`, or unparameterized SQL/template interpolation.
+1. **Input & Command Boundaries**: No \`shell: true\`, dynamic code evaluation (eval / Function constructors), or unparameterized SQL/template interpolation.
 2. **File System Boundaries**: Normalize paths with \`path.resolve\` and \`realpath\`, reject \`..\`, NUL bytes, and symlink escapes outside sandbox roots.
 3. **Network / SSRF Boundaries**: Validate schemes (\`http:\`/\`https:\`), resolve DNS and block loopback/private/link-local IPs, validate redirect targets too, enforce body byte caps and timeouts.
 4. **Auth & Secrets**: Constant-time token comparison, least-privilege scopes, automatic redaction of tokens/passwords in logs and exports.
