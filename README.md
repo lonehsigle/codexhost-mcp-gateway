@@ -81,4 +81,4 @@ node --test test/gateway.test.mjs
 
 ## License
 
-[MIT](LICENSE)
+[LGPL-3.0](LICENSE)
