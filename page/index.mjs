@@ -10,6 +10,7 @@ import { renderModal } from "./modals.mjs";
 import { renderCatalogTab } from "./tabs/catalog.mjs";
 import { renderPlaygroundTab } from "./tabs/playground.mjs";
 import { renderSettingsTab } from "./tabs/settings.mjs";
+import { renderSkillsTab } from "./tabs/skills.mjs";
 import { renderTargetsTab } from "./tabs/targets.mjs";
 
 export async function mount(root, api) {
@@ -30,6 +31,17 @@ export async function mount(root, api) {
     probingFeedIds: new Set(),
     feedProbeSamples: {},
     rssHubExpanded: false,
+    skillsHubExpanded: false,
+    skillsMarketQuery: "",
+    skillsMarketComposing: false,
+    skillsMarketSourceId: "all",
+    skillsMarketInstallCategoryId: "",
+    skillsMarketResult: null,
+    skillsMarketLoading: false,
+    skillsMarketTimer: null,
+    skillsMarketSeq: 0,
+    installingMarketIds: new Set(),
+    syncingSkillIds: new Set(),
     batchProbing: false,
     syncingTargetIds: new Set(),
     selectedTargetId: null,
@@ -95,6 +107,13 @@ export async function mount(root, api) {
     if (state.registrySearchTimer) {
       clearTimeout(state.registrySearchTimer);
       state.registrySearchTimer = null;
+    }
+  };
+
+  const stopSkillsMarketTimer = () => {
+    if (state.skillsMarketTimer) {
+      clearTimeout(state.skillsMarketTimer);
+      state.skillsMarketTimer = null;
     }
   };
 
@@ -1328,6 +1347,609 @@ export async function mount(root, api) {
       render();
     },
 
+    // ---------- Skills Aggregated Marketplace & Managed Skills ----------
+    openSkillsTab: () => {
+      state.tab = "skills";
+      if (
+        !state.skillsMarketInstallCategoryId &&
+        state.selectedCategory !== "all" &&
+        state.selectedCategory !== "uncategorized"
+      ) {
+        state.skillsMarketInstallCategoryId = state.selectedCategory;
+      }
+      render();
+      if (!state.skillsMarketResult && !state.skillsMarketLoading) {
+        void actions.searchSkillsMarket({ immediate: true });
+      }
+    },
+
+    searchSkillsMarket: ({ immediate = false, force = false } = {}) => {
+      stopSkillsMarketTimer();
+      const seq = ++state.skillsMarketSeq;
+      const run = async () => {
+        state.skillsMarketLoading = true;
+        render();
+        try {
+          const res = await invoke("skills/market-search", {
+            query: state.skillsMarketQuery || "",
+            sourceId: state.skillsMarketSourceId || "all",
+            locale: state.locale,
+            includeRemote: true,
+            force: Boolean(force),
+          });
+          if (seq !== state.skillsMarketSeq) return;
+          state.skillsMarketResult = {
+            query: res.query || "",
+            smartMatch: res.smartMatch || null,
+            total: res.total || 0,
+            items: Array.isArray(res.items) ? res.items : [],
+            sources: Array.isArray(res.sources) ? res.sources : [],
+          };
+        } catch (err) {
+          if (seq !== state.skillsMarketSeq) return;
+          toast(err instanceof Error ? err.message : String(err), true);
+        } finally {
+          if (seq === state.skillsMarketSeq) {
+            state.skillsMarketLoading = false;
+            render();
+          }
+        }
+      };
+      if (immediate) {
+        void run();
+      } else {
+        state.skillsMarketTimer = setTimeout(() => {
+          state.skillsMarketTimer = null;
+          void run();
+        }, 300);
+      }
+    },
+
+    openSkillPreviewModal: async ({ item = null, rawInput = "" } = {}) => {
+      const defaultCat =
+        state.skillsMarketInstallCategoryId ||
+        (state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+          ? state.selectedCategory
+          : "");
+      const modal = {
+        type: "skill-preview",
+        item,
+        rawInput,
+        categoryId: defaultCat,
+        loading: true,
+        busy: false,
+        error: null,
+        preview: null,
+      };
+      state.modal = modal;
+      render();
+      try {
+        const res = await invoke("skills/market-preview", { item, rawInput });
+        if (state.modal !== modal) return;
+        modal.preview = res.preview || null;
+      } catch (err) {
+        if (state.modal !== modal) return;
+        modal.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (state.modal === modal) {
+          modal.loading = false;
+          render();
+        }
+      }
+    },
+
+    confirmInstallFromPreview: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-preview" || modal.busy) return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/market-install", {
+          item: modal.item || undefined,
+          rawInput: modal.rawInput || undefined,
+          categoryId: modal.categoryId || null,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(
+          t("skills.toastInstalled", {
+            name: res.skill?.name || modal.preview?.name || "",
+            files: res.skill?.fileCount || 0,
+          }),
+        );
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.busy = false;
+          modal.error = err instanceof Error ? err.message : String(err);
+        }
+      }
+      render();
+    },
+
+    installMarketSkill: async ({ item = null, rawInput = "", categoryId, marketKey = "" } = {}) => {
+      const key = marketKey || item?.marketId || rawInput || "skill";
+      if (state.installingMarketIds.has(key)) return;
+      state.installingMarketIds.add(key);
+      render();
+      try {
+        const effectiveCat =
+          categoryId !== undefined
+            ? categoryId || null
+            : state.skillsMarketInstallCategoryId ||
+              (state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+                ? state.selectedCategory
+                : null);
+        const res = await invoke("skills/market-install", {
+          item: item || undefined,
+          rawInput: rawInput || undefined,
+          categoryId: effectiveCat,
+        });
+        applyOverview(res.overview);
+        toast(
+          t("skills.toastInstalled", {
+            name: res.skill?.name || item?.name || "",
+            files: res.skill?.fileCount || 0,
+          }),
+        );
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.installingMarketIds.delete(key);
+        render();
+      }
+    },
+
+    openSkillEditModal: async (skill = null) => {
+      const defaultCat =
+        state.skillsMarketInstallCategoryId ||
+        (state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+          ? state.selectedCategory
+          : null);
+      const modal = {
+        type: "skill-edit",
+        loading: Boolean(skill?.id),
+        busy: false,
+        error: null,
+        draft: {
+          id: skill?.id || "",
+          name: skill?.name || "",
+          slug: skill?.slug || "",
+          slugTouched: Boolean(skill?.slug),
+          categoryId: skill ? skill.categoryId || null : defaultCat,
+          description: skill?.description || "",
+          tagsText: Array.isArray(skill?.tags) ? skill.tags.join(", ") : "",
+          triggersText: Array.isArray(skill?.triggers) ? skill.triggers.join(", ") : "",
+          version: skill?.version || "1.0.0",
+          author: skill?.author || "",
+          content: "",
+          enabled: skill?.enabled !== false,
+        },
+      };
+      state.modal = modal;
+      render();
+      if (skill?.id) {
+        try {
+          const res = await invoke("skills/detail", { id: skill.id });
+          if (state.modal !== modal) return;
+          modal.draft.content = res.content || "";
+        } catch (err) {
+          if (state.modal !== modal) return;
+          modal.error = err instanceof Error ? err.message : String(err);
+        } finally {
+          if (state.modal === modal) {
+            modal.loading = false;
+            render();
+          }
+        }
+      }
+    },
+
+    submitSkillEditModal: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-edit" || modal.busy) return;
+      const d = modal.draft;
+      if (!d.name.trim()) {
+        modal.error = t("error.requiredFields");
+        render();
+        return;
+      }
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/save", {
+          id: d.id || undefined,
+          name: d.name.trim(),
+          slug: d.slug.trim(),
+          categoryId: d.categoryId || null,
+          description: d.description.trim(),
+          tags: d.tagsText,
+          triggers: d.triggersText,
+          version: d.version.trim(),
+          author: d.author.trim(),
+          content: d.content,
+          enabled: d.enabled !== false,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(t("toast.saved"));
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.busy = false;
+          modal.error = err instanceof Error ? err.message : String(err);
+        }
+      }
+      render();
+    },
+
+    openSkillDrawer: async (skill) => {
+      if (!skill?.id) return;
+      const modal = {
+        type: "skill-drawer",
+        skillId: skill.id,
+        skill,
+        promptName: "",
+        activeTab: "doc",
+        loading: true,
+        savingDoc: false,
+        loadingFile: false,
+        savingFile: false,
+        error: null,
+        docDraft: "",
+        files: [],
+        selectedFilePath: "",
+        filePathDraft: "",
+        fileContentDraft: "",
+      };
+      state.modal = modal;
+      render();
+      try {
+        const res = await invoke("skills/detail", { id: skill.id });
+        if (state.modal !== modal) return;
+        modal.skill = res.skill || skill;
+        modal.promptName = res.promptName || "";
+        modal.docDraft = res.content || "";
+        modal.files = Array.isArray(res.files) ? res.files : [];
+      } catch (err) {
+        if (state.modal !== modal) return;
+        modal.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (state.modal === modal) {
+          modal.loading = false;
+          render();
+        }
+      }
+    },
+
+    saveSkillDrawerDoc: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-drawer" || modal.savingDoc) return;
+      const skill = (state.overview?.skills || []).find((s) => s.id === modal.skillId) || modal.skill;
+      if (!skill) return;
+      modal.savingDoc = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/save", {
+          id: skill.id,
+          name: skill.name,
+          slug: skill.slug,
+          categoryId: skill.categoryId || null,
+          description: skill.description || "",
+          tags: skill.tags || [],
+          triggers: skill.triggers || [],
+          version: skill.version || "",
+          author: skill.author || "",
+          content: modal.docDraft || "",
+          enabled: skill.enabled !== false,
+        });
+        applyOverview(res.overview);
+        modal.skill = res.skill || skill;
+        toast(t("toast.saved"));
+      } catch (err) {
+        modal.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (state.modal === modal) {
+          modal.savingDoc = false;
+          render();
+        }
+      }
+    },
+
+    selectSkillDrawerFile: async (relPath) => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-drawer") return;
+      modal.selectedFilePath = relPath;
+      modal.filePathDraft = relPath;
+      modal.loadingFile = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/read-file", { id: modal.skillId, path: relPath });
+        if (state.modal !== modal) return;
+        modal.fileContentDraft = res.content || "";
+      } catch (err) {
+        if (state.modal !== modal) return;
+        modal.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (state.modal === modal) {
+          modal.loadingFile = false;
+          render();
+        }
+      }
+    },
+
+    saveSkillDrawerFile: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-drawer" || modal.savingFile) return;
+      const relPath = String(modal.filePathDraft || "").trim();
+      if (!relPath) {
+        modal.error = t("error.requiredFields");
+        render();
+        return;
+      }
+      modal.savingFile = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/save-file", {
+          id: modal.skillId,
+          path: relPath,
+          content: modal.fileContentDraft || "",
+        });
+        applyOverview(res.overview);
+        if (state.modal === modal) {
+          modal.files = Array.isArray(res.files) ? res.files : [];
+          modal.selectedFilePath = relPath;
+        }
+        toast(t("skills.toastFileSaved", { path: relPath }));
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (state.modal === modal) {
+          modal.savingFile = false;
+          render();
+        }
+      }
+    },
+
+    deleteSkillDrawerFile: async (relPath) => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-drawer" || !relPath) return;
+      modal.error = null;
+      try {
+        const res = await invoke("skills/delete-file", { id: modal.skillId, path: relPath });
+        applyOverview(res.overview);
+        if (state.modal === modal) {
+          modal.files = Array.isArray(res.files) ? res.files : [];
+          if (modal.selectedFilePath === relPath) {
+            modal.selectedFilePath = "";
+            modal.filePathDraft = "";
+            modal.fileContentDraft = "";
+          }
+        }
+        toast(t("skills.toastFileDeleted", { path: relPath }));
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.error = err instanceof Error ? err.message : String(err);
+        }
+      }
+      render();
+    },
+
+    toggleSkill: async (id) => {
+      try {
+        const res = await invoke("skills/toggle", { id });
+        applyOverview(res.overview);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    confirmDeleteSkill: (skill) => {
+      state.modal = {
+        type: "confirm",
+        title: t("action.delete"),
+        message: t("catalog.confirmDeleteSkill", { name: skill.name }),
+        onConfirm: async () => {
+          try {
+            const res = await invoke("skills/delete", { id: skill.id });
+            applyOverview(res.overview);
+            toast(t("toast.deleted"));
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), true);
+          }
+          render();
+        },
+      };
+      render();
+    },
+
+    syncSkill: async (id) => {
+      if (state.syncingSkillIds.has(id)) return;
+      state.syncingSkillIds.add(id);
+      render();
+      try {
+        const res = await invoke("skills/sync", { id });
+        applyOverview(res.overview);
+        toast(t("skills.toastSynced", { name: res.skill?.name || "" }));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.syncingSkillIds.delete(id);
+        render();
+      }
+    },
+
+    openSkillLocalScanModal: () => {
+      const scan = state.overview?.localSkillScan || { candidates: [] };
+      const candidates = Array.isArray(scan.candidates) ? scan.candidates : [];
+      const defaultCat =
+        state.skillsMarketInstallCategoryId ||
+        (state.selectedCategory !== "all" && state.selectedCategory !== "uncategorized"
+          ? state.selectedCategory
+          : "");
+      state.modal = {
+        type: "skill-local-scan",
+        scan,
+        selected: new Set(candidates.filter((c) => !c.alreadyInGateway).map((c) => c.candidateKey)),
+        categoryId: defaultCat,
+        busy: false,
+        error: null,
+      };
+      render();
+    },
+
+    refreshLocalSkillsScan: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-local-scan" || modal.busy) return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/scan-local");
+        if (state.overview && res.scan) {
+          state.overview.localSkillScan = res.scan;
+        }
+        if (state.modal === modal && res.scan) {
+          modal.scan = res.scan;
+          modal.selected = new Set(
+            (res.scan.candidates || []).filter((c) => !c.alreadyInGateway).map((c) => c.candidateKey),
+          );
+        }
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (state.modal === modal) {
+          modal.busy = false;
+          render();
+        }
+      }
+    },
+
+    submitLocalSkillsImport: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-local-scan" || modal.busy) return;
+      const keys = [...(modal.selected || [])];
+      if (keys.length === 0) return;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/import-local", {
+          candidateKeys: keys,
+          categoryId: modal.categoryId || null,
+        });
+        applyOverview(res.overview);
+        state.modal = null;
+        toast(
+          res.skipped > 0
+            ? t("skills.toastLocalImportedSkipped", { count: res.count, skipped: res.skipped })
+            : t("skills.toastLocalImported", { count: res.count }),
+        );
+      } catch (err) {
+        if (state.modal === modal) {
+          modal.busy = false;
+          modal.error = err instanceof Error ? err.message : String(err);
+        }
+      }
+      render();
+    },
+
+    openSkillSourcesModal: () => {
+      state.modal = {
+        type: "skill-sources",
+        busy: false,
+        error: null,
+        draft: {
+          name: "",
+          type: "github",
+          repo: "",
+          branch: "main",
+          subpath: "",
+          url: "",
+        },
+      };
+      render();
+    },
+
+    toggleSkillSource: async (id, enabled) => {
+      try {
+        const res = await invoke("skills/sources-toggle", { id, enabled });
+        applyOverview(res.overview);
+        if (state.tab === "skills" || state.skillsMarketResult) {
+          void actions.searchSkillsMarket({ immediate: true, force: true });
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    deleteSkillSource: async (id) => {
+      try {
+        const res = await invoke("skills/sources-delete", { id });
+        applyOverview(res.overview);
+        if (state.skillsMarketSourceId === id) {
+          state.skillsMarketSourceId = "all";
+        }
+        toast(t("toast.deleted"));
+        if (state.tab === "skills" || state.skillsMarketResult) {
+          void actions.searchSkillsMarket({ immediate: true, force: true });
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    },
+
+    submitSkillSourceModal: async () => {
+      const modal = state.modal;
+      if (!modal || modal.type !== "skill-sources" || modal.busy) return;
+      const d = modal.draft;
+      modal.busy = true;
+      modal.error = null;
+      render();
+      try {
+        const res = await invoke("skills/sources-save", {
+          name: d.name.trim(),
+          type: d.type,
+          repo: d.repo.trim(),
+          branch: d.branch.trim() || "main",
+          subpath: d.subpath.trim(),
+          url: d.url.trim(),
+          enabled: true,
+        });
+        applyOverview(res.overview);
+        modal.draft = { name: "", type: "github", repo: "", branch: "main", subpath: "", url: "" };
+        modal.busy = false;
+        toast(t("toast.saved"));
+        if (state.tab === "skills" || state.skillsMarketResult) {
+          void actions.searchSkillsMarket({ immediate: true, force: true });
+        }
+      } catch (err) {
+        modal.busy = false;
+        modal.error = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    },
+
+    openPlaygroundForSkill: (skill) => {
+      const getTool = (state.overview?.tools || []).find((item) => item.toolId === "skills:builtin:get");
+      state.tab = "playground";
+      state.playgroundToolId = getTool ? getTool.toolId : "skills:builtin:get";
+      state.playgroundArgsText = JSON.stringify({ skill: skill.slug || skill.id }, null, 2);
+      state.playgroundResult = null;
+      state.modal = null;
+      render();
+    },
+
     openToolOverrideModal: (tool) => {
       const ov = state.overview?.toolOverrides?.[tool.toolId] || {};
       state.modal = {
@@ -1855,12 +2477,17 @@ export async function mount(root, api) {
 
     // Segmented Navigation
     const resourceCount = overview
-      ? (overview.upstreams?.length || 0) + (overview.apis?.length || 0) + (overview.feeds?.length || 0)
+      ? (overview.upstreams?.length || 0) +
+        (overview.apis?.length || 0) +
+        (overview.feeds?.length || 0) +
+        (overview.skills?.length || 0)
       : 0;
+    const skillsCount = overview?.skills?.length || 0;
     const syncedTargetsCount = (overview?.targets || []).filter((tg) => tg.synced).length;
     const logsCount = overview?.logs?.length || 0;
     const navItems = [
       { key: "catalog", label: t("nav.catalog"), icon: "folder", badge: resourceCount },
+      { key: "skills", label: t("nav.skills"), icon: "book", badge: skillsCount },
       { key: "targets", label: t("nav.targets"), icon: "share", badge: syncedTargetsCount },
       { key: "playground", label: t("nav.playground"), icon: "terminal", badge: logsCount },
       { key: "settings", label: t("nav.settings"), icon: "sliders", badge: 0 },
@@ -1879,6 +2506,10 @@ export async function mount(root, api) {
                 type: "button",
                 className: `mg-nav-btn ${state.tab === item.key ? "is-active" : ""}`,
                 onClick: () => {
+                  if (item.key === "skills") {
+                    actions.openSkillsTab();
+                    return;
+                  }
                   state.tab = item.key;
                   if (item.key === "settings") {
                     state.gwDraft = null;
@@ -1903,6 +2534,8 @@ export async function mount(root, api) {
     } else if (overview) {
       if (state.tab === "catalog") {
         children.push(renderCatalogTab({ state, t, actions }));
+      } else if (state.tab === "skills") {
+        children.push(renderSkillsTab({ state, t, actions }));
       } else if (state.tab === "targets") {
         children.push(renderTargetsTab({ state, t, actions }));
       } else if (state.tab === "playground") {
@@ -1989,6 +2622,11 @@ export async function mount(root, api) {
     }
     if (e.key === "/") {
       e.preventDefault();
+      if (state.tab === "skills") {
+        const marketSearchEl = rootEl.querySelector('[data-preserve-focus="skills-market-search"]');
+        if (marketSearchEl && typeof marketSearchEl.focus === "function") marketSearchEl.focus();
+        return;
+      }
       if (state.tab !== "catalog") {
         state.tab = "catalog";
         render();
@@ -2023,6 +2661,7 @@ export async function mount(root, api) {
     stopOAuthPolling();
     stopSmartSessionPolling();
     stopRegistrySearchTimer();
+    stopSkillsMarketTimer();
     offLocale?.();
     offTheme?.();
     root.replaceChildren();

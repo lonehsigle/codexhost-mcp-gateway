@@ -5,6 +5,7 @@
 
 import { buildGatewayBaseUrl } from "../../shared/models.mjs";
 import { el, formatShortTime, svgIcon } from "../dom.mjs";
+import { renderSkillCard } from "./skills.mjs";
 
 function upstreamNeedsAttention(upstream, oauthMap, missingEnvMap) {
   if (upstream.enabled === false) return false;
@@ -31,8 +32,10 @@ export function renderCatalogTab({ state, t, actions }) {
   const upstreams = overview.upstreams || [];
   const apis = overview.apis || [];
   const feeds = overview.feeds || [];
+  const skills = overview.skills || [];
   const allTools = overview.tools || [];
   const rssTools = allTools.filter((tool) => tool.sourceType === "rss");
+  const skillsTools = allTools.filter((tool) => tool.sourceType === "skills");
   const oauthMap = overview.oauthStatusByUpstream || {};
   const missingEnvMap = overview.missingEnvByResource || {};
   const catById = new Map(categories.map((c) => [c.id, c]));
@@ -41,8 +44,9 @@ export function renderCatalogTab({ state, t, actions }) {
   const uncategorizedCount =
     upstreams.filter((u) => !u.categoryId).length +
     apis.filter((a) => !a.categoryId).length +
-    feeds.filter((f) => !f.categoryId).length;
-  const totalResources = upstreams.length + apis.length + feeds.length;
+    feeds.filter((f) => !f.categoryId).length +
+    skills.filter((s) => !s.categoryId).length;
+  const totalResources = upstreams.length + apis.length + feeds.length + skills.length;
   const attentionCount =
     upstreams.filter((u) => upstreamNeedsAttention(u, oauthMap, missingEnvMap)).length +
     apis.filter((a) => a.enabled !== false && (missingEnvMap[`api:${a.id}`] || []).length > 0).length +
@@ -93,7 +97,8 @@ export function renderCatalogTab({ state, t, actions }) {
     const resourceCount =
       upstreams.filter((u) => u.categoryId === cat.id).length +
       apis.filter((a) => a.categoryId === cat.id).length +
-      feeds.filter((f) => f.categoryId === cat.id).length;
+      feeds.filter((f) => f.categoryId === cat.id).length +
+      skills.filter((s) => s.categoryId === cat.id).length;
     catList.append(
       el(
         "div",
@@ -298,6 +303,7 @@ export function renderCatalogTab({ state, t, actions }) {
       el("option", { value: "mcp", selected: state.typeFilter === "mcp" }, t("catalog.filterMcp")),
       el("option", { value: "api", selected: state.typeFilter === "api" }, t("catalog.filterApi")),
       el("option", { value: "rss", selected: state.typeFilter === "rss" }, t("catalog.filterRss")),
+      el("option", { value: "skills", selected: state.typeFilter === "skills" }, t("catalog.filterSkills")),
     ),
     el(
       "select",
@@ -333,6 +339,7 @@ export function renderCatalogTab({ state, t, actions }) {
         return false;
       }
       if (kind === "rss" && !feedNeedsAttention(item, missingEnvMap)) return false;
+      if (kind === "skills") return false;
     }
     if (state.selectedCategory === "uncategorized") {
       if (item.categoryId) return false;
@@ -343,10 +350,13 @@ export function renderCatalogTab({ state, t, actions }) {
     if (!query) return true;
     const text = [
       item.name,
+      item.slug,
+      item.author,
       item.description,
       item.url,
       item.command,
       ...(Array.isArray(item.tags) ? item.tags : []),
+      ...(Array.isArray(item.triggers) ? item.triggers : []),
       ...relatedTools.map((rt) => `${rt.exposedName} ${rt.originalName} ${rt.description}`),
     ]
       .filter(Boolean)
@@ -1000,6 +1010,150 @@ export function renderCatalogTab({ state, t, actions }) {
     );
   }
 
+  // Render Skills Aggregation Built-in Tools + Prompts Hub card & managed Skill cards
+  const visibleSkills = skills.filter((skill) => matchesFilter(skill, "skills", []));
+  if (skillsTools.length > 0 && (visibleSkills.length > 0 || state.typeFilter === "skills")) {
+    const enabledSkillCount = overview.enabledSkillCount ?? skills.filter((s) => s.enabled !== false).length;
+    const skillsToolsBox = el("div", { className: "mg-tools-box" });
+    skillsToolsBox.append(
+      el(
+        "div",
+        { className: "mg-tools-bar" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-tools-toggle",
+            onClick: () => {
+              state.skillsHubExpanded = !state.skillsHubExpanded;
+              actions.rerender();
+            },
+          },
+          svgIcon(state.skillsHubExpanded ? "chevronDown" : "chevronRight", 13),
+          t("catalog.toolsHeader", { count: skillsTools.length }),
+        ),
+        el(
+          "span",
+          { className: "mg-badge mg-badge-skill" },
+          t("catalog.skillsHubCount", { enabled: enabledSkillCount, total: skills.length }),
+        ),
+      ),
+    );
+    if (state.skillsHubExpanded) {
+      const rows = el("div", { className: "mg-tool-rows" });
+      for (const tool of skillsTools) {
+        rows.append(
+          el(
+            "div",
+            { className: `mg-tool-row ${!tool.enabled ? "is-disabled" : ""}` },
+            el(
+              "div",
+              { className: "mg-tool-info" },
+              el(
+                "div",
+                { className: "mg-card-title-row" },
+                el("span", { className: "mg-tool-name" }, tool.exposedName),
+                tool.estimatedTokens
+                  ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
+                  : null,
+                tool.hasOverride ? el("span", { className: "mg-badge mg-badge-warn" }, t("catalog.overrideTag")) : null,
+              ),
+              el("div", { className: "mg-tool-desc" }, tool.description),
+            ),
+            el(
+              "div",
+              { className: "mg-card-actions" },
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: `mg-switch ${tool.overrideEnabled !== false ? "is-on" : ""}`,
+                  role: "switch",
+                  "aria-checked": String(tool.overrideEnabled !== false),
+                  "aria-label": `${tool.exposedName} ${tool.overrideEnabled !== false ? t("action.disable") : t("action.enable")}`,
+                  onClick: () => actions.toggleToolEnabled(tool),
+                },
+                el("span", { className: "mg-switch-thumb" }),
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm",
+                  onClick: () => actions.openPlaygroundForTool(tool),
+                },
+                svgIcon("play", 12),
+                t("action.test"),
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "mg-btn mg-btn-sm",
+                  onClick: () => actions.openToolOverrideModal(tool),
+                },
+                svgIcon("sliders", 12),
+                t("catalog.toolOverride"),
+              ),
+            ),
+          ),
+        );
+      }
+      skillsToolsBox.append(rows);
+    }
+
+    cards.append(
+      el(
+        "article",
+        { className: "mg-card mg-skills-hub-card" },
+        el(
+          "div",
+          { className: "mg-card-top" },
+          el(
+            "div",
+            { style: { minWidth: 0, flex: "1" } },
+            el(
+              "div",
+              { className: "mg-card-title-row" },
+              svgIcon("book", 14),
+              el("h4", { className: "mg-card-title" }, t("catalog.skillsHubTitle")),
+              el("span", { className: "mg-badge mg-badge-skill" }, "L1→L2→L3 + Prompts"),
+            ),
+            el("div", { className: "mg-card-sub" }, t("catalog.skillsHubDesc")),
+          ),
+          el(
+            "div",
+            { className: "mg-card-actions" },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-sm",
+                onClick: () => actions.openSkillsTab(),
+              },
+              svgIcon("book", 12),
+              t("action.skillsMarket"),
+            ),
+          ),
+        ),
+        skillsToolsBox,
+      ),
+    );
+  }
+
+  for (const skill of visibleSkills) {
+    shownCount += 1;
+    cards.append(
+      renderSkillCard({
+        skill,
+        cat: skill.categoryId ? catById.get(skill.categoryId) : null,
+        state,
+        t,
+        actions,
+      }),
+    );
+  }
+
   const rightMain = el("div", {});
   if (activeCat) {
     const baseUrl =
@@ -1094,6 +1248,12 @@ export function renderCatalogTab({ state, t, actions }) {
                 { type: "button", className: "mg-btn", onClick: () => actions.openFeedModal(null, "presets") },
                 svgIcon("rss", 13),
                 t("action.addRss"),
+              ),
+              el(
+                "button",
+                { type: "button", className: "mg-btn", onClick: () => actions.openSkillsTab() },
+                svgIcon("book", 13),
+                t("action.skillsMarket"),
               ),
             ),
       ),

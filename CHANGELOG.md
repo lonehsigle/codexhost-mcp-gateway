@@ -1,5 +1,19 @@
 # 更新日志
 
+## 0.7.0 - 2026-12-10
+
+- **Skills 多源聚合市场与统一托管引擎（零外部依赖）**：
+  - 新增纯 Node 22 ESM Skills 聚合与托管引擎（`backend/skills-hub.mjs`），整合**内置精选离线市场**（涵盖代码审查、系统调试、架构设计、安全审计、文档与接口规范等高频模板及附属检查清单）、**`skills.sh` 开放目录**、**GitHub 官方仓库**（`anthropics/skills`、`openai/skills`、`vercel-labs/agent-skills`）以及用户自定义的 **GitHub 仓库 / JSON 索引源**，内置 10 分钟 TTL 缓存、有界字节读取、SSRF 防护与部分源离线优雅降级。
+  - 搜索框支持智能识别粘贴的 `skills.sh` 链接、GitHub 仓库/目录 URL、`owner/repo` 简写或直连 `SKILL.md` 链接，提供安装前只读源码预览与一键安装到指定分类；托管包落地至 `<activeDataDir>/skills/<skillId>/` 保持 `gateway-state.json` 轻量可迁移。
+  - 支持一键扫描并收拢本机各 AI 客户端目录（`~/.claude/skills`、`~/.codex/skills`、`~/.cursor/skills`、`~/.agents/skills`、`~/.gemini/config/skills` 等）中已有的 Skills 及配套参考文件，自动按 Slug / 路径去重。
+- **固定 3 工具 + 原生 MCP Prompts 统一输出与分类硬隔离**：
+  - 无论在网关内安装多少个 Agent Skills，对外恒定仅暴露 3 个精炼只读聚合工具（`skills_list`、`skills_get`、`skills_read_file`），不膨胀工具列表与上下文；同时自动通过原生 MCP `prompts/list` 与 `prompts/get` 暴露 `skill_<slug>`（支持传入 `task` 上下文一键调用）。
+  - `skills_read_file` 与附属文件读写严格限定在对应 Skill 托管目录沙箱内，阻断 `../` 路径穿越、绝对路径与符号链接逃逸，拒绝读取二进制文件；所有聚合工具完整接入单工具即时开关、别名/描述覆写、Token 估算、调试台试跑与审计日志。
+  - 分类直连端点 `/mcp/c/<slug>` 严格执行分类作用域硬隔离：无启用 Skill 的分类零工具与零 Prompt 污染；有 Skill 的分类仅暴露该分类下的 Skills 与 Prompts，拒绝跨分类检索、读取与 Prompt 越权调用。
+- **全新「Skills 聚合市场」导航工作台与全量配置迁移**：
+  - 新增一级导航 Tab **Skills 聚合市场** 与 5 个右侧滑出抽屉（安装前预览、新建/编辑 Skill、正文 `SKILL.md` 与附属文件可视化编辑器、本机 Skills 扫描收拢、市场源管理）；「分类与工具」工作台无缝整合 `Agent Skills` 类型筛选、受管 Skill 卡片与可折叠「Skills 聚合工具与 Prompts（对外固定暴露）」治理卡片。
+  - 全量配置导出/导入（`bundle/export` & `bundle/import`）完整纳入托管 `skills`（含 `SKILL.md` 与全部附属文件）、`skillSources`（含请求头 `<REDACTED>` 脱敏）与 `skills:builtin:*` 工具覆写规则。
+
 ## 0.6.1 - 2026-12-07
 
 - **RSS 引擎 SSRF 防护、私有认证头隔离与分类作用域深度加固**：

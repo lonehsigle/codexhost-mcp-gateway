@@ -47,6 +47,15 @@ import {
   RSS_PRESETS,
   stripHtmlToText,
 } from "../backend/upstream-rss.mjs";
+import {
+  BUILTIN_SKILL_PRESETS,
+  DEFAULT_SKILL_SOURCES,
+  assertSafeRemoteSkillUrl,
+  buildSkillMarkdown,
+  normalizeSafeRelativePath,
+  parseSkillMarkdown,
+  resolveSkillInput,
+} from "../backend/skills-hub.mjs";
 import { PLUGIN_VERSION } from "../backend/version.mjs";
 import { MESSAGES } from "../shared/i18n.mjs";
 import {
@@ -3026,6 +3035,429 @@ test("v0.6.1 security & protocol hardening: IPv6 SSRF, RSS header/origin/categor
           }),
       ),
     );
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.0 Skills Hub parsers, smart URL resolver, path sandbox, SSRF guard & built-in presets", async () => {
+  // 1. Built-in presets & marketplace sources sanity
+  assert.ok(BUILTIN_SKILL_PRESETS.length >= 10);
+  assert.ok(DEFAULT_SKILL_SOURCES.some((s) => s.id === "builtin-curated"));
+  assert.ok(DEFAULT_SKILL_SOURCES.some((s) => s.id === "skills-sh"));
+
+  // 2. SKILL.md frontmatter parsing & roundtrip building
+  const sampleMd = [
+    "---",
+    "name: API Security Reviewer",
+    "description: Audit REST and GraphQL endpoints for OWASP risks.",
+    "version: 1.2.0",
+    "author: security-team",
+    "tags: [security, api, owasp]",
+    "triggers:",
+    "  - review api",
+    "  - security audit",
+    "---",
+    "",
+    "# API Security Reviewer",
+    "",
+    "1. Verify authentication and authorization on every route.",
+    "2. Check input validation and rate limiting.",
+  ].join("\n");
+
+  const parsed = parseSkillMarkdown(sampleMd);
+  assert.equal(parsed.name, "API Security Reviewer");
+  assert.equal(parsed.description, "Audit REST and GraphQL endpoints for OWASP risks.");
+  assert.equal(parsed.version, "1.2.0");
+  assert.equal(parsed.author, "security-team");
+  assert.deepEqual(parsed.tags, ["security", "api", "owasp"]);
+  assert.deepEqual(parsed.triggers, ["review api", "security audit"]);
+  assert.ok(parsed.body.includes("Verify authentication"));
+
+  const rebuilt = buildSkillMarkdown({
+    name: "Release Manager",
+    description: "Coordinate semantic version bumps and changelogs.",
+    version: "2.0.0",
+    author: "devops",
+    tags: ["release", "git"],
+    triggers: ["cut release"],
+    rawContent: "# Release Manager\n\nFollow SemVer strictly.",
+  });
+  const reparsed = parseSkillMarkdown(rebuilt);
+  assert.equal(reparsed.name, "Release Manager");
+  assert.equal(reparsed.version, "2.0.0");
+  assert.deepEqual(reparsed.tags, ["release", "git"]);
+  assert.ok(reparsed.body.includes("Follow SemVer strictly."));
+
+  // 3. Smart skill URL / repo resolver
+  const fromSkillsSh = resolveSkillInput("https://skills.sh/anthropics/skills/frontend-design");
+  assert.equal(fromSkillsSh.kind, "github");
+  assert.equal(fromSkillsSh.repo, "anthropics/skills");
+  assert.ok(fromSkillsSh.subpath.includes("frontend-design"));
+
+  const fromGitHubTree = resolveSkillInput("https://github.com/vercel-labs/agent-skills/tree/main/skills/react-best-practices");
+  assert.equal(fromGitHubTree.kind, "github");
+  assert.equal(fromGitHubTree.repo, "vercel-labs/agent-skills");
+  assert.equal(fromGitHubTree.branch, "main");
+  assert.equal(fromGitHubTree.subpath, "skills/react-best-practices");
+
+  const fromShortRepo = resolveSkillInput("anthropics/skills");
+  assert.equal(fromShortRepo.kind, "github");
+  assert.equal(fromShortRepo.repo, "anthropics/skills");
+
+  const fromRawUrl = resolveSkillInput("https://raw.githubusercontent.com/acme/repo/main/skills/lint/SKILL.md");
+  assert.equal(fromRawUrl.kind, "raw-url");
+  assert.equal(fromRawUrl.url, "https://raw.githubusercontent.com/acme/repo/main/skills/lint/SKILL.md");
+
+  // 4. Relative file path sandbox guard
+  assert.equal(normalizeSafeRelativePath("references/checklist.md"), "references/checklist.md");
+  assert.equal(normalizeSafeRelativePath("./scripts\\check.sh"), "scripts/check.sh");
+  assert.throws(() => normalizeSafeRelativePath("../secret.txt"));
+  assert.throws(() => normalizeSafeRelativePath("references/../../etc/passwd"));
+  assert.throws(() => normalizeSafeRelativePath("/etc/passwd"));
+  assert.throws(() => normalizeSafeRelativePath(""));
+
+  // 5. SSRF guard blocks loopback & metadata hosts
+  await assert.rejects(() => assertSafeRemoteSkillUrl("http://127.0.0.1:4399/secret"), /Blocked private\/loopback/);
+  await assert.rejects(() => assertSafeRemoteSkillUrl("http://localhost:8080/SKILL.md"), /Blocked local/);
+  await assert.rejects(() => assertSafeRemoteSkillUrl("http://169.254.169.254/latest/meta-data/"), /Blocked private\/loopback/);
+});
+
+test("v0.7.0 Skills Marketplace & MCP output: install, CRUD, file sandbox, local scan, fixed 3 tools + MCP Prompts, /mcp/c/<slug> isolation & bundle", async () => {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mgw-skills-test-"));
+  const dataDir = path.join(tmpBase, "ext-data");
+  const fakeHome = path.join(tmpBase, "home");
+  await mkdir(fakeHome, { recursive: true });
+
+  // Prepare a local AI client skill under fakeHome/.claude/skills/local-audit
+  const localSkillDir = path.join(fakeHome, ".claude", "skills", "local-audit");
+  await mkdir(path.join(localSkillDir, "references"), { recursive: true });
+  await writeFile(
+    path.join(localSkillDir, "SKILL.md"),
+    [
+      "---",
+      "name: Local Audit Helper",
+      "description: Audited locally from Claude Code skills folder.",
+      "version: 0.9.0",
+      "tags: [audit, local]",
+      "triggers: [run local audit]",
+      "---",
+      "",
+      "# Local Audit Helper",
+      "",
+      "Always inspect references/checklist.md before approving changes.",
+    ].join("\n"),
+    "utf8",
+  );
+  await writeFile(
+    path.join(localSkillDir, "references", "checklist.md"),
+    "# Local Audit Checklist\n- Check auth boundaries\n- Check error handling\n",
+    "utf8",
+  );
+
+  // Outside secret file to test symlink escape defense
+  const outsideSecretPath = path.join(tmpBase, "outside-secret.txt");
+  await writeFile(outsideSecretPath, "TOP_SECRET_VALUE", "utf8");
+
+  const controller = createGatewayController({
+    dataDir,
+    home: fakeHome,
+  });
+
+  const postRpc = async (url, token, method, params = {}) => {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    assert.equal(res.status, 200);
+    return await res.json();
+  };
+
+  const probePortServer = http.createServer();
+  await new Promise((resolve) => probePortServer.listen(0, "127.0.0.1", resolve));
+  const gwPort = probePortServer.address().port;
+  await new Promise((resolve) => probePortServer.close(resolve));
+
+  try {
+    await controller.init();
+    const gwUp = await controller.updateGatewayConfig({ port: gwPort, rootMode: "progressive" });
+    const baseUrl = gwUp.overview.gateway.status.endpointUrl;
+    const token = gwUp.overview.gateway.token;
+
+    // Create 3 categories: dev (for preset + local skills), ops (custom skill), empty (API only, 0 skills)
+    const devCat = (await controller.saveCategory({ name: "Development", slug: "dev" })).category;
+    const opsCat = (await controller.saveCategory({ name: "Operations", slug: "ops" })).category;
+    const emptyCat = (await controller.saveCategory({ name: "API Only", slug: "empty" })).category;
+
+    await controller.saveApi({
+      name: "empty_ping",
+      method: "GET",
+      url: "https://example.com/health",
+      categoryId: emptyCat.id,
+    });
+
+    // 1. Offline-safe marketplace search & smart URL hint
+    const searchAll = await controller.searchSkillsMarket({ query: "", sourceId: "builtin-curated", includeRemote: false });
+    assert.ok(searchAll.items.length >= 10);
+    const codeReviewItem = searchAll.items.find((i) => i.slug === "code-review") || searchAll.items[0];
+    assert.ok(codeReviewItem);
+
+    const searchSmart = await controller.searchSkillsMarket({ query: "anthropics/skills", includeRemote: false });
+    assert.equal(searchSmart.smartMatch?.kind, "github");
+    assert.equal(searchSmart.smartMatch?.repo, "anthropics/skills");
+
+    // 2. Preview & install built-in preset skill into dev category
+    const previewRes = await controller.previewMarketSkill({ item: codeReviewItem });
+    assert.ok(previewRes.preview.skillMd.length > 20);
+
+    const installRes = await controller.installMarketSkill({ item: codeReviewItem, categoryId: devCat.id });
+    const presetSkill = installRes.skill;
+    assert.equal(presetSkill.categoryId, devCat.id);
+    assert.equal(presetSkill.enabled, true);
+
+    // Search again confirms installed flag
+    const searchAfterInstall = await controller.searchSkillsMarket({
+      query: presetSkill.slug,
+      sourceId: "builtin-curated",
+      includeRemote: false,
+    });
+    const matchedInstalled = searchAfterInstall.items.find((i) => i.slug === presetSkill.slug);
+    assert.equal(matchedInstalled.installed, true);
+
+    // 3. Create custom skill in ops category + manage attached files + sandbox defense
+    const customSave = await controller.saveSkill({
+      name: "Incident Runbook",
+      slug: "incident-runbook",
+      description: "Production incident triage and rollback steps.",
+      version: "1.0.0",
+      author: "sre",
+      tags: "ops, incident",
+      triggers: "sev1, outage",
+      categoryId: opsCat.id,
+      content: "# Incident Runbook\n\nFollow references/rollback.md for emergency recovery.",
+    });
+    const opsSkill = customSave.skill;
+    assert.equal(opsSkill.slug, "incident-runbook");
+    assert.equal(opsSkill.categoryId, opsCat.id);
+
+    const fileSave = await controller.saveSkillFile({
+      id: opsSkill.id,
+      path: "references/rollback.md",
+      content: "# Rollback Steps\n1. Freeze deploys\n2. Revert latest commit\n",
+    });
+    assert.ok(fileSave.files.some((f) => f.path === "references/rollback.md"));
+
+    const fileRead = await controller.readSkillFileContent({ id: opsSkill.id, path: "references/rollback.md" });
+    assert.ok(fileRead.content.includes("Freeze deploys"));
+
+    // Path traversal blocked
+    await assert.rejects(() => controller.readSkillFileContent({ id: opsSkill.id, path: "../../outside-secret.txt" }));
+
+    // Symlink escape inside managed skill directory blocked
+    const managedSkillDir = path.join(dataDir, "skills", opsSkill.id);
+    await symlink(outsideSecretPath, path.join(managedSkillDir, "references", "escape.md"));
+    await assert.rejects(() => controller.readSkillFileContent({ id: opsSkill.id, path: "references/escape.md" }), /symlink|escapes/i);
+
+    // 4. Local AI client skills scan & batch import
+    const scanRes = await controller.scanLocalSkills();
+    const localCand = scanRes.scan.candidates.find((c) => c.slug === "local-audit-helper");
+    assert.ok(localCand, "Should discover ~/.claude/skills/local-audit");
+    assert.equal(localCand.alreadyInGateway, false);
+
+    const importRes = await controller.importLocalSkills({
+      candidateKeys: [localCand.candidateKey],
+      categoryId: devCat.id,
+    });
+    assert.equal(importRes.count, 1);
+    const importedLocalSkill = importRes.skills[0];
+    assert.equal(importedLocalSkill.slug, "local-audit-helper");
+    assert.equal(importedLocalSkill.fileCount, 1);
+
+    // Second import skips already-managed skill
+    const reimportRes = await controller.importLocalSkills({
+      candidateKeys: [localCand.candidateKey],
+      categoryId: devCat.id,
+    });
+    assert.equal(reimportRes.count, 0);
+    assert.equal(reimportRes.skipped, 1);
+
+    // 5. Marketplace sources CRUD (add, toggle, delete; built-in delete rejected)
+    const customSrcRes = await controller.saveSkillSource({
+      name: "Team Private Index",
+      type: "json-index",
+      url: "https://skills.internal.example/index.json",
+      headers: { Authorization: "Bearer secret_skill_index_token_999" },
+      description: "Internal team skills catalog",
+    });
+    const customSrc = customSrcRes.source;
+    assert.equal(customSrc.type, "json-index");
+    await controller.toggleSkillSource({ id: customSrc.id, enabled: false });
+    await assert.rejects(() => controller.deleteSkillSource({ id: "builtin-curated" }), /cannot be deleted/i);
+
+    // 6. Overview reports fixed 3 skills tools regardless of 3 managed skills
+    const overview = await controller.buildOverview();
+    assert.equal(overview.skills.length, 3);
+    assert.equal(overview.skillsTools.length, 3);
+    assert.equal(overview.enabledSkillCount, 3);
+
+    // 7. MCP Protocol: Root progressive discovery + native MCP Prompts
+    const initRpc = await postRpc(baseUrl, token, "initialize", {
+      protocolVersion: "2025-03-26",
+      clientInfo: { name: "test-client", version: "1.0.0" },
+    });
+    assert.ok(initRpc.result.capabilities.prompts, "MCP initialize must advertise prompts capability");
+
+    const catsRpc = await postRpc(baseUrl, token, "tools/call", {
+      name: "hub_list_categories",
+      arguments: {},
+    });
+    const catsPayload = JSON.parse(catsRpc.result.content[0].text);
+    const devStat = catsPayload.categories.find((c) => c.slug === "dev");
+    assert.equal(devStat.enabledSkills, 2);
+    assert.equal(devStat.enabledTools, 3);
+
+    const searchDevTools = await postRpc(baseUrl, token, "tools/call", {
+      name: "hub_search_tools",
+      arguments: { category: "dev" },
+    });
+    const searchDevData = JSON.parse(searchDevTools.result.content[0].text);
+    assert.equal(searchDevData.count, 3);
+
+    // Root prompts/list exposes all 3 enabled skills as skill_<slug>
+    const rootPrompts = await postRpc(baseUrl, token, "prompts/list");
+    const rootPromptNames = rootPrompts.result.prompts.map((p) => p.name);
+    assert.ok(rootPromptNames.includes("skill_local-audit-helper"));
+    assert.ok(rootPromptNames.includes("skill_incident-runbook"));
+
+    const promptGetRpc = await postRpc(baseUrl, token, "prompts/get", {
+      name: "skill_incident-runbook",
+      arguments: { task: "Triage 502 spike on payments API" },
+    });
+    const promptMsg = promptGetRpc.result.messages[0].content.text;
+    assert.ok(promptMsg.includes("Incident Runbook"));
+    assert.ok(promptMsg.includes("Triage 502 spike on payments API"));
+
+    // 8. Category endpoint /mcp/c/empty (0 skills) MUST have zero skills tool/prompt pollution
+    const emptyTools = await postRpc(`${baseUrl}/c/empty`, token, "tools/list");
+    assert.deepEqual(
+      emptyTools.result.tools.map((t) => t.name),
+      ["empty_ping"],
+    );
+    const emptyPrompts = await postRpc(`${baseUrl}/c/empty`, token, "prompts/list");
+    assert.deepEqual(emptyPrompts.result.prompts, []);
+
+    // 9. Category endpoint /mcp/c/dev exposes exact 3 skills tools + dev-only prompts & strict isolation
+    const devTools = await postRpc(`${baseUrl}/c/dev`, token, "tools/list");
+    assert.deepEqual(
+      devTools.result.tools.map((t) => t.name),
+      ["skills_list", "skills_get", "skills_read_file"],
+    );
+    assert.ok(devTools.result.tools[0].description.includes('category "dev"'));
+
+    const devPrompts = await postRpc(`${baseUrl}/c/dev`, token, "prompts/list");
+    const devPromptNames = devPrompts.result.prompts.map((p) => p.name);
+    assert.ok(devPromptNames.includes("skill_local-audit-helper"));
+    assert.equal(devPromptNames.includes("skill_incident-runbook"), false);
+
+    // skills_list scoped to dev
+    const devListCall = await postRpc(`${baseUrl}/c/dev`, token, "tools/call", {
+      name: "skills_list",
+      arguments: {},
+    });
+    const devListData = JSON.parse(devListCall.result.content[0].text);
+    assert.equal(devListData.count, 2);
+    assert.ok(devListData.skills.every((s) => s.category === "dev"));
+
+    // skills_get returns SKILL.md + file list
+    const devGetCall = await postRpc(`${baseUrl}/c/dev`, token, "tools/call", {
+      name: "skills_get",
+      arguments: { skill: "local-audit-helper" },
+    });
+    assert.equal(devGetCall.result.isError, undefined);
+    const devGetData = JSON.parse(devGetCall.result.content[0].text);
+    assert.equal(devGetData.slug, "local-audit-helper");
+    assert.ok(devGetData.instructions.includes("Local Audit Helper"));
+    assert.ok(devGetData.files.some((f) => f.path === "references/checklist.md"));
+
+    // skills_read_file reads attached file cleanly
+    const devReadCall = await postRpc(`${baseUrl}/c/dev`, token, "tools/call", {
+      name: "skills_read_file",
+      arguments: { skill: "local-audit-helper", path: "references/checklist.md" },
+    });
+    assert.equal(devReadCall.result.isError, undefined);
+    const devReadData = JSON.parse(devReadCall.result.content[0].text);
+    assert.ok(devReadData.content.includes("Check auth boundaries"));
+
+    // Strict cross-category rejection on /mcp/c/dev
+    const crossList = await postRpc(`${baseUrl}/c/dev`, token, "tools/call", {
+      name: "skills_list",
+      arguments: { category: "ops" },
+    });
+    assert.equal(crossList.result.isError, true);
+    assert.match(JSON.parse(crossList.result.content[0].text).error, /isolated to category "dev"/);
+
+    const crossGet = await postRpc(`${baseUrl}/c/dev`, token, "tools/call", {
+      name: "skills_get",
+      arguments: { skill: "incident-runbook" },
+    });
+    assert.equal(crossGet.result.isError, true);
+
+    const crossRead = await postRpc(`${baseUrl}/c/dev`, token, "tools/call", {
+      name: "skills_read_file",
+      arguments: { skill: "incident-runbook", path: "references/rollback.md" },
+    });
+    assert.equal(crossRead.result.isError, true);
+
+    const crossPrompt = await postRpc(`${baseUrl}/c/dev`, token, "prompts/get", {
+      name: "skill_incident-runbook",
+      arguments: {},
+    });
+    assert.ok(crossPrompt.error, "Cross-category prompts/get must be rejected");
+
+    // 10. Per-tool switch disables skills:builtin:read_file immediately
+    await controller.saveToolOverride({ toolId: "skills:builtin:read_file", enabled: false });
+    const devToolsAfterDisable = await postRpc(`${baseUrl}/c/dev`, token, "tools/list");
+    assert.deepEqual(
+      devToolsAfterDisable.result.tools.map((t) => t.name),
+      ["skills_list", "skills_get"],
+    );
+
+    // 11. Toggle skill off removes it from prompts/list; delete file works
+    await controller.toggleSkill({ id: opsSkill.id, enabled: false });
+    const promptsAfterDisable = await postRpc(baseUrl, token, "prompts/list");
+    assert.equal(
+      promptsAfterDisable.result.prompts.some((p) => p.name === "skill_incident-runbook"),
+      false,
+    );
+    await controller.toggleSkill({ id: opsSkill.id, enabled: true });
+
+    // 12. Bundle export redacts custom skillSource headers & replace import restores skills + files + overrides
+    const bundle = controller.exportBundle({ redactSecrets: true });
+    assert.equal(bundle.skills.length, 3);
+    const exportedLocal = bundle.skills.find((s) => s.slug === "local-audit-helper");
+    assert.ok(exportedLocal.content.includes("Local Audit Helper"));
+    assert.ok(exportedLocal.files["references/checklist.md"].includes("Check auth boundaries"));
+    const exportedSrc = bundle.skillSources.find((s) => s.id === customSrc.id);
+    assert.equal(exportedSrc.headers.Authorization, "Bearer <REDACTED>");
+
+    const replaceImp = await controller.importBundle({ jsonText: JSON.stringify(bundle), replace: true });
+    assert.equal(replaceImp.redactedCount, 1);
+    assert.equal(replaceImp.overview.skills.length, 3);
+    const restoredReadFileTool = replaceImp.overview.tools.find((t) => t.toolId === "skills:builtin:read_file");
+    assert.equal(restoredReadFileTool.overrideEnabled, false);
+    const restoredLocal = replaceImp.overview.skills.find((s) => s.slug === "local-audit-helper");
+    const restoredFile = await controller.readSkillFileContent({ id: restoredLocal.id, path: "references/checklist.md" });
+    assert.ok(restoredFile.content.includes("Check auth boundaries"));
+
+    // Clean up custom file & delete custom source
+    await controller.deleteSkillSource({ id: customSrc.id });
+    const afterDelSrc = await controller.buildOverview();
+    assert.equal(afterDelSrc.skillSources.some((s) => s.id === customSrc.id), false);
+  } finally {
+    await controller.dispose();
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

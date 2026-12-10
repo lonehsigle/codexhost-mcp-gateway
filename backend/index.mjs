@@ -43,6 +43,14 @@ import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normal
 import { executeCustomApi } from "./upstream-api.mjs";
 import { UpstreamAuthRequiredError, UpstreamMcpManager } from "./upstream-mcp.mjs";
 import { RSS_PRESETS, RssManager } from "./upstream-rss.mjs";
+import {
+  BUILTIN_SKILL_PRESETS,
+  buildSkillMarkdown,
+  DEFAULT_SKILL_SOURCES,
+  parseSkillMarkdown,
+  resolveSkillInput,
+  SkillsHubManager,
+} from "./skills-hub.mjs";
 
 function cleanStringRecord(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
@@ -254,6 +262,8 @@ export function createGatewayController({
   codexHostEnv = process.env,
   describeHarness = null,
   parserWorkDir = "",
+  skillsFetchImpl = fetch,
+  skillsAllowLoopback = false,
 }) {
   const store = new GatewayStore(dataDir, { home });
   const oauthManager = new OAuthManager({
@@ -265,6 +275,14 @@ export function createGatewayController({
   });
   const rssManager = new RssManager({
     runtimeEnv: codexHostEnv || process.env,
+  });
+  const skillsManager = new SkillsHubManager({
+    getStorageDir: () => store.activeDataDir,
+    home,
+    platform,
+    runtimeEnv: codexHostEnv || process.env,
+    fetchImpl: skillsFetchImpl,
+    allowLoopback: Boolean(skillsAllowLoopback),
   });
   let mutex = Promise.resolve();
   const serialize = (fn) => {
@@ -454,12 +472,291 @@ export function createGatewayController({
     if (tool.sourceType === "rss") {
       return await executeRssTool(tool, args, execContext);
     }
+    if (tool.sourceType === "skills") {
+      return await executeSkillsTool(tool, args, execContext);
+    }
     throw new Error(`Unsupported tool source: ${tool.sourceType}`);
+  }
+
+  function getMergedSkillSources() {
+    const saved = Array.isArray(store.state?.skillSources) ? store.state.skillSources : [];
+    const savedById = new Map(saved.filter((s) => s && s.id).map((s) => [s.id, s]));
+    const merged = [];
+    for (const def of DEFAULT_SKILL_SOURCES) {
+      const ov = savedById.get(def.id);
+      if (ov) {
+        merged.push({
+          ...def,
+          enabled: ov.enabled !== false,
+          ...(typeof ov.branch === "string" && ov.branch.trim() ? { branch: ov.branch.trim() } : {}),
+          ...(typeof ov.subpath === "string" ? { subpath: ov.subpath.trim() } : {}),
+          ...(ov.headers && typeof ov.headers === "object" ? { headers: cleanStringRecord(ov.headers) } : {}),
+        });
+      } else {
+        merged.push({ ...def });
+      }
+    }
+    const builtinIds = new Set(DEFAULT_SKILL_SOURCES.map((d) => d.id));
+    for (const src of saved) {
+      if (!src || !src.id || builtinIds.has(src.id)) continue;
+      merged.push({
+        ...src,
+        builtin: false,
+        enabled: src.enabled !== false,
+      });
+    }
+    return merged;
+  }
+
+  function resolveActiveSkills({ pinnedCategorySlug = null, pinnedCategoryId = undefined } = {}) {
+    const categories = store.state.categories || [];
+    const catById = new Map(categories.map((c) => [c.id, c]));
+    const skills = Array.isArray(store.state.skills) ? store.state.skills : [];
+
+    const active = skills.filter((s) => {
+      if (s.enabled === false) return false;
+      const cat = s.categoryId ? catById.get(s.categoryId) || null : null;
+      if (cat && cat.enabled === false) return false;
+      if (pinnedCategorySlug) {
+        return pinnedCategoryId === null ? !s.categoryId : s.categoryId === pinnedCategoryId;
+      }
+      return true;
+    });
+    return { active, catById };
+  }
+
+  function findSkillInScope(activeSkills, rawKey, pinnedSlug) {
+    const key = String(rawKey ?? "").trim();
+    if (!key) throw new Error("Skill identifier is required");
+    const lower = key.toLowerCase();
+    const matched =
+      activeSkills.find((s) => s.id === key || String(s.slug || "").toLowerCase() === lower) ||
+      activeSkills.find((s) => String(s.name || "").toLowerCase() === lower);
+    if (!matched) {
+      if (pinnedSlug) {
+        throw new Error(
+          `Skill "${key}" was not found or is disabled in category "/mcp/c/${pinnedSlug}".`,
+        );
+      }
+      throw new Error(`Skill not found or disabled: ${key}`);
+    }
+    return matched;
+  }
+
+  async function executeSkillsTool(tool, rawArgs = {}, execContext = {}) {
+    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+    const pinnedSlug = execContext.pinnedCategorySlug || null;
+    const pinnedCatId = pinnedSlug ? execContext.pinnedCategoryId ?? null : undefined;
+    const { active, catById } = resolveActiveSkills({
+      pinnedCategorySlug: pinnedSlug,
+      pinnedCategoryId: pinnedCatId,
+    });
+    const wrapJson = (payload) => ({
+      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    });
+
+    if (tool.toolId === "skills:builtin:list") {
+      const requestedCategory = String(args.category ?? "").trim().toLowerCase();
+      if (pinnedSlug && requestedCategory && requestedCategory !== pinnedSlug.toLowerCase()) {
+        throw new Error(
+          `Category endpoint "/mcp/c/${pinnedSlug}" is isolated to category "${pinnedSlug}" and cannot query "${requestedCategory}".`,
+        );
+      }
+      let scoped = active;
+      if (!pinnedSlug && requestedCategory && requestedCategory !== "all" && requestedCategory !== "skills") {
+        if (requestedCategory === "uncategorized") {
+          scoped = scoped.filter((s) => !s.categoryId);
+        } else {
+          const matchedCat = (store.state.categories || []).find(
+            (c) => c.slug.toLowerCase() === requestedCategory || c.id === args.category,
+          );
+          scoped = matchedCat ? scoped.filter((s) => s.categoryId === matchedCat.id) : [];
+        }
+      }
+      const tagFilter = String(args.tag ?? "").trim().toLowerCase();
+      if (tagFilter) {
+        scoped = scoped.filter((s) =>
+          (s.tags || []).some((tg) => String(tg).toLowerCase().includes(tagFilter)),
+        );
+      }
+      const query = String(args.query ?? "").trim().toLowerCase();
+      if (query) {
+        const tokens = query.split(/\s+/).filter(Boolean);
+        scoped = scoped.filter((s) => {
+          const hay = [
+            s.id,
+            s.slug,
+            s.name,
+            s.description,
+            s.author,
+            ...(s.tags || []),
+            ...(s.triggers || []),
+          ]
+            .join(" ")
+            .toLowerCase();
+          return tokens.every((tok) => hay.includes(tok));
+        });
+      }
+      const limit = Math.min(Math.max(Number(args.limit) || 40, 1), 100);
+      const catCounts = new Map();
+      const items = scoped.slice(0, limit).map((s) => {
+        const cat = s.categoryId ? catById.get(s.categoryId) || null : null;
+        const catSlug = cat ? cat.slug : "uncategorized";
+        catCounts.set(catSlug, (catCounts.get(catSlug) || 0) + 1);
+        return {
+          skillId: s.id,
+          slug: s.slug,
+          name: s.name,
+          description: s.description || "",
+          category: catSlug,
+          categoryName: cat ? cat.name : "Uncategorized",
+          tags: s.tags || [],
+          triggers: s.triggers || [],
+          version: s.version || "",
+          author: s.author || "",
+          fileCount: s.fileCount || 0,
+          promptName: `skill_${sanitizeToolName(s.slug || s.id, "skill")}`,
+          sourceType: s.sourceType || "custom",
+        };
+      });
+      return wrapJson({
+        scope: pinnedSlug ? `/mcp/c/${pinnedSlug}` : "/mcp",
+        count: items.length,
+        totalActive: active.length,
+        categories: [...catCounts.entries()].map(([slug, count]) => ({ slug, count })),
+        skills: items,
+      });
+    }
+
+    if (tool.toolId === "skills:builtin:get") {
+      const skill = findSkillInScope(active, args.skill, pinnedSlug);
+      const doc = await skillsManager.readSkillDocument(skill.id);
+      const maxChars = Math.min(Math.max(Number(args.maxChars) || 24_000, 400), 64_000);
+      const truncated = doc.raw.length > maxChars;
+      const cat = skill.categoryId ? catById.get(skill.categoryId) || null : null;
+      return wrapJson({
+        scope: pinnedSlug ? `/mcp/c/${pinnedSlug}` : "/mcp",
+        skillId: skill.id,
+        slug: skill.slug,
+        name: skill.name,
+        description: skill.description || doc.parsed.description || "",
+        category: cat ? cat.slug : "uncategorized",
+        tags: skill.tags || [],
+        triggers: skill.triggers || [],
+        version: skill.version || "",
+        author: skill.author || "",
+        sourceUrl: skill.sourceUrl || "",
+        files: doc.files,
+        truncated,
+        instructions: truncated ? `${doc.raw.slice(0, maxChars)}\n\n...[truncated at ${maxChars} chars]` : doc.raw,
+      });
+    }
+
+    if (tool.toolId === "skills:builtin:read_file") {
+      const skill = findSkillInScope(active, args.skill, pinnedSlug);
+      const relPath = String(args.path ?? "").trim();
+      if (!relPath) throw new Error("File path is required");
+      const fileData = await skillsManager.readSkillFile(skill.id, relPath, {
+        maxChars: args.maxChars,
+      });
+      return wrapJson({
+        scope: pinnedSlug ? `/mcp/c/${pinnedSlug}` : "/mcp",
+        skillId: skill.id,
+        slug: skill.slug,
+        ...fileData,
+      });
+    }
+
+    throw new Error(`Unsupported Skills tool: ${tool.toolId}`);
+  }
+
+  function listScopedPrompts(execContext = {}) {
+    const pinnedSlug = execContext.pinnedCategorySlug || null;
+    const pinnedCatId = pinnedSlug ? execContext.pinnedCategoryId ?? null : undefined;
+    const { active, catById } = resolveActiveSkills({
+      pinnedCategorySlug: pinnedSlug,
+      pinnedCategoryId: pinnedCatId,
+    });
+    const usedNames = new Set();
+    return active.map((s) => {
+      const base = `skill_${sanitizeToolName(s.slug || s.id, "skill")}`;
+      let promptName = base;
+      let idx = 2;
+      while (usedNames.has(promptName)) {
+        promptName = `${base}_${idx}`;
+        idx += 1;
+      }
+      usedNames.add(promptName);
+      const cat = s.categoryId ? catById.get(s.categoryId) || null : null;
+      const catPrefix = cat ? `[${cat.name}] ` : "";
+      return {
+        name: promptName,
+        title: s.name,
+        description: `${catPrefix}${s.description || s.name}`.trim(),
+        arguments: [
+          {
+            name: "task",
+            description: "Specific task or question to apply this skill to (optional).",
+            required: false,
+          },
+          {
+            name: "context",
+            description: "Additional context, file paths, or constraints (optional).",
+            required: false,
+          },
+        ],
+      };
+    });
+  }
+
+  async function getScopedPrompt(promptName, promptArgs = {}, execContext = {}) {
+    const pinnedSlug = execContext.pinnedCategorySlug || null;
+    const pinnedCatId = pinnedSlug ? execContext.pinnedCategoryId ?? null : undefined;
+    const { active } = resolveActiveSkills({
+      pinnedCategorySlug: pinnedSlug,
+      pinnedCategoryId: pinnedCatId,
+    });
+    const prompts = listScopedPrompts(execContext);
+    const idx = prompts.findIndex((p) => p.name === promptName);
+    if (idx < 0 || !active[idx]) {
+      throw new Error(
+        pinnedSlug
+          ? `Prompt "${promptName}" not found in category "/mcp/c/${pinnedSlug}".`
+          : `Prompt not found: ${promptName}`,
+      );
+    }
+    const skill = active[idx];
+    const doc = await skillsManager.readSkillDocument(skill.id);
+    const fileHint =
+      doc.files.length > 0
+        ? `\n\n## Bundled Supporting Files\nUse \`skills_read_file\` with \`skill: "${skill.slug}"\` to read any of:\n${doc.files.map((f) => `- \`${f.path}\` (${f.bytes} bytes)`).join("\n")}`
+        : "";
+    const parts = [
+      `Follow the Agent Skill "${skill.name}" (\`${skill.slug}\`) strictly:\n\n${doc.raw.trim()}${fileHint}`,
+    ];
+    const task = typeof promptArgs?.task === "string" ? promptArgs.task.trim() : "";
+    const extraCtx = typeof promptArgs?.context === "string" ? promptArgs.context.trim() : "";
+    if (task) parts.push(`\n\n---\n## User Task\n${task}`);
+    if (extraCtx) parts.push(`\n\n## Additional Context\n${extraCtx}`);
+    return {
+      description: skill.description || skill.name,
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: parts.join(""),
+          },
+        },
+      ],
+    };
   }
 
   const gatewayServer = new LocalMcpGatewayServer({
     getState: () => store.state,
     executeCatalogTool,
+    listScopedPrompts,
+    getScopedPrompt,
     onCallLogged: (entry) => store.appendLog(entry),
   });
 
@@ -480,6 +777,7 @@ export function createGatewayController({
     const targetOpts = getTargetOpts();
     const targets = await inspectAiTargets(store.state, targetOpts);
     const localScan = await scanLocalClientMcps(store.state, targetOpts);
+    const localSkillScan = await skillsManager.scanLocalSkills(store.state.skills || []);
     const backups = await store.listBackups();
     const codexHostSession = await smartSessionManager.getInfo({ forceRefresh: false, timeoutMs: 2_500 });
     const runtimeEnv = codexHostEnv || process.env;
@@ -496,6 +794,11 @@ export function createGatewayController({
       const missing = findMissingEnvVars(f, runtimeEnv);
       if (missing.length > 0) missingEnvByResource[`rss:${f.id}`] = missing;
     }
+    const mergedSkillSources = getMergedSkillSources();
+    for (const src of mergedSkillSources) {
+      const missing = findMissingEnvVars(src, runtimeEnv);
+      if (missing.length > 0) missingEnvByResource[`skillSource:${src.id}`] = missing;
+    }
 
     return {
       gateway: {
@@ -509,19 +812,29 @@ export function createGatewayController({
       upstreams: store.state.upstreams,
       apis: store.state.apis,
       feeds: store.state.feeds || [],
+      skills: store.state.skills || [],
+      skillSources: mergedSkillSources,
       toolOverrides: store.state.toolOverrides,
       tools: catalog.tools,
       rssTools: catalog.rssTools || [],
+      skillsTools: catalog.skillsTools || [],
       tokenBudget: catalog.tokenBudget,
       missingEnvByResource,
       presets: MCP_PRESETS,
       rssPresets: RSS_PRESETS,
+      skillPresets: BUILTIN_SKILL_PRESETS.map(({ content: _c, files: _f, ...meta }) => ({
+        ...meta,
+        fileCount: _f ? Object.keys(_f).length : 0,
+      })),
       enabledToolCount: catalog.enabledTools.length,
       totalToolCount: catalog.tools.length,
       enabledFeedCount: catalog.activeFeedCount || 0,
       totalFeedCount: (store.state.feeds || []).length,
+      enabledSkillCount: catalog.activeSkillCount || 0,
+      totalSkillCount: (store.state.skills || []).length,
       targets,
       localScan,
+      localSkillScan,
       backups,
       logs: store.logs,
     };
@@ -584,6 +897,9 @@ export function createGatewayController({
       }
       for (const f of store.state.feeds || []) {
         if (f.categoryId === id) f.categoryId = null;
+      }
+      for (const s of store.state.skills || []) {
+        if (s.categoryId === id) s.categoryId = null;
       }
       for (const ov of Object.values(store.state.toolOverrides)) {
         if (ov && ov.categoryId === id) ov.categoryId = null;
@@ -1264,6 +1580,468 @@ export function createGatewayController({
     };
   }
 
+  // ---------- Skills Marketplace & Managed Skills CRUD ----------
+
+  function ensureUniqueSkillSlug(rawSlug, excludeId = "") {
+    const base = slugify(rawSlug, "skill");
+    const used = new Set(
+      (store.state.skills || [])
+        .filter((s) => s.id !== excludeId)
+        .map((s) => String(s.slug || "").toLowerCase()),
+    );
+    if (!used.has(base)) return base;
+    let idx = 2;
+    while (idx < 1000) {
+      const candidate = `${base}-${idx}`;
+      if (!used.has(candidate)) return candidate;
+      idx += 1;
+    }
+    return `${base}-${Date.now().toString(36)}`;
+  }
+
+  async function searchSkillsMarket({ query = "", sourceId = "all", tag = "", locale = "zh-CN", includeRemote = true } = {}) {
+    return skillsManager.searchMarketplace({
+      query,
+      sourceId,
+      tag,
+      locale,
+      includeRemote,
+      sources: getMergedSkillSources(),
+      installedSkills: store.state.skills || [],
+    });
+  }
+
+  async function previewMarketSkill({ item = null, rawInput = "" } = {}) {
+    let targetItem = item;
+    if (!targetItem && rawInput) {
+      const resolved = resolveSkillInput(rawInput);
+      if (!resolved) {
+        throw new Error("Could not recognize a GitHub repo, skills.sh link, or SKILL.md URL");
+      }
+      targetItem =
+        resolved.kind === "github"
+          ? {
+              sourceType: "github",
+              repo: resolved.repo,
+              branch: resolved.branch,
+              subpath: resolved.subpath,
+              sourceUrl: resolved.sourceUrl,
+            }
+          : {
+              sourceType: "marketplace",
+              rawUrl: resolved.url,
+              sourceUrl: resolved.sourceUrl,
+            };
+    }
+    if (!targetItem || typeof targetItem !== "object") {
+      throw new Error("Skill market item or URL is required");
+    }
+    const pkg = await skillsManager.fetchSkillPackageFromItem(targetItem, {
+      sources: getMergedSkillSources(),
+    });
+    return {
+      preview: {
+        ...pkg,
+        fileList: Object.entries(pkg.files || {}).map(([p, text]) => ({
+          path: p,
+          bytes: Buffer.byteLength(String(text ?? ""), "utf8"),
+        })),
+      },
+    };
+  }
+
+  async function installMarketSkill({ item = null, rawInput = "", categoryId = null, enabled = true } = {}) {
+    const { preview } = await previewMarketSkill({ item, rawInput });
+    return serialize(async () => {
+      if (!Array.isArray(store.state.skills)) store.state.skills = [];
+      const validCatId =
+        categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
+      const existingBySlug = store.state.skills.find(
+        (s) => String(s.slug || "").toLowerCase() === String(preview.slug || "").toLowerCase(),
+      );
+      const id = existingBySlug?.id || generateId("skl");
+      const slug = existingBySlug ? existingBySlug.slug : ensureUniqueSkillSlug(preview.slug || preview.name);
+      const savedMeta = await skillsManager.saveSkillPackage(id, {
+        skillMd: preview.skillMd,
+        files: preview.files || {},
+      });
+      const nowIso = new Date().toISOString();
+      const record = {
+        id,
+        slug,
+        name: String(preview.name || slug).trim(),
+        description: String(preview.description || "").trim(),
+        categoryId: existingBySlug ? existingBySlug.categoryId : validCatId,
+        tags: parseTagsInput(preview.tags),
+        triggers: parseTagsInput(preview.triggers),
+        version: String(preview.version || "").trim(),
+        author: String(preview.author || "").trim(),
+        sourceType: preview.sourceType || "marketplace",
+        sourceId: String(preview.sourceId || "").trim(),
+        sourceUrl: String(preview.sourceUrl || "").trim(),
+        sourceRef: String(preview.sourceRef || "").trim(),
+        sourceSubpath: String(preview.sourceSubpath || "").trim(),
+        enabled: existingBySlug ? existingBySlug.enabled !== false : enabled !== false,
+        hasFiles: savedMeta.hasFiles,
+        fileCount: savedMeta.fileCount,
+        contentChars: savedMeta.contentChars,
+        installedAt: existingBySlug?.installedAt || nowIso,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso,
+      };
+      if (existingBySlug) {
+        const idx = store.state.skills.findIndex((s) => s.id === existingBySlug.id);
+        store.state.skills[idx] = record;
+      } else {
+        store.state.skills.push(record);
+      }
+      await store.saveState();
+      return { skill: record, updatedExisting: Boolean(existingBySlug), overview: await buildOverview() };
+    });
+  }
+
+  async function saveSkill(params = {}) {
+    return serialize(async () => {
+      if (!Array.isArray(store.state.skills)) store.state.skills = [];
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : "";
+      const existing = id ? store.state.skills.find((s) => s.id === id) : null;
+      const rawContent = typeof params.content === "string" ? params.content : "";
+      const parsed = rawContent ? parseSkillMarkdown(rawContent, params.name || existing?.name) : null;
+
+      const name = String(params.name ?? "").trim() || parsed?.name || existing?.name || "";
+      if (!name) throw new Error("Skill name is required");
+      const description =
+        params.description !== undefined
+          ? String(params.description ?? "").trim()
+          : parsed?.description || existing?.description || "";
+      const tags =
+        params.tags !== undefined
+          ? parseTagsInput(params.tags)
+          : parsed?.tags?.length
+            ? parsed.tags
+            : existing?.tags || [];
+      const triggers =
+        params.triggers !== undefined
+          ? parseTagsInput(params.triggers)
+          : parsed?.triggers?.length
+            ? parsed.triggers
+            : existing?.triggers || [];
+      const version =
+        params.version !== undefined
+          ? String(params.version ?? "").trim()
+          : parsed?.version || existing?.version || "";
+      const author =
+        params.author !== undefined
+          ? String(params.author ?? "").trim()
+          : parsed?.author || existing?.author || "";
+
+      const categoryId =
+        params.categoryId && store.state.categories.some((c) => c.id === params.categoryId)
+          ? params.categoryId
+          : params.categoryId === null
+            ? null
+            : existing?.categoryId || null;
+
+      const skillId = existing?.id || generateId("skl");
+      const slug = ensureUniqueSkillSlug(params.slug || existing?.slug || name, skillId);
+
+      let skillMd = rawContent;
+      if (!skillMd && existing) {
+        const prevDoc = await skillsManager.readSkillDocument(existing.id).catch(() => null);
+        skillMd = prevDoc?.raw || "";
+      }
+      skillMd = buildSkillMarkdown({
+        name,
+        description,
+        version,
+        author,
+        tags,
+        triggers,
+        rawContent: skillMd,
+      });
+
+      const savedMeta = await skillsManager.saveSkillPackage(skillId, {
+        skillMd,
+        files: params.files && typeof params.files === "object" ? params.files : null,
+      });
+
+      const nowIso = new Date().toISOString();
+      const record = {
+        id: skillId,
+        slug,
+        name,
+        description,
+        categoryId,
+        tags,
+        triggers,
+        version,
+        author,
+        sourceType: existing?.sourceType || "custom",
+        sourceId: existing?.sourceId || "custom",
+        sourceUrl: existing?.sourceUrl || "",
+        sourceRef: existing?.sourceRef || "",
+        sourceSubpath: existing?.sourceSubpath || "",
+        enabled: params.enabled !== undefined ? params.enabled !== false : existing ? existing.enabled !== false : true,
+        hasFiles: savedMeta.hasFiles,
+        fileCount: savedMeta.fileCount,
+        contentChars: savedMeta.contentChars,
+        installedAt: existing?.installedAt || nowIso,
+        updatedAt: nowIso,
+        lastSyncedAt: existing?.lastSyncedAt || null,
+      };
+      if (existing) {
+        const idx = store.state.skills.findIndex((s) => s.id === existing.id);
+        store.state.skills[idx] = record;
+      } else {
+        store.state.skills.push(record);
+      }
+      await store.saveState();
+      return { skill: record, overview: await buildOverview() };
+    });
+  }
+
+  async function getSkillDetail({ id } = {}) {
+    const skill = (store.state.skills || []).find((s) => s.id === id || s.slug === id);
+    if (!skill) throw new Error("Skill not found");
+    const doc = await skillsManager.readSkillDocument(skill.id);
+    return {
+      skill,
+      content: doc.raw,
+      parsed: doc.parsed,
+      files: doc.files,
+      promptName: `skill_${sanitizeToolName(skill.slug || skill.id, "skill")}`,
+    };
+  }
+
+  async function readSkillFileContent({ id, path: relPath, maxChars } = {}) {
+    const skill = (store.state.skills || []).find((s) => s.id === id || s.slug === id);
+    if (!skill) throw new Error("Skill not found");
+    const file = await skillsManager.readSkillFile(skill.id, relPath, { maxChars });
+    return { skillId: skill.id, ...file };
+  }
+
+  async function saveSkillFile({ id, path: relPath, content } = {}) {
+    return serialize(async () => {
+      const skill = (store.state.skills || []).find((s) => s.id === id);
+      if (!skill) throw new Error("Skill not found");
+      const files = await skillsManager.saveSingleSkillFile(skill.id, relPath, content);
+      skill.fileCount = files.length;
+      skill.hasFiles = files.length > 0;
+      skill.updatedAt = new Date().toISOString();
+      await store.saveState();
+      return { files, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteSkillFile({ id, path: relPath } = {}) {
+    return serialize(async () => {
+      const skill = (store.state.skills || []).find((s) => s.id === id);
+      if (!skill) throw new Error("Skill not found");
+      const files = await skillsManager.deleteSingleSkillFile(skill.id, relPath);
+      skill.fileCount = files.length;
+      skill.hasFiles = files.length > 0;
+      skill.updatedAt = new Date().toISOString();
+      await store.saveState();
+      return { files, overview: await buildOverview() };
+    });
+  }
+
+  async function toggleSkill({ id, enabled } = {}) {
+    return serialize(async () => {
+      const skill = (store.state.skills || []).find((s) => s.id === id);
+      if (!skill) throw new Error("Skill not found");
+      skill.enabled = typeof enabled === "boolean" ? enabled : skill.enabled === false;
+      skill.updatedAt = new Date().toISOString();
+      await store.saveState();
+      return { skill, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteSkill({ id } = {}) {
+    return serialize(async () => {
+      const before = (store.state.skills || []).length;
+      store.state.skills = (store.state.skills || []).filter((s) => s.id !== id);
+      if (store.state.skills.length === before) throw new Error("Skill not found");
+      await skillsManager.deleteSkillDir(id);
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
+  async function syncSkill({ id } = {}) {
+    const skill = (store.state.skills || []).find((s) => s.id === id);
+    if (!skill) throw new Error("Skill not found");
+    if (skill.sourceType === "preset") {
+      return installMarketSkill({ item: { presetId: `preset:${skill.slug}`, slug: skill.slug }, categoryId: skill.categoryId });
+    }
+    if (skill.sourceType === "local" && skill.sourceUrl) {
+      const loaded = await skillsManager.readLocalSkillDirForImport(skill.sourceUrl);
+      return serialize(async () => {
+        const target = (store.state.skills || []).find((s) => s.id === id);
+        if (!target) throw new Error("Skill not found");
+        const savedMeta = await skillsManager.saveSkillPackage(target.id, {
+          skillMd: loaded.rawMd,
+          files: loaded.files,
+        });
+        const nowIso = new Date().toISOString();
+        target.name = loaded.parsed.name || target.name;
+        target.description = loaded.parsed.description || target.description;
+        target.tags = loaded.parsed.tags.length > 0 ? loaded.parsed.tags : target.tags;
+        target.triggers = loaded.parsed.triggers.length > 0 ? loaded.parsed.triggers : target.triggers;
+        target.fileCount = savedMeta.fileCount;
+        target.hasFiles = savedMeta.hasFiles;
+        target.contentChars = savedMeta.contentChars;
+        target.updatedAt = nowIso;
+        target.lastSyncedAt = nowIso;
+        await store.saveState();
+        return { skill: target, overview: await buildOverview() };
+      });
+    }
+    if (!skill.sourceUrl || !/^https?:\/\//i.test(skill.sourceUrl)) {
+      throw new Error("This custom skill has no upstream URL to sync from");
+    }
+    return installMarketSkill({ rawInput: skill.sourceUrl, categoryId: skill.categoryId });
+  }
+
+  async function scanLocalSkills() {
+    const scan = await skillsManager.scanLocalSkills(store.state.skills || []);
+    return { scan };
+  }
+
+  async function importLocalSkills({ candidateKeys = [], categoryId = null } = {}) {
+    const scan = await skillsManager.scanLocalSkills(store.state.skills || []);
+    const selectedSet = new Set(Array.isArray(candidateKeys) ? candidateKeys.map(String) : []);
+    const toImport =
+      selectedSet.size > 0
+        ? scan.candidates.filter((c) => selectedSet.has(c.candidateKey))
+        : scan.candidates.filter((c) => !c.alreadyInGateway);
+
+    return serialize(async () => {
+      if (!Array.isArray(store.state.skills)) store.state.skills = [];
+      const validCatId =
+        categoryId && store.state.categories.some((c) => c.id === categoryId) ? categoryId : null;
+      const imported = [];
+      let skipped = 0;
+      const nowIso = new Date().toISOString();
+
+      for (const cand of toImport) {
+        if (store.state.skills.some((s) => String(s.slug || "").toLowerCase() === cand.slug.toLowerCase())) {
+          skipped += 1;
+          continue;
+        }
+        const loaded = await skillsManager.readLocalSkillDirForImport(cand.localPath);
+        const id = generateId("skl");
+        const slug = ensureUniqueSkillSlug(cand.slug || cand.name);
+        const savedMeta = await skillsManager.saveSkillPackage(id, {
+          skillMd: loaded.rawMd,
+          files: loaded.files,
+        });
+        const record = {
+          id,
+          slug,
+          name: loaded.parsed.name || cand.name,
+          description: loaded.parsed.description || cand.description || "",
+          categoryId: validCatId,
+          tags: parseTagsInput(loaded.parsed.tags || cand.tags),
+          triggers: parseTagsInput(loaded.parsed.triggers || cand.triggers),
+          version: loaded.parsed.version || "",
+          author: loaded.parsed.author || cand.clients.join(", "),
+          sourceType: "local",
+          sourceId: cand.clients[0] || "local",
+          sourceUrl: loaded.localPath,
+          sourceRef: "",
+          sourceSubpath: "",
+          enabled: true,
+          hasFiles: savedMeta.hasFiles,
+          fileCount: savedMeta.fileCount,
+          contentChars: savedMeta.contentChars,
+          installedAt: nowIso,
+          updatedAt: nowIso,
+          lastSyncedAt: nowIso,
+        };
+        store.state.skills.push(record);
+        imported.push(record);
+      }
+
+      if (imported.length > 0) {
+        await store.saveState();
+      }
+      return { count: imported.length, skipped, skills: imported, overview: await buildOverview() };
+    });
+  }
+
+  async function saveSkillSource(params = {}) {
+    return serialize(async () => {
+      if (!Array.isArray(store.state.skillSources)) store.state.skillSources = [];
+      const type = ["github", "json-index"].includes(params.type) ? params.type : "github";
+      const name = String(params.name ?? "").trim();
+      const repo = type === "github" ? String(params.repo ?? "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\/+$/, "") : "";
+      const url = type === "json-index" ? String(params.url ?? "").trim() : "";
+      if (type === "github" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+        throw new Error("GitHub source requires owner/repo format");
+      }
+      if (type === "json-index" && !/^https?:\/\//i.test(url)) {
+        throw new Error("JSON index source requires a valid http(s) URL");
+      }
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : generateId("sksrc");
+      const existingIdx = store.state.skillSources.findIndex((s) => s.id === id);
+      const record = {
+        id,
+        name: name || (type === "github" ? repo : new URL(url).hostname),
+        type,
+        repo,
+        branch: type === "github" ? String(params.branch || "main").trim() || "main" : "",
+        subpath: type === "github" ? String(params.subpath || "").trim().replace(/^\/+|\/+$/g, "") : "",
+        url,
+        headers: cleanStringRecord(params.headers),
+        description: String(params.description || "").trim(),
+        enabled: params.enabled !== false,
+        builtin: false,
+      };
+      if (existingIdx >= 0) {
+        store.state.skillSources[existingIdx] = record;
+      } else {
+        store.state.skillSources.push(record);
+      }
+      skillsManager.clearCache();
+      await store.saveState();
+      return { source: record, overview: await buildOverview() };
+    });
+  }
+
+  async function toggleSkillSource({ id, enabled } = {}) {
+    return serialize(async () => {
+      if (!Array.isArray(store.state.skillSources)) store.state.skillSources = [];
+      const merged = getMergedSkillSources();
+      const target = merged.find((s) => s.id === id);
+      if (!target) throw new Error("Skill source not found");
+      const nextEnabled = typeof enabled === "boolean" ? enabled : target.enabled === false;
+      const idx = store.state.skillSources.findIndex((s) => s.id === id);
+      if (idx >= 0) {
+        store.state.skillSources[idx].enabled = nextEnabled;
+      } else {
+        store.state.skillSources.push({ id, enabled: nextEnabled });
+      }
+      skillsManager.clearCache();
+      await store.saveState();
+      return { id, enabled: nextEnabled, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteSkillSource({ id } = {}) {
+    return serialize(async () => {
+      if (DEFAULT_SKILL_SOURCES.some((d) => d.id === id)) {
+        throw new Error("Built-in marketplace sources cannot be deleted; disable them instead");
+      }
+      const before = (store.state.skillSources || []).length;
+      store.state.skillSources = (store.state.skillSources || []).filter((s) => s.id !== id);
+      if (store.state.skillSources.length === before) throw new Error("Skill source not found");
+      skillsManager.clearCache();
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
   // ---------- Per-Tool Override CRUD ----------
   async function saveToolOverride(params = {}) {
     return serialize(async () => {
@@ -1271,7 +2049,12 @@ export function createGatewayController({
       if (!toolId) throw new Error("toolId is required");
       if (
         FORBIDDEN_OBJ_KEYS.has(toolId) ||
-        !(toolId.startsWith("mcp:") || toolId.startsWith("api:") || toolId.startsWith("rss:builtin:"))
+        !(
+          toolId.startsWith("mcp:") ||
+          toolId.startsWith("api:") ||
+          toolId.startsWith("rss:builtin:") ||
+          toolId.startsWith("skills:builtin:")
+        )
       ) {
         throw new Error(`Invalid toolId: ${toolId}`);
       }
@@ -1818,6 +2601,14 @@ export function createGatewayController({
 
   // ---------- Full Config Export / Import ----------
   function exportBundle({ redactSecrets = true } = {}) {
+    const exportedSkills = (store.state.skills || []).map((s) => {
+      const pkg = skillsManager.exportSkillFilesMapSync(s.id);
+      return {
+        ...s,
+        content: pkg.skillMd,
+        files: pkg.files,
+      };
+    });
     const raw = {
       exportedAt: new Date().toISOString(),
       schemaVersion: 1,
@@ -1826,6 +2617,8 @@ export function createGatewayController({
       upstreams: store.state.upstreams,
       apis: store.state.apis,
       feeds: store.state.feeds || [],
+      skills: exportedSkills,
+      skillSources: store.state.skillSources || [],
       toolOverrides: store.state.toolOverrides,
       customTargets: store.state.customTargets,
     };
@@ -1914,6 +2707,69 @@ export function createGatewayController({
         nextFeeds.push(sanitized.record);
       }
 
+      const nextSkills = replace ? [] : [...(store.state.skills || [])];
+      const existingSkillSlugs = new Set(nextSkills.map((s) => String(s.slug || "").toLowerCase()));
+      const pendingSkillPackages = [];
+      for (const rawSkill of Array.isArray(parsed.skills) ? parsed.skills : []) {
+        if (!rawSkill || typeof rawSkill !== "object") continue;
+        const name = String(rawSkill.name ?? "").trim();
+        if (!name) continue;
+        const slug = slugify(rawSkill.slug || name, "skill");
+        if (existingSkillSlugs.has(slug)) continue;
+        existingSkillSlugs.add(slug);
+        const newId = generateId("skl");
+        const mappedCat = rawSkill?.categoryId ? catIdMap.get(String(rawSkill.categoryId)) ?? null : null;
+        const skillMd = buildSkillMarkdown({
+          name,
+          description: String(rawSkill.description ?? "").trim(),
+          version: String(rawSkill.version ?? "").trim(),
+          author: String(rawSkill.author ?? "").trim(),
+          tags: parseTagsInput(rawSkill.tags),
+          triggers: parseTagsInput(rawSkill.triggers),
+          rawContent: typeof rawSkill.content === "string" ? rawSkill.content : "",
+        });
+        const filesMap = rawSkill.files && typeof rawSkill.files === "object" && !Array.isArray(rawSkill.files) ? rawSkill.files : {};
+        pendingSkillPackages.push({ id: newId, skillMd, files: filesMap });
+        nextSkills.push({
+          id: newId,
+          slug,
+          name,
+          description: String(rawSkill.description ?? "").trim(),
+          categoryId: mappedCat,
+          tags: parseTagsInput(rawSkill.tags),
+          triggers: parseTagsInput(rawSkill.triggers),
+          version: String(rawSkill.version ?? "").trim(),
+          author: String(rawSkill.author ?? "").trim(),
+          sourceType: typeof rawSkill.sourceType === "string" ? rawSkill.sourceType : "custom",
+          sourceId: typeof rawSkill.sourceId === "string" ? rawSkill.sourceId : "import",
+          sourceUrl: typeof rawSkill.sourceUrl === "string" ? rawSkill.sourceUrl : "",
+          sourceRef: typeof rawSkill.sourceRef === "string" ? rawSkill.sourceRef : "",
+          sourceSubpath: typeof rawSkill.sourceSubpath === "string" ? rawSkill.sourceSubpath : "",
+          enabled: rawSkill.enabled !== false,
+          hasFiles: Object.keys(filesMap).length > 0,
+          fileCount: Object.keys(filesMap).length,
+          contentChars: skillMd.length,
+          installedAt: typeof rawSkill.installedAt === "string" ? rawSkill.installedAt : nowIso,
+          updatedAt: nowIso,
+          lastSyncedAt: typeof rawSkill.lastSyncedAt === "string" ? rawSkill.lastSyncedAt : null,
+        });
+      }
+
+      const nextSkillSources = replace ? [] : [...(store.state.skillSources || [])];
+      const existingSourceIds = new Set(nextSkillSources.map((s) => s.id));
+      for (const rawSrc of Array.isArray(parsed.skillSources) ? parsed.skillSources : []) {
+        if (!rawSrc || typeof rawSrc !== "object" || !rawSrc.id) continue;
+        if (existingSourceIds.has(rawSrc.id)) continue;
+        existingSourceIds.add(rawSrc.id);
+        const headers = cleanStringRecord(rawSrc.headers);
+        redactedCount += countRedactedValues(headers);
+        nextSkillSources.push({
+          ...rawSrc,
+          headers,
+          enabled: rawSrc.enabled !== false,
+        });
+      }
+
       const nextToolOverrides = replace ? {} : { ...store.state.toolOverrides };
       if (parsed.toolOverrides && typeof parsed.toolOverrides === "object" && !Array.isArray(parsed.toolOverrides)) {
         for (const [rawKey, rawOv] of Object.entries(parsed.toolOverrides)) {
@@ -1931,7 +2787,7 @@ export function createGatewayController({
             const oldApiId = rawKey.slice(4);
             const newApiId = apiIdMap.get(oldApiId);
             if (newApiId) mappedKey = `api:${newApiId}`;
-          } else if (rawKey.startsWith("rss:builtin:")) {
+          } else if (rawKey.startsWith("rss:builtin:") || rawKey.startsWith("skills:builtin:")) {
             mappedKey = rawKey;
           }
           if (!mappedKey) continue;
@@ -1973,12 +2829,27 @@ export function createGatewayController({
           mcpManager.evict(oldUp.id);
           await oauthManager.deleteForUpstream(oldUp.id);
         }
+        for (const oldSkill of store.state.skills || []) {
+          await skillsManager.deleteSkillDir(oldSkill.id).catch(() => {});
+        }
         rssManager.clear();
+        skillsManager.clearCache();
+      }
+      for (const pkg of pendingSkillPackages) {
+        const meta = await skillsManager.saveSkillPackage(pkg.id, { skillMd: pkg.skillMd, files: pkg.files });
+        const targetSkill = nextSkills.find((s) => s.id === pkg.id);
+        if (targetSkill) {
+          targetSkill.fileCount = meta.fileCount;
+          targetSkill.hasFiles = meta.hasFiles;
+          targetSkill.contentChars = meta.contentChars;
+        }
       }
       store.state.categories = nextCategories;
       store.state.upstreams = nextUpstreams;
       store.state.apis = nextApis;
       store.state.feeds = nextFeeds;
+      store.state.skills = nextSkills;
+      store.state.skillSources = nextSkillSources;
       store.state.toolOverrides = nextToolOverrides;
       store.state.customTargets = nextCustomTargets;
 
@@ -1995,6 +2866,7 @@ export function createGatewayController({
   async function dispose() {
     clearRegistryCache();
     rssManager.clear();
+    skillsManager.clearCache();
     await smartSessionManager.dispose();
     oauthManager.dispose();
     mcpManager.dispose();
@@ -2027,6 +2899,22 @@ export function createGatewayController({
     probeFeedsBatch,
     importFeedsOpml,
     exportFeedsOpml,
+    searchSkillsMarket,
+    previewMarketSkill,
+    installMarketSkill,
+    saveSkill,
+    getSkillDetail,
+    readSkillFileContent,
+    saveSkillFile,
+    deleteSkillFile,
+    toggleSkill,
+    deleteSkill,
+    syncSkill,
+    scanLocalSkills,
+    importLocalSkills,
+    saveSkillSource,
+    toggleSkillSource,
+    deleteSkillSource,
     saveToolOverride,
     enableAllUpstreamTools,
     testTool,
@@ -2058,6 +2946,7 @@ export function createGatewayController({
     gatewayServer,
     oauthManager,
     rssManager,
+    skillsManager,
     smartSessionManager,
     store,
   };
@@ -2108,6 +2997,22 @@ export async function activate(ctx) {
   ctx.handle("feeds/probe-batch", wrap((p) => controller.probeFeedsBatch(p)));
   ctx.handle("feeds/import-opml", wrap((p) => controller.importFeedsOpml(p)));
   ctx.handle("feeds/export-opml", wrap(() => controller.exportFeedsOpml()));
+  ctx.handle("skills/market-search", wrap((p) => controller.searchSkillsMarket(p)));
+  ctx.handle("skills/market-preview", wrap((p) => controller.previewMarketSkill(p)));
+  ctx.handle("skills/market-install", wrap((p) => controller.installMarketSkill(p)));
+  ctx.handle("skills/save", wrap((p) => controller.saveSkill(p)));
+  ctx.handle("skills/detail", wrap((p) => controller.getSkillDetail(p)));
+  ctx.handle("skills/read-file", wrap((p) => controller.readSkillFileContent(p)));
+  ctx.handle("skills/save-file", wrap((p) => controller.saveSkillFile(p)));
+  ctx.handle("skills/delete-file", wrap((p) => controller.deleteSkillFile(p)));
+  ctx.handle("skills/toggle", wrap((p) => controller.toggleSkill(p)));
+  ctx.handle("skills/delete", wrap((p) => controller.deleteSkill(p)));
+  ctx.handle("skills/sync", wrap((p) => controller.syncSkill(p)));
+  ctx.handle("skills/scan-local", wrap(() => controller.scanLocalSkills()));
+  ctx.handle("skills/import-local", wrap((p) => controller.importLocalSkills(p)));
+  ctx.handle("skills/sources-save", wrap((p) => controller.saveSkillSource(p)));
+  ctx.handle("skills/sources-toggle", wrap((p) => controller.toggleSkillSource(p)));
+  ctx.handle("skills/sources-delete", wrap((p) => controller.deleteSkillSource(p)));
   ctx.handle("tools/override", wrap((p) => controller.saveToolOverride(p)));
   ctx.handle("tools/enable-all-for-upstream", wrap((p) => controller.enableAllUpstreamTools(p)));
   ctx.handle("tools/test", wrap((p) => controller.testTool(p)));

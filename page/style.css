@@ -1905,8 +1905,252 @@
   border-color: var(--mg-border-strong);
 }
 
+/* ---------- v0.7.0 Skills Aggregated Marketplace & Managed Skills ---------- */
+
+.mg-badge-skill {
+  background: rgba(99, 102, 241, 0.12);
+  color: #4f46e5;
+  border-color: rgba(99, 102, 241, 0.24);
+}
+
+.mg-root.is-dark .mg-badge-skill {
+  background: rgba(129, 140, 248, 0.16);
+  color: #a5b4fc;
+  border-color: rgba(129, 140, 248, 0.3);
+}
+
+.mg-skills-hub-card {
+  border-color: rgba(99, 102, 241, 0.28);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, #6366f1 5%, var(--mg-surface)),
+    var(--mg-surface)
+  );
+}
+
+.mg-skills-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.mg-skills-hero-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mg-skills-hero-copy {
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.mg-skills-hero-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.mg-skills-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.mg-skills-toolbar {
+  margin-bottom: 0;
+}
+
+.mg-skill-smart-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--mg-radius);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: color-mix(in srgb, #6366f1 8%, var(--mg-surface));
+}
+
+.mg-skills-offline-banner {
+  padding: 8px 11px;
+  border-radius: var(--mg-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--mg-warn) 28%, transparent);
+  background: var(--mg-warn-soft);
+  color: var(--mg-warn);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.mg-market-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 11px;
+}
+
+.mg-market-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 13px;
+  border-radius: var(--mg-radius);
+  border: 1px solid var(--mg-border);
+  background: var(--mg-surface);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  min-width: 0;
+}
+
+.mg-market-card:hover {
+  border-color: var(--mg-border-strong);
+  box-shadow: var(--mg-shadow-sm);
+}
+
+.mg-market-card.is-installed {
+  border-color: color-mix(in srgb, var(--mg-success) 34%, var(--mg-border));
+}
+
+.mg-market-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.mg-market-badges,
+.mg-market-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.mg-market-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--mg-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  flex: 1;
+}
+
+.mg-market-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--mg-border) 75%, transparent);
+}
+
+.mg-market-slug {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+
+.mg-skill-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.mg-skill-meta-row .mg-card-endpoint {
+  margin-top: 0;
+}
+
+.mg-skill-prompt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  background: rgba(99, 102, 241, 0.08);
+  color: #4f46e5;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.mg-root.is-dark .mg-skill-prompt-chip {
+  color: #a5b4fc;
+  background: rgba(129, 140, 248, 0.14);
+  border-color: rgba(129, 140, 248, 0.3);
+}
+
+.mg-skill-prompt-chip:hover {
+  background: rgba(99, 102, 241, 0.16);
+}
+
+.mg-skills-installed-section {
+  margin-top: 4px;
+}
+
+.mg-tabs-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mg-skill-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.mg-skill-file-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--mg-radius-sm);
+  border: 1px solid var(--mg-border);
+  background: var(--mg-bg);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.mg-skill-file-item.is-readonly {
+  cursor: default;
+}
+
+.mg-skill-file-item:not(.is-readonly):hover {
+  background: var(--mg-hover);
+}
+
+.mg-skill-file-item.is-active {
+  border-color: var(--mg-accent);
+  background: var(--mg-accent-soft);
+}
+
+.mg-skill-file-path {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Narrow mobile & compact sidebar responsiveness */
 @media (max-width: 640px) {
+  .mg-market-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .mg-root {
     padding: 10px 12px 22px;
   }

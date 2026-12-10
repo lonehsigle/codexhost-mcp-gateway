@@ -56,9 +56,21 @@ export function renderModal({ state, t, actions }) {
   const modal = state.modal;
   if (!modal) return null;
 
-  const isDrawer = ["mcp", "api", "feed", "feed-drawer", "tool", "tools-drawer", "raw-config", "backup-preview"].includes(
-    modal.type,
-  );
+  const isDrawer = [
+    "mcp",
+    "api",
+    "feed",
+    "feed-drawer",
+    "tool",
+    "tools-drawer",
+    "raw-config",
+    "backup-preview",
+    "skill-edit",
+    "skill-drawer",
+    "skill-preview",
+    "skill-local-scan",
+    "skill-sources",
+  ].includes(modal.type);
   const close = () => actions.closeModal();
   const box = el("div", {
     className: `mg-modal ${isDrawer ? "mg-drawer" : ""}`.trim(),
@@ -3027,6 +3039,862 @@ export function renderModal({ state, t, actions }) {
               probing ? t("action.probing") : t("catalog.probeAgain"),
             )
           : null,
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Skill Create / Edit Drawer ----------
+  if (modal.type === "skill-edit") {
+    const d = modal.draft;
+    const isEdit = Boolean(d.id);
+    const body = el(
+      "div",
+      { className: "mg-modal-body" },
+      modal.error ? el("div", { className: "mg-error-box" }, modal.error) : null,
+      modal.loading
+        ? el("div", { className: "mg-panel mg-hint" }, t("status.loading"))
+        : el(
+            "div",
+            { style: { display: "flex", flexDirection: "column", gap: "12px" } },
+            el(
+              "div",
+              { className: "mg-form-grid" },
+              el(
+                "div",
+                { className: "mg-field" },
+                el("label", {}, t("field.name")),
+                el("input", {
+                  type: "text",
+                  className: "mg-input",
+                  value: d.name,
+                  placeholder: "e.g. Code Review Expert",
+                  onInput: (e) => {
+                    d.name = e.target.value;
+                    if (!isEdit && !d.slugTouched) {
+                      d.slug = slugify(d.name, "");
+                      const slugEl = box.querySelector('[data-skill-slug="1"]');
+                      if (slugEl) slugEl.value = d.slug;
+                    }
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field" },
+                el("label", {}, t("skills.fieldSlug")),
+                el("input", {
+                  type: "text",
+                  className: "mg-input mg-mono",
+                  dataset: { skillSlug: "1" },
+                  value: d.slug,
+                  placeholder: "code-review-expert",
+                  onInput: (e) => {
+                    d.slug = e.target.value;
+                    d.slugTouched = true;
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field" },
+                el("label", {}, t("field.category")),
+                makeSelect(categoryOptions(categories, t), d.categoryId || "", (v) => {
+                  d.categoryId = v || null;
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field" },
+                el("label", {}, t("skills.fieldVersion")),
+                el("input", {
+                  type: "text",
+                  className: "mg-input mg-mono",
+                  value: d.version,
+                  placeholder: "1.0.0",
+                  onInput: (e) => {
+                    d.version = e.target.value;
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field" },
+                el("label", {}, t("skills.fieldAuthor")),
+                el("input", {
+                  type: "text",
+                  className: "mg-input",
+                  value: d.author,
+                  placeholder: "team / author",
+                  onInput: (e) => {
+                    d.author = e.target.value;
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field" },
+                el("label", {}, t("skills.fieldTags")),
+                el("input", {
+                  type: "text",
+                  className: "mg-input",
+                  value: d.tagsText,
+                  placeholder: "review, security, git",
+                  onInput: (e) => {
+                    d.tagsText = e.target.value;
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field mg-form-span-2" },
+                el("label", {}, t("field.description")),
+                el("input", {
+                  type: "text",
+                  className: "mg-input",
+                  value: d.description,
+                  onInput: (e) => {
+                    d.description = e.target.value;
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field mg-form-span-2" },
+                el("label", {}, t("skills.fieldTriggers")),
+                el("input", {
+                  type: "text",
+                  className: "mg-input",
+                  value: d.triggersText,
+                  placeholder: "pr review, diff check, security audit",
+                  onInput: (e) => {
+                    d.triggersText = e.target.value;
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { className: "mg-field mg-form-span-2" },
+                el("label", {}, t("skills.fieldContent")),
+                codeEditor({
+                  value: d.content,
+                  minHeight: "240px",
+                  placeholder: "---\nname: my-skill\ndescription: ...\n---\n\n# Instructions\n",
+                  onInput: (e) => {
+                    d.content = e.target.value;
+                  },
+                }),
+              ),
+            ),
+          ),
+    );
+
+    box.append(
+      header(isEdit ? t("skills.modalEdit") : t("skills.modalCreate")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy || modal.loading),
+            onClick: () => actions.submitSkillEditModal(),
+          },
+          t("action.save"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Skill Inspector & Support Files Drawer ----------
+  if (modal.type === "skill-drawer") {
+    const skill = (state.overview?.skills || []).find((s) => s.id === modal.skillId) || modal.skill || null;
+    const files = Array.isArray(modal.files) ? modal.files : [];
+    const activeTab = modal.activeTab === "files" ? "files" : "doc";
+    const body = el("div", { className: "mg-modal-body" });
+
+    if (modal.error) {
+      body.append(el("div", { className: "mg-error-box" }, modal.error));
+    }
+
+    if (modal.loading) {
+      body.append(el("div", { className: "mg-panel mg-hint" }, t("status.loading")));
+    } else if (skill) {
+      body.append(
+        el(
+          "div",
+          { className: "mg-panel", style: { display: "flex", flexDirection: "column", gap: "6px" } },
+          el(
+            "div",
+            { className: "mg-card-title-row" },
+            el("strong", {}, skill.name),
+            el("span", { className: "mg-badge mg-badge-skill mg-mono" }, skill.slug),
+            modal.promptName
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-skill-prompt-chip",
+                    title: t("action.copyPromptName"),
+                    onClick: async () => {
+                      await copyToClipboard(modal.promptName);
+                      actions.toast(t("action.copied"));
+                    },
+                  },
+                  el("span", { className: "mg-mono" }, t("catalog.skillPromptLabel", { name: modal.promptName })),
+                  svgIcon("copy", 11),
+                )
+              : null,
+          ),
+          skill.description ? el("div", { className: "mg-hint" }, skill.description) : null,
+          skill.sourceUrl ? el("div", { className: "mg-card-endpoint" }, skill.sourceUrl) : null,
+        ),
+        el(
+          "div",
+          { className: "mg-safety-banner" },
+          svgIcon("shield", 14),
+          el("span", {}, t("skills.drawerReadOnlyNotice")),
+        ),
+        el(
+          "div",
+          { className: "mg-tabs-inline" },
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-btn mg-btn-sm ${activeTab === "doc" ? "mg-btn-primary" : ""}`,
+              onClick: () => {
+                modal.activeTab = "doc";
+                actions.rerender();
+              },
+            },
+            svgIcon("book", 12),
+            t("skills.drawerTabDoc"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: `mg-btn mg-btn-sm ${activeTab === "files" ? "mg-btn-primary" : ""}`,
+              onClick: () => {
+                modal.activeTab = "files";
+                actions.rerender();
+              },
+            },
+            svgIcon("fileText", 12),
+            t("skills.drawerTabFiles", { count: files.length }),
+          ),
+        ),
+      );
+
+      if (activeTab === "doc") {
+        body.append(
+          el(
+            "div",
+            { className: "mg-field" },
+            codeEditor({
+              value: modal.docDraft ?? "",
+              minHeight: "300px",
+              onInput: (e) => {
+                modal.docDraft = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { style: { display: "flex", justifyContent: "flex-end" } },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary mg-btn-sm",
+                disabled: Boolean(modal.savingDoc),
+                onClick: () => actions.saveSkillDrawerDoc(),
+              },
+              t("action.save"),
+            ),
+          ),
+        );
+      } else {
+        const filesList =
+          files.length === 0
+            ? el("div", { className: "mg-panel mg-hint" }, t("skills.drawerNoFiles"))
+            : el(
+                "div",
+                { className: "mg-skill-file-list" },
+                files.map((f) => {
+                  const isSelected = modal.selectedFilePath === f.path;
+                  return el(
+                    "div",
+                    {
+                      className: `mg-skill-file-item ${isSelected ? "is-active" : ""}`,
+                      onClick: () => actions.selectSkillDrawerFile(f.path),
+                    },
+                    el(
+                      "div",
+                      { style: { minWidth: 0, flex: "1", display: "flex", alignItems: "center", gap: "6px" } },
+                      svgIcon("fileText", 12),
+                      el("span", { className: "mg-mono mg-skill-file-path", title: f.path }, f.path),
+                    ),
+                    el("span", { className: "mg-hint mg-mono" }, `${f.bytes ?? 0} B`),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "mg-icon-btn is-danger",
+                        title: t("action.delete"),
+                        "aria-label": t("action.delete"),
+                        onClick: (e) => {
+                          e.stopPropagation();
+                          actions.deleteSkillDrawerFile(f.path);
+                        },
+                      },
+                      svgIcon("trash", 12),
+                    ),
+                  );
+                }),
+              );
+
+        const editorSection = el(
+          "div",
+          { className: "mg-panel", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+          el(
+            "div",
+            { className: "mg-detail-section-head" },
+            el("span", { className: "mg-detail-label" }, t("action.addFile")),
+            modal.selectedFilePath
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "mg-btn mg-btn-sm mg-btn-ghost",
+                    onClick: () => {
+                      modal.selectedFilePath = "";
+                      modal.filePathDraft = "";
+                      modal.fileContentDraft = "";
+                      actions.rerender();
+                    },
+                  },
+                  svgIcon("plus", 12),
+                  t("action.addFile"),
+                )
+              : null,
+          ),
+          el("input", {
+            type: "text",
+            className: "mg-input mg-mono",
+            placeholder: t("skills.drawerFilePathPlaceholder"),
+            value: modal.filePathDraft || "",
+            dataset: { preserveFocus: "skill-file-path" },
+            onInput: (e) => {
+              modal.filePathDraft = e.target.value;
+            },
+          }),
+          modal.loadingFile
+            ? el("div", { className: "mg-hint" }, t("status.loading"))
+            : codeEditor({
+                value: modal.fileContentDraft || "",
+                minHeight: "190px",
+                placeholder: t("skills.drawerFileContentPlaceholder"),
+                onInput: (e) => {
+                  modal.fileContentDraft = e.target.value;
+                },
+              }),
+          el(
+            "div",
+            { style: { display: "flex", justifyContent: "flex-end" } },
+            el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary mg-btn-sm",
+                disabled: Boolean(modal.savingFile || modal.loadingFile),
+                onClick: () => actions.saveSkillDrawerFile(),
+              },
+              t("skills.drawerSaveFile"),
+            ),
+          ),
+        );
+
+        body.append(filesList, editorSection);
+      }
+    }
+
+    box.append(
+      header(t("skills.modalDrawerTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.close")),
+        skill
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary",
+                onClick: () => actions.openPlaygroundForSkill(skill),
+              },
+              svgIcon("play", 12),
+              t("skills.drawerTestInPlayground"),
+            )
+          : null,
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Skill Preview Before Install Drawer ----------
+  if (modal.type === "skill-preview") {
+    const preview = modal.preview || null;
+    const fileList = Array.isArray(preview?.fileList) ? preview.fileList : [];
+    const body = el("div", { className: "mg-modal-body" });
+
+    if (modal.error) {
+      body.append(el("div", { className: "mg-error-box" }, modal.error));
+    }
+
+    if (modal.loading) {
+      body.append(el("div", { className: "mg-panel mg-hint" }, t("skills.previewLoading")));
+    } else if (preview) {
+      body.append(
+        el(
+          "div",
+          { className: "mg-panel", style: { display: "flex", flexDirection: "column", gap: "6px" } },
+          el(
+            "div",
+            { className: "mg-card-title-row" },
+            el("strong", {}, preview.name || preview.slug),
+            el("span", { className: "mg-badge mg-badge-skill mg-mono" }, preview.slug),
+            preview.version ? el("span", { className: "mg-badge mg-mono" }, `v${preview.version}`) : null,
+            preview.author ? el("span", { className: "mg-badge" }, preview.author) : null,
+          ),
+          preview.description ? el("div", { className: "mg-hint" }, preview.description) : null,
+          preview.sourceUrl ? el("div", { className: "mg-card-endpoint" }, preview.sourceUrl) : null,
+          Array.isArray(preview.tags) && preview.tags.length > 0
+            ? el(
+                "div",
+                { className: "mg-market-tags" },
+                preview.tags.map((tag) => el("span", { className: "mg-badge" }, `#${tag}`)),
+              )
+            : null,
+        ),
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("skills.installCategoryLabel")),
+          makeSelect(categoryOptions(categories, t), modal.categoryId || "", (v) => {
+            modal.categoryId = v || "";
+          }),
+        ),
+        fileList.length > 0
+          ? el(
+              "div",
+              { className: "mg-panel", style: { display: "flex", flexDirection: "column", gap: "6px" } },
+              el("div", { className: "mg-detail-label" }, t("skills.previewFilesTitle", { count: fileList.length })),
+              el(
+                "div",
+                { className: "mg-skill-file-list" },
+                fileList.map((f) =>
+                  el(
+                    "div",
+                    { className: "mg-skill-file-item is-readonly" },
+                    svgIcon("fileText", 12),
+                    el("span", { className: "mg-mono mg-skill-file-path" }, f.path),
+                    el("span", { className: "mg-hint mg-mono" }, `${f.bytes ?? 0} B`),
+                  ),
+                ),
+              ),
+            )
+          : null,
+        el(
+          "div",
+          { className: "mg-field" },
+          el("label", {}, t("skills.drawerTabDoc")),
+          codeEditor({
+            value: preview.skillMd || "",
+            minHeight: "260px",
+            readOnly: true,
+          }),
+        ),
+      );
+    }
+
+    box.append(
+      header(t("skills.modalPreviewTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.close")),
+        preview
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "mg-btn mg-btn-primary",
+                disabled: Boolean(modal.busy),
+                onClick: () => actions.confirmInstallFromPreview(),
+              },
+              svgIcon("download", 12),
+              modal.busy ? t("action.installing") : t("action.install"),
+            )
+          : null,
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Scan Local AI Client Skills Drawer ----------
+  if (modal.type === "skill-local-scan") {
+    const scan = modal.scan || state.overview?.localSkillScan || { candidates: [] };
+    const candidates = Array.isArray(scan.candidates) ? scan.candidates : [];
+    const importable = candidates.filter((c) => !c.alreadyInGateway);
+    const selectedSet = modal.selected instanceof Set ? modal.selected : new Set();
+
+    const body = el(
+      "div",
+      { className: "mg-modal-body" },
+      modal.error ? el("div", { className: "mg-error-box" }, modal.error) : null,
+      el("div", { className: "mg-hint" }, t("skills.localScanHint")),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("skills.installCategoryLabel")),
+        makeSelect(categoryOptions(categories, t), modal.categoryId || "", (v) => {
+          modal.categoryId = v || "";
+        }),
+      ),
+      el(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", justifyContent: "space-between" } },
+        el(
+          "div",
+          { style: { display: "flex", gap: "6px" } },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-sm",
+              disabled: importable.length === 0,
+              onClick: () => {
+                modal.selected = new Set(importable.map((c) => c.candidateKey));
+                actions.rerender();
+              },
+            },
+            t("action.selectAll"),
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-sm mg-btn-ghost",
+              onClick: () => {
+                modal.selected = new Set();
+                actions.rerender();
+              },
+            },
+            t("action.selectNone"),
+          ),
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-sm",
+            disabled: Boolean(modal.busy),
+            onClick: () => actions.refreshLocalSkillsScan(),
+          },
+          svgIcon("refresh", 12),
+          t("action.refresh"),
+        ),
+      ),
+    );
+
+    if (candidates.length === 0) {
+      body.append(el("div", { className: "mg-panel mg-hint" }, t("skills.localScanEmpty")));
+    } else {
+      body.append(
+        el(
+          "div",
+          { className: "mg-card-list" },
+          candidates.map((cand) => {
+            const checked = selectedSet.has(cand.candidateKey);
+            const disabled = Boolean(cand.alreadyInGateway);
+            return el(
+              "label",
+              { className: `mg-preset-card ${disabled ? "is-disabled" : ""}`, style: { cursor: disabled ? "default" : "pointer" } },
+              el(
+                "div",
+                { style: { display: "flex", alignItems: "flex-start", gap: "9px", minWidth: 0, flex: "1" } },
+                el("input", {
+                  type: "checkbox",
+                  checked,
+                  disabled,
+                  style: { marginTop: "3px" },
+                  onChange: (e) => {
+                    if (e.target.checked) selectedSet.add(cand.candidateKey);
+                    else selectedSet.delete(cand.candidateKey);
+                    actions.rerender();
+                  },
+                }),
+                el(
+                  "div",
+                  { style: { minWidth: 0, flex: "1" } },
+                  el(
+                    "div",
+                    { className: "mg-card-title-row" },
+                    el("strong", {}, cand.name || cand.slug),
+                    el("span", { className: "mg-badge mg-mono" }, cand.slug),
+                    cand.fileCount > 0
+                      ? el("span", { className: "mg-badge mg-mono" }, t("skills.metaFiles", { count: cand.fileCount }))
+                      : null,
+                    disabled ? el("span", { className: "mg-badge mg-badge-ok" }, t("skills.localScanAlreadyIn")) : null,
+                  ),
+                  cand.description ? el("div", { className: "mg-card-sub" }, cand.description) : null,
+                  el(
+                    "div",
+                    { className: "mg-hint", style: { marginTop: "3px" } },
+                    t("skills.localScanFoundIn", { clients: (cand.clients || []).join(", ") }),
+                  ),
+                  el("div", { className: "mg-card-endpoint", style: { marginTop: "2px" } }, ...pathText(cand.localPath)),
+                ),
+              ),
+            );
+          }),
+        ),
+      );
+    }
+
+    box.append(
+      header(t("skills.modalLocalScanTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mg-btn mg-btn-primary",
+            disabled: Boolean(modal.busy) || selectedSet.size === 0,
+            onClick: () => actions.submitLocalSkillsImport(),
+          },
+          svgIcon("download", 12),
+          t("skills.localScanImportBtn", { count: selectedSet.size }),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
+  // ---------- Skills Market Sources Manager Drawer ----------
+  if (modal.type === "skill-sources") {
+    const sources = state.overview?.skillSources || [];
+    const d = modal.draft;
+    const typeLabel = (srcType) => {
+      if (srcType === "github") return t("skills.sourceTypeGithub");
+      if (srcType === "json-index") return t("skills.sourceTypeJson");
+      if (srcType === "skills-sh") return t("skills.sourceTypeSkillsSh");
+      return t("catalog.skillSourceBuiltin");
+    };
+
+    const body = el(
+      "div",
+      { className: "mg-modal-body" },
+      modal.error ? el("div", { className: "mg-error-box" }, modal.error) : null,
+      el("div", { className: "mg-hint" }, t("skills.sourcesHint")),
+      el(
+        "div",
+        { className: "mg-card-list" },
+        sources.map((src) => {
+          const isOn = src.enabled !== false;
+          const endpointText =
+            src.type === "github"
+              ? `${src.repo}${src.branch ? `@${src.branch}` : ""}${src.subpath ? `/${src.subpath}` : ""}`
+              : src.url || src.id;
+          return el(
+            "div",
+            { className: `mg-preset-card ${isOn ? "" : "is-disabled"}` },
+            el(
+              "div",
+              { style: { minWidth: 0, flex: "1" } },
+              el(
+                "div",
+                { className: "mg-card-title-row" },
+                el("strong", {}, src.name || src.id),
+                el(
+                  "span",
+                  { className: `mg-badge ${src.builtin ? "mg-badge-skill" : ""}` },
+                  src.builtin ? t("skills.sourceBuiltinTag") : t("skills.sourceCustomTag"),
+                ),
+                el("span", { className: "mg-badge" }, typeLabel(src.type)),
+              ),
+              el("div", { className: "mg-card-endpoint", style: { marginTop: "3px" } }, endpointText),
+              src.description ? el("div", { className: "mg-hint", style: { marginTop: "2px" } }, src.description) : null,
+            ),
+            el(
+              "div",
+              { className: "mg-card-actions" },
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: `mg-switch ${isOn ? "is-on" : ""}`,
+                  role: "switch",
+                  "aria-checked": String(isOn),
+                  "aria-label": `${src.name || src.id} ${isOn ? t("action.disable") : t("action.enable")}`,
+                  onClick: () => actions.toggleSkillSource(src.id, !isOn),
+                },
+                el("span", { className: "mg-switch-thumb" }),
+              ),
+              !src.builtin
+                ? el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "mg-icon-btn is-danger",
+                      title: t("action.delete"),
+                      "aria-label": t("action.delete"),
+                      onClick: () => actions.deleteSkillSource(src.id),
+                    },
+                    svgIcon("trash", 12),
+                  )
+                : null,
+            ),
+          );
+        }),
+      ),
+      el(
+        "div",
+        { className: "mg-panel", style: { display: "flex", flexDirection: "column", gap: "10px" } },
+        el("h4", { className: "mg-panel-title", style: { margin: 0 } }, t("skills.sourcesAddTitle")),
+        el(
+          "div",
+          { className: "mg-form-grid" },
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.name")),
+            el("input", {
+              type: "text",
+              className: "mg-input",
+              value: d.name,
+              placeholder: "My Team Skills",
+              onInput: (e) => {
+                d.name = e.target.value;
+              },
+            }),
+          ),
+          el(
+            "div",
+            { className: "mg-field" },
+            el("label", {}, t("field.transport")),
+            makeSelect(
+              [
+                { value: "github", label: t("skills.sourceTypeGithub") },
+                { value: "json-index", label: t("skills.sourceTypeJson") },
+              ],
+              d.type,
+              (v) => {
+                d.type = v;
+                actions.rerender();
+              },
+            ),
+          ),
+          ...(d.type === "github"
+            ? [
+                el(
+                  "div",
+                  { className: "mg-field mg-form-span-2" },
+                  el("label", {}, "GitHub Repo"),
+                  el("input", {
+                    type: "text",
+                    className: "mg-input mg-mono",
+                    value: d.repo,
+                    placeholder: t("skills.sourceRepoPlaceholder"),
+                    onInput: (e) => {
+                      d.repo = e.target.value;
+                    },
+                  }),
+                ),
+                el(
+                  "div",
+                  { className: "mg-field" },
+                  el("label", {}, "Branch"),
+                  el("input", {
+                    type: "text",
+                    className: "mg-input mg-mono",
+                    value: d.branch,
+                    placeholder: t("skills.sourceBranchPlaceholder"),
+                    onInput: (e) => {
+                      d.branch = e.target.value;
+                    },
+                  }),
+                ),
+                el(
+                  "div",
+                  { className: "mg-field" },
+                  el("label", {}, "Subpath"),
+                  el("input", {
+                    type: "text",
+                    className: "mg-input mg-mono",
+                    value: d.subpath,
+                    placeholder: t("skills.sourceSubpathPlaceholder"),
+                    onInput: (e) => {
+                      d.subpath = e.target.value;
+                    },
+                  }),
+                ),
+              ]
+            : [
+                el(
+                  "div",
+                  { className: "mg-field mg-form-span-2" },
+                  el("label", {}, t("field.url")),
+                  el("input", {
+                    type: "text",
+                    className: "mg-input mg-mono",
+                    value: d.url,
+                    placeholder: t("skills.sourceUrlPlaceholder"),
+                    onInput: (e) => {
+                      d.url = e.target.value;
+                    },
+                  }),
+                ),
+              ]),
+        ),
+        el(
+          "div",
+          { style: { display: "flex", justifyContent: "flex-end" } },
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mg-btn mg-btn-primary mg-btn-sm",
+              disabled: Boolean(modal.busy),
+              onClick: () => actions.submitSkillSourceModal(),
+            },
+            svgIcon("plus", 12),
+            t("action.save"),
+          ),
+        ),
+      ),
+    );
+
+    box.append(
+      header(t("skills.modalSourcesTitle")),
+      body,
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.close")),
       ),
     );
     return backdrop;

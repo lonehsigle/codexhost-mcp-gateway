@@ -496,6 +496,13 @@ export function redactExportBundle(bundle) {
       headers: redactSecretMap(f.headers),
     }));
   }
+  if (Array.isArray(clone.skillSources)) {
+    clone.skillSources = clone.skillSources.map((src) => ({
+      ...src,
+      ...(typeof src.url === "string" && src.url ? { url: redactUrlCredentials(src.url) } : {}),
+      headers: redactSecretMap(src.headers),
+    }));
+  }
   return clone;
 }
 
@@ -1151,6 +1158,90 @@ export const RSS_BUILTIN_TOOL_DEFS = [
   },
 ];
 
+/**
+ * Built-in Skills aggregation tools exposed in Mode A (fixed compact 3-tool surface
+ * regardless of how many skills are installed in the gateway, with strict category isolation).
+ */
+export const SKILLS_BUILTIN_TOOL_DEFS = [
+  {
+    toolId: "skills:builtin:list",
+    originalName: "skills_list",
+    defaultDescription:
+      "List or search enabled Agent Skills installed in the local gateway (L1 index: id, slug, name, description, category, tags, triggers, and supporting file count without loading full instructions).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: {
+          type: "string",
+          description: "Optional category slug to filter skills (locked automatically on /mcp/c/<slug> endpoints).",
+        },
+        tag: {
+          type: "string",
+          description: "Optional tag keyword to filter skills.",
+        },
+        query: {
+          type: "string",
+          description: "Optional keyword matching skill slug, name, description, tags, or triggers.",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum number of skills to return (default 40, max 100).",
+          default: 40,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    toolId: "skills:builtin:get",
+    originalName: "skills_get",
+    defaultDescription:
+      "Load the full SKILL.md instructions, frontmatter metadata, and supporting file index (L2) for a specific enabled skill.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        skill: {
+          type: "string",
+          description: "Skill identifier (skillId, slug, or exact name returned by skills_list).",
+        },
+        maxChars: {
+          type: "integer",
+          description: "Optional max characters of SKILL.md to return (default 24000, max 64000).",
+          default: 24000,
+        },
+      },
+      required: ["skill"],
+      additionalProperties: false,
+    },
+  },
+  {
+    toolId: "skills:builtin:read_file",
+    originalName: "skills_read_file",
+    defaultDescription:
+      "Read a supporting text file (references/, templates/, scripts/, etc.) bundled inside an enabled skill (L3, read-only & sandboxed).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        skill: {
+          type: "string",
+          description: "Skill identifier (skillId, slug, or exact name returned by skills_list).",
+        },
+        path: {
+          type: "string",
+          description: "Relative file path listed in skills_get (e.g. 'references/review-checklist.md').",
+        },
+        maxChars: {
+          type: "integer",
+          description: "Maximum characters to return (default 16000, max 64000).",
+          default: 16000,
+        },
+      },
+      required: ["skill", "path"],
+      additionalProperties: false,
+    },
+  },
+];
+
 function decodeBasicXmlEntities(str) {
   return String(str ?? "")
     .replaceAll("&quot;", '"')
@@ -1324,6 +1415,7 @@ export function buildCatalogSnapshot(state) {
   const upstreams = Array.isArray(state?.upstreams) ? state.upstreams : [];
   const apis = Array.isArray(state?.apis) ? state.apis : [];
   const feeds = Array.isArray(state?.feeds) ? state.feeds : [];
+  const skills = Array.isArray(state?.skills) ? state.skills : [];
   const overrides = state?.toolOverrides && typeof state.toolOverrides === "object" ? state.toolOverrides : {};
 
   const categoryById = new Map(categories.map((cat) => [cat.id, cat]));
@@ -1467,18 +1559,91 @@ export function buildCatalogSnapshot(state) {
 
   const enabledRssTools = rssTools.filter((t) => t.enabled);
 
+  // Mode A: Aggregate installed Skills into fixed compact built-in tools (L1/L2/L3 progressive delivery)
+  const activeSkills = [];
+  const activeSkillCountsBySlug = new Map();
+  const activeSkillCatIds = new Set();
+  for (const skill of skills) {
+    const cat = skill.categoryId ? categoryById.get(skill.categoryId) ?? null : null;
+    const catEnabled = cat ? cat.enabled !== false : true;
+    if (skill.enabled !== false && catEnabled) {
+      activeSkills.push(skill);
+      const slug = cat ? cat.slug : "uncategorized";
+      activeSkillCountsBySlug.set(slug, (activeSkillCountsBySlug.get(slug) || 0) + 1);
+      activeSkillCatIds.add(cat ? cat.id : null);
+    }
+  }
+
+  const skillsTools = [];
+  if (skills.length > 0) {
+    const catSummary = [...activeSkillCountsBySlug.entries()]
+      .map(([slug, count]) => `${slug} (${count})`)
+      .join(", ");
+    const scopeHint =
+      activeSkills.length > 0
+        ? ` Active skills: ${activeSkills.length}${catSummary ? ` across categories: ${catSummary}` : ""}.`
+        : " No enabled skills currently active.";
+    for (const def of SKILLS_BUILTIN_TOOL_DEFS) {
+      const ov = overrides[def.toolId] || {};
+      const toolEnabled = activeSkills.length > 0 && ov.enabled !== false;
+      const baseExposed = ov.alias?.trim()
+        ? sanitizeToolName(ov.alias.trim())
+        : sanitizeToolName(def.originalName);
+      const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+      const autoDesc =
+        def.toolId === "skills:builtin:read_file"
+          ? def.defaultDescription
+          : `${def.defaultDescription}${scopeHint}`;
+      const description = (ov.description?.trim() || autoDesc).trim();
+      const inputSchema = ensureObjectSchema(def.inputSchema);
+      const toolObj = {
+        toolId: def.toolId,
+        exposedName,
+        originalName: def.originalName,
+        sourceType: "skills",
+        sourceId: "skills-hub",
+        sourceName: "Skills Hub",
+        categoryId: null,
+        categorySlug: "skills",
+        categoryName: "Skills Hub",
+        skillsCategoryIds: [...activeSkillCatIds],
+        skillsCategorySlugs: [...activeSkillCountsBySlug.keys()],
+        activeSkillCount: activeSkills.length,
+        description,
+        inputSchema,
+        estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
+        enabled: toolEnabled,
+        upstreamEnabled: activeSkills.length > 0,
+        overrideEnabled: ov.enabled !== false,
+        hasOverride: Boolean(ov.alias || ov.description || ov.enabled === false),
+      };
+      tools.push(toolObj);
+      skillsTools.push(toolObj);
+    }
+  }
+
+  const enabledSkillsTools = skillsTools.filter((t) => t.enabled);
+
   const categoryStats = categories.map((cat) => {
-    const directTools = tools.filter((t) => t.sourceType !== "rss" && t.categoryId === cat.id);
+    const directTools = tools.filter(
+      (t) => t.sourceType !== "rss" && t.sourceType !== "skills" && t.categoryId === cat.id,
+    );
     const catFeeds = feeds.filter((f) => f.categoryId === cat.id);
     const catEnabledFeeds = cat.enabled !== false ? catFeeds.filter((f) => f.enabled !== false) : [];
+    const catSkills = skills.filter((s) => s.categoryId === cat.id);
+    const catEnabledSkills = cat.enabled !== false ? catSkills.filter((s) => s.enabled !== false) : [];
     const rssTotalInCat = catFeeds.length > 0 ? rssTools.length : 0;
     const rssEnabledInCat = catEnabledFeeds.length > 0 ? enabledRssTools.length : 0;
+    const skillsTotalInCat = catSkills.length > 0 ? skillsTools.length : 0;
+    const skillsEnabledInCat = catEnabledSkills.length > 0 ? enabledSkillsTools.length : 0;
     return {
       ...cat,
       totalFeeds: catFeeds.length,
       enabledFeeds: catEnabledFeeds.length,
-      totalTools: directTools.length + rssTotalInCat,
-      enabledTools: directTools.filter((t) => t.enabled).length + rssEnabledInCat,
+      totalSkills: catSkills.length,
+      enabledSkills: catEnabledSkills.length,
+      totalTools: directTools.length + rssTotalInCat + skillsTotalInCat,
+      enabledTools: directTools.filter((t) => t.enabled).length + rssEnabledInCat + skillsEnabledInCat,
     };
   });
 
@@ -1496,6 +1661,8 @@ export function buildCatalogSnapshot(state) {
     enabledTools,
     rssTools,
     activeFeedCount: activeFeeds.length,
+    skillsTools,
+    activeSkillCount: activeSkills.length,
     categoryStats,
     tokenBudget: {
       totalTokens,

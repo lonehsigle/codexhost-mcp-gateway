@@ -31,7 +31,7 @@ const PROGRESSIVE_META_TOOLS = [
   {
     name: "hub_search_tools",
     description:
-      "Search enabled upstream MCP tools, custom HTTP API tools, and RSS aggregation tools in the local gateway by optional category slug and keyword query.",
+      "Search enabled upstream MCP tools, custom HTTP API tools, RSS aggregation tools, and Skills Hub tools in the local gateway by optional category slug and keyword query.",
     inputSchema: {
       type: "object",
       properties: {
@@ -70,7 +70,7 @@ const PROGRESSIVE_META_TOOLS = [
   {
     name: "hub_call_tool",
     description:
-      "Execute any enabled upstream MCP tool, custom HTTP API tool, or RSS aggregation tool through the local unified gateway.",
+      "Execute any enabled upstream MCP tool, custom HTTP API tool, RSS aggregation tool, or Skills Hub tool through the local unified gateway.",
     inputSchema: {
       type: "object",
       properties: {
@@ -188,9 +188,11 @@ async function readRequestBody(req) {
 }
 
 export class LocalMcpGatewayServer {
-  constructor({ getState, executeCatalogTool, onCallLogged }) {
+  constructor({ getState, executeCatalogTool, listScopedPrompts = null, getScopedPrompt = null, onCallLogged }) {
     this.getState = getState;
     this.executeCatalogTool = executeCatalogTool;
+    this.listScopedPrompts = listScopedPrompts;
+    this.getScopedPrompt = getScopedPrompt;
     this.onCallLogged = onCallLogged;
     this.server = null;
     this.sockets = new Set();
@@ -361,6 +363,8 @@ export class LocalMcpGatewayServer {
         enabledTools: catalog.enabledTools.length,
         totalTools: catalog.tools.length,
         enabledFeeds: catalog.activeFeedCount || 0,
+        enabledSkills: catalog.activeSkillCount || 0,
+        totalSkills: Array.isArray(this.getState().skills) ? this.getState().skills.length : 0,
         categories: catalog.categoryStats.length,
       });
       return;
@@ -504,6 +508,7 @@ export class LocalMcpGatewayServer {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: {
           tools: { listChanged: true },
+          prompts: { listChanged: true },
         },
         serverInfo: {
           ...SERVER_INFO,
@@ -531,22 +536,122 @@ export class LocalMcpGatewayServer {
       return isNotification ? null : jsonRpcResult(id, result);
     }
 
+    if (method === "prompts/list") {
+      const prompts = await this.#listExposedPrompts(categorySlug);
+      return jsonRpcResult(id, { prompts });
+    }
+
+    if (method === "prompts/get") {
+      const name = String(params.name ?? "").trim();
+      const promptArgs =
+        params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+          ? params.arguments
+          : {};
+      if (!name) {
+        return jsonRpcError(id, -32602, "Missing prompt name");
+      }
+      try {
+        const result = await this.#getExposedPrompt(name, promptArgs, categorySlug);
+        return jsonRpcResult(id, result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return jsonRpcError(id, -32602, msg);
+      }
+    }
+
     return isNotification ? null : jsonRpcError(id, -32601, `Method not found: ${method}`);
+  }
+
+  #resolveTargetCategory(state, categorySlug) {
+    if (!categorySlug) return null;
+    if (categorySlug === "uncategorized") {
+      return { id: null, slug: "uncategorized", enabled: true };
+    }
+    return state.categories.find((c) => c.slug === categorySlug && c.enabled !== false) || null;
+  }
+
+  async #listExposedPrompts(categorySlug) {
+    if (typeof this.listScopedPrompts !== "function") return [];
+    const state = this.getState();
+    let execContext = {};
+    if (categorySlug) {
+      const targetCat = this.#resolveTargetCategory(state, categorySlug);
+      if (!targetCat) return [];
+      execContext = { pinnedCategorySlug: targetCat.slug, pinnedCategoryId: targetCat.id };
+    }
+    return (await this.listScopedPrompts(execContext)) || [];
+  }
+
+  async #getExposedPrompt(name, promptArgs, categorySlug) {
+    if (typeof this.getScopedPrompt !== "function") {
+      throw new Error(`Prompt not found: ${name}`);
+    }
+    const state = this.getState();
+    const scopeLabel = categorySlug ? `/mcp/c/${categorySlug}` : "/mcp";
+    let execContext = {};
+    if (categorySlug) {
+      const targetCat = this.#resolveTargetCategory(state, categorySlug);
+      if (!targetCat) {
+        throw new Error(`Unknown or disabled category: ${categorySlug}`);
+      }
+      execContext = { pinnedCategorySlug: targetCat.slug, pinnedCategoryId: targetCat.id };
+    }
+    const startedAt = Date.now();
+    try {
+      const res = await this.getScopedPrompt(name, promptArgs, execContext);
+      await this.onCallLogged?.({
+        scope: scopeLabel,
+        toolId: `prompt:${name}`,
+        toolName: name,
+        sourceType: "skills",
+        sourceName: "Skills Prompts",
+        categorySlug: execContext.pinnedCategorySlug || "skills",
+        argsPreview: safeArgsPreview(promptArgs),
+        ok: true,
+        durationMs: Date.now() - startedAt,
+        error: null,
+      });
+      return res;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await this.onCallLogged?.({
+        scope: scopeLabel,
+        toolId: `prompt:${name}`,
+        toolName: name,
+        sourceType: "skills",
+        sourceName: "Skills Prompts",
+        categorySlug: execContext.pinnedCategorySlug || "skills",
+        argsPreview: safeArgsPreview(promptArgs),
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: errMsg.slice(0, 300),
+      });
+      throw err;
+    }
   }
 
   #getCategoryScopedTools(state, catalog, targetCat) {
     const directTools = catalog.enabledTools.filter(
-      (t) => t.sourceType !== "rss" && (targetCat.id === null ? t.categoryId === null : t.categoryId === targetCat.id),
+      (t) =>
+        t.sourceType !== "rss" &&
+        t.sourceType !== "skills" &&
+        (targetCat.id === null ? t.categoryId === null : t.categoryId === targetCat.id),
     );
     const feeds = Array.isArray(state.feeds) ? state.feeds : [];
     const activeCatFeeds = feeds.filter(
       (f) => f.enabled !== false && (targetCat.id === null ? !f.categoryId : f.categoryId === targetCat.id),
     );
-    if (activeCatFeeds.length === 0) {
-      return { tools: directTools, activeCatFeeds };
-    }
-    const rssTools = catalog.enabledTools.filter((t) => t.sourceType === "rss");
-    return { tools: [...directTools, ...rssTools], activeCatFeeds };
+    const skills = Array.isArray(state.skills) ? state.skills : [];
+    const activeCatSkills = skills.filter(
+      (s) => s.enabled !== false && (targetCat.id === null ? !s.categoryId : s.categoryId === targetCat.id),
+    );
+    const rssTools = activeCatFeeds.length > 0 ? catalog.enabledTools.filter((t) => t.sourceType === "rss") : [];
+    const skillsTools = activeCatSkills.length > 0 ? catalog.enabledTools.filter((t) => t.sourceType === "skills") : [];
+    return {
+      tools: [...directTools, ...rssTools, ...skillsTools],
+      activeCatFeeds,
+      activeCatSkills,
+    };
   }
 
   #listExposedTools(categorySlug) {
@@ -554,18 +659,23 @@ export class LocalMcpGatewayServer {
     const catalog = buildCatalogSnapshot(state);
 
     if (categorySlug) {
-      const targetCat =
-        categorySlug === "uncategorized"
-          ? { id: null, slug: "uncategorized", enabled: true }
-          : state.categories.find((c) => c.slug === categorySlug && c.enabled !== false);
+      const targetCat = this.#resolveTargetCategory(state, categorySlug);
       if (!targetCat) return [];
-      const { tools, activeCatFeeds } = this.#getCategoryScopedTools(state, catalog, targetCat);
+      const { tools, activeCatFeeds, activeCatSkills } = this.#getCategoryScopedTools(state, catalog, targetCat);
       return tools.map((t) => {
         if (t.sourceType === "rss") {
           const scopedHint = `Scoped exclusively to ${activeCatFeeds.length} enabled RSS feed(s) in category "${targetCat.slug}".`;
           return {
             name: t.exposedName,
             description: `[RSS:${targetCat.slug}] ${t.description} (${scopedHint})`,
+            inputSchema: t.inputSchema,
+          };
+        }
+        if (t.sourceType === "skills") {
+          const scopedHint = `Scoped exclusively to ${activeCatSkills.length} enabled skill(s) in category "${targetCat.slug}".`;
+          return {
+            name: t.exposedName,
+            description: `[SKILLS:${targetCat.slug}] ${t.description} (${scopedHint})`,
             inputSchema: t.inputSchema,
           };
         }
@@ -597,11 +707,16 @@ export class LocalMcpGatewayServer {
     if (!categorySlug && state.gateway.rootMode === "progressive") {
       if (name === "hub_list_categories") {
         const uncategorizedDirect = catalog.enabledTools.filter(
-          (t) => t.sourceType !== "rss" && t.categoryId === null,
+          (t) => t.sourceType !== "rss" && t.sourceType !== "skills" && t.categoryId === null,
         ).length;
         const uncategorizedFeeds = (state.feeds || []).filter((f) => f.enabled !== false && !f.categoryId).length;
+        const uncategorizedSkills = (state.skills || []).filter((s) => s.enabled !== false && !s.categoryId).length;
         const enabledRssCount = (catalog.rssTools || []).filter((t) => t.enabled).length;
-        const uncategorizedCount = uncategorizedDirect + (uncategorizedFeeds > 0 ? enabledRssCount : 0);
+        const enabledSkillsToolsCount = (catalog.skillsTools || []).filter((t) => t.enabled).length;
+        const uncategorizedCount =
+          uncategorizedDirect +
+          (uncategorizedFeeds > 0 ? enabledRssCount : 0) +
+          (uncategorizedSkills > 0 ? enabledSkillsToolsCount : 0);
         const list = catalog.categoryStats
           .filter((c) => c.enabled !== false)
           .map((c) => ({
@@ -610,21 +725,24 @@ export class LocalMcpGatewayServer {
             description: c.description || "",
             enabledTools: c.enabledTools,
             ...(c.enabledFeeds > 0 ? { enabledFeeds: c.enabledFeeds } : {}),
+            ...(c.enabledSkills > 0 ? { enabledSkills: c.enabledSkills } : {}),
             directEndpoint: this.getEndpointUrl(c.slug),
           }));
         if (uncategorizedCount > 0) {
           list.push({
             slug: "uncategorized",
             name: "Uncategorized",
-            description: "Tools and feeds without an assigned category",
+            description: "Tools, feeds, and skills without an assigned category",
             enabledTools: uncategorizedCount,
             ...(uncategorizedFeeds > 0 ? { enabledFeeds: uncategorizedFeeds } : {}),
+            ...(uncategorizedSkills > 0 ? { enabledSkills: uncategorizedSkills } : {}),
             directEndpoint: this.getEndpointUrl("uncategorized"),
           });
         }
         return textToolResult({
           totalEnabledTools: catalog.enabledTools.length,
           ...(catalog.activeFeedCount > 0 ? { totalEnabledFeeds: catalog.activeFeedCount } : {}),
+          ...(catalog.activeSkillCount > 0 ? { totalEnabledSkills: catalog.activeSkillCount } : {}),
           categories: list,
         });
       }
@@ -639,13 +757,17 @@ export class LocalMcpGatewayServer {
               if (t.sourceType === "rss") {
                 const slugs = (t.rssCategorySlugs || []).map((s) => String(s).toLowerCase());
                 if (catFilter !== "rss" && !slugs.includes(catFilter)) return false;
+              } else if (t.sourceType === "skills") {
+                const slugs = (t.skillsCategorySlugs || []).map((s) => String(s).toLowerCase());
+                if (catFilter !== "skills" && !slugs.includes(catFilter)) return false;
               } else if (t.categorySlug.toLowerCase() !== catFilter) {
                 return false;
               }
             }
             if (!query) return true;
             const rssSlugs = Array.isArray(t.rssCategorySlugs) ? t.rssCategorySlugs.join(" ") : "";
-            const haystack = `${t.toolId} ${t.exposedName} ${t.originalName} ${t.sourceName} ${t.categoryName} ${rssSlugs} ${t.description}`.toLowerCase();
+            const skillsSlugs = Array.isArray(t.skillsCategorySlugs) ? t.skillsCategorySlugs.join(" ") : "";
+            const haystack = `${t.toolId} ${t.exposedName} ${t.originalName} ${t.sourceName} ${t.categoryName} ${rssSlugs} ${skillsSlugs} ${t.description}`.toLowerCase();
             return haystack.includes(query);
           })
           .slice(0, limit)
@@ -656,6 +778,7 @@ export class LocalMcpGatewayServer {
             sourceName: t.sourceName,
             category: t.categorySlug,
             ...(t.sourceType === "rss" ? { rssCategories: t.rssCategorySlugs || [] } : {}),
+            ...(t.sourceType === "skills" ? { skillCategories: t.skillsCategorySlugs || [] } : {}),
             description: t.description,
           }));
         return textToolResult({ count: matches.length, tools: matches });
@@ -674,6 +797,7 @@ export class LocalMcpGatewayServer {
           sourceName: tool.sourceName,
           category: tool.categorySlug,
           ...(tool.sourceType === "rss" ? { rssCategories: tool.rssCategorySlugs || [] } : {}),
+          ...(tool.sourceType === "skills" ? { skillCategories: tool.skillsCategorySlugs || [] } : {}),
           description: tool.description,
           inputSchema: tool.inputSchema,
         });

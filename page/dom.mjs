@@ -163,6 +163,22 @@ export function svgIcon(name, size = 15) {
       "M4 4a16 16 0 0 1 16 16",
       "M5 19a1 1 0 1 0 0.01 0",
     ],
+    book: [
+      "M4 19.5A2.5 2.5 0 0 1 6.5 17H20",
+      "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z",
+    ],
+    download: [
+      "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
+      "M7 10l5 5 5-5",
+      "M12 15V3",
+    ],
+    fileText: [
+      "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z",
+      "M14 2v6h6",
+      "M16 13H8",
+      "M16 17H8",
+      "M10 9H8",
+    ],
   };
 
   for (const d of paths[name] || paths.hub) {

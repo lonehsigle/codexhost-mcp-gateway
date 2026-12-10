@@ -16,6 +16,7 @@ const STATE_FILE = "gateway-state.json";
 const LOGS_FILE = "call-logs.json";
 const OAUTH_FILE = "oauth-tokens.json";
 const BACKUPS_DIR = "backups";
+const SKILLS_DIR = "skills";
 const MAX_LOGS = 100;
 const MAX_BACKUPS = 40;
 
@@ -93,6 +94,8 @@ export function createDefaultState() {
     upstreams: [],
     apis: [],
     feeds: [],
+    skills: [],
+    skillSources: [],
     toolOverrides: {},
     customTargets: [],
     targetPathOverrides: {},
@@ -143,6 +146,8 @@ export function normalizeState(raw) {
     upstreams: Array.isArray(raw.upstreams) ? raw.upstreams : [],
     apis: Array.isArray(raw.apis) ? raw.apis : [],
     feeds: Array.isArray(raw.feeds) ? raw.feeds : [],
+    skills: Array.isArray(raw.skills) ? raw.skills : [],
+    skillSources: Array.isArray(raw.skillSources) ? raw.skillSources : [],
     toolOverrides: safePlainRecord(raw.toolOverrides),
     customTargets: Array.isArray(raw.customTargets) ? raw.customTargets : [],
     targetPathOverrides: safePlainRecord(raw.targetPathOverrides),
@@ -175,6 +180,10 @@ export class GatewayStore {
 
   getBackupsDir(dir = this.activeDataDir) {
     return path.join(dir, BACKUPS_DIR);
+  }
+
+  getSkillsDir(dir = this.activeDataDir) {
+    return path.join(dir, SKILLS_DIR);
   }
 
   async init() {
@@ -300,6 +309,15 @@ export class GatewayStore {
         }
       } catch {
         // No backups directory yet
+      }
+      try {
+        const prevSkills = this.getSkillsDir(prevDir);
+        const info = await stat(prevSkills);
+        if (info.isDirectory()) {
+          await cp(prevSkills, this.getSkillsDir(targetDir), { recursive: true, force: false });
+        }
+      } catch {
+        // No skills directory yet
       }
     } else if (existingTargetState) {
       this.state = normalizeState(existingTargetState);

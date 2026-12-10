@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icon.png" alt="MCP Unified Gateway" width="80" height="80" />
   <h1>MCP Unified Gateway（MCP 聚合网关）</h1>
-  <p><strong>把市面上任意 MCP、HTTP API 与 RSS/Atom/Reddit 订阅源自由分类，聚合为本地唯一 MCP 网关的 CodexHost Desktop &amp; Web 跨端插件</strong></p>
+  <p><strong>把市面上任意 MCP、HTTP API、RSS/Atom/Reddit 订阅源与 Agent Skills 自由分类，聚合为本地唯一 MCP 网关的 CodexHost Desktop &amp; Web 跨端插件</strong></p>
 </div>
 
 ---
@@ -24,6 +24,10 @@
   - 自动检测未定义的 `${ENV_VAR}` 环境变量并在卡片右上角给出告警徽章；全量配置导出默认勾选 `<REDACTED>` 脱敏防止意外泄露密钥；自动备份支持恢复前在线查看完整快照源码。
 - **CodexHost Web 一级侧边栏直达 + Desktop 跨端页面 + 键盘快捷键**
   - 同时声明 `web`（通过 `api.panels.register({ placement: "main" })` 挂载至 CH Web 左侧一级导航栏）与 `page`（Codex Desktop 插件页面）双入口；支持 `/` 搜索、`N` 新增 MCP、`R` 刷新、`Esc` 关闭抽屉。
+- **Skills 多源聚合市场与统一 MCP 输出中心（固定 3 工具 + 原生 MCP Prompts）**
+  - 内置「Skills 聚合市场」一级标签页，汇聚**内置精选离线市场**、`skills.sh` 开放目录、GitHub 官方仓库（`anthropics/skills`、`openai/skills`、`vercel-labs/agent-skills`）以及自定义 GitHub / JSON 索引源；支持直接粘贴仓库或 `SKILL.md` 链接智能识别、安装前只读预览与一键更新同步。
+  - 支持一键扫描收拢本机各 AI 客户端目录（`~/.claude/skills`、`~/.codex/skills`、`~/.cursor/skills`、`~/.agents/skills` 等）中已有的 Skills，并内置右侧抽屉在线编辑 `SKILL.md` 与附属参考/模板文件（托管于 `<activeDataDir>/skills/<skillId>/`）。
+  - 无论安装多少个 Skills，对外恒定仅暴露 **3 个安全只读聚合工具**（`skills_list`、`skills_get`、`skills_read_file`，内置路径与符号链接防逃逸沙箱）与 **原生 MCP Prompts（`skill_<slug>`）**；分类直连端点 `/mcp/c/<slug>` 严格执行分类作用域硬隔离，无 Skill 的分类零污染，供任意支持 MCP 的单聊/群聊 Agent 按需懒加载使用。
 - **模式 A 零依赖 RSS / Atom / JSON Feed / Reddit 聚合与分类硬隔离**
   - 无论在网关内管理多少条 RSS 订阅源，对外恒定仅暴露 3 个精炼聚合工具（`rss_list_feeds`、`rss_fetch_feeds`、`rss_fetch_item`），支持单工具即时开关与在线调试台试跑；
   - 纯 Node 零依赖解析 RSS 2.0、Atom 1.0、JSON Feed 1.1 与 Reddit 公开 `.json`（带点赞/评论/Flair，失败自动回退 `.rss`），支持按需拉取 + 内存 TTL 缓存（不存文章库）、`${ENV_VAR}` 私有源请求头托管、SSRF 安全防护与 OPML 批量导入/导出；
