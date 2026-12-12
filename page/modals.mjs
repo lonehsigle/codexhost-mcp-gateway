@@ -11,6 +11,7 @@
 
 import {
   AUTH_TYPES,
+  buildCliInputSchema,
   buildClientSnippets,
   buildGatewayBaseUrl,
   CATEGORY_COLORS,
@@ -18,6 +19,7 @@ import {
   HTTP_METHODS,
   isSafeOAuthUrl,
   parseArgsInput,
+  parseCliArgs,
   parseCurlCommand,
   parseKeyValueLines,
   parseMcpServersJson,
@@ -59,6 +61,7 @@ export function renderModal({ state, t, actions }) {
   const isDrawer = [
     "mcp",
     "api",
+    "cli",
     "feed",
     "feed-drawer",
     "tool",
@@ -929,6 +932,111 @@ export function renderModal({ state, t, actions }) {
     return backdrop;
   }
 
+  if (modal.type === "cli") {
+    const draft = modal.draft;
+    const preview = el("div", { className: "mg-hint", "aria-live": "polite" });
+    const updatePreview = () => {
+      try {
+        const { required } = buildCliInputSchema(parseCliArgs(draft.argsText));
+        preview.textContent = required.length ? t("cli.inputs", { names: required.join(", ") }) : t("cli.fixedArgs");
+      } catch {
+        preview.textContent = t("cli.invalidArgs");
+      }
+    };
+    updatePreview();
+    const field = (key, label, placeholder, options = {}) => {
+      const { multiline = false, ...attrs } = options;
+      const control = el(multiline ? "textarea" : "input", {
+        className: multiline ? "mg-textarea" : "mg-input",
+        "aria-label": t(label),
+        value: draft[key],
+        placeholder,
+        onInput: (event) => {
+          draft[key] = event.target.value;
+          if (key === "argsText") updatePreview();
+        },
+        ...attrs,
+      });
+      return el("div", { className: "mg-field" }, el("label", {}, t(label)), control);
+    };
+    const category = makeSelect(categoryOptions(categories, t), draft.categoryId, (value) => {
+      draft.categoryId = value || null;
+    });
+    category.setAttribute("aria-label", t("field.category"));
+    const submit = () => {
+      let args;
+      try {
+        args = parseCliArgs(draft.argsText);
+        buildCliInputSchema(args);
+      } catch {
+        modal.error = t("cli.invalidArgs");
+        actions.rerender();
+        return;
+      }
+      if (draft.envText.split(/\r?\n/).some((line) => !/^\s*(?:$|#|[A-Za-z_]\w*\s*=)/.test(line))) {
+        modal.error = t("cli.invalidEnv");
+        actions.rerender();
+        return;
+      }
+      actions.submitCustomTool({ ...draft, args, env: parseKeyValueLines(draft.envText) });
+    };
+    box.append(
+      header(t(draft.id ? "modal.cliEdit" : "modal.cliCreate")),
+      el(
+        "div",
+        { className: "mg-modal-body" },
+        modal.error ? el("div", { className: "mg-error-box", role: "alert" }, modal.error) : null,
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          field("name", "field.name", "echo_text"),
+          el("div", { className: "mg-field" }, el("label", {}, t("field.category")), category),
+        ),
+        field("description", "field.description", t("cli.descriptionExample")),
+        field("command", "cli.command", "printf", { className: "mg-input mg-mono" }),
+        el(
+          "div",
+          { className: "mg-stack", style: { gap: "5px" } },
+          field("argsText", "field.args", '["%s", "{text}"]', { multiline: true }),
+          el("div", { className: "mg-hint" }, t("cli.argsHint")),
+          preview,
+        ),
+        el(
+          "div",
+          { className: "mg-grid-2" },
+          field("cwd", "field.cwd", "~/project"),
+          field("timeoutMs", "field.timeoutMs", "20000", { type: "number", min: 1000, max: 120000 }),
+        ),
+        field("envText", "field.env", "LANG=${LANG}", { multiline: true, style: { minHeight: "54px" } }),
+        el("div", { className: "mg-hint" }, t("cli.review")),
+        el(
+          "label",
+          { className: "mg-checkbox-row" },
+          el("input", {
+            type: "checkbox",
+            checked: draft.enabled,
+            onChange: (event) => {
+              draft.enabled = event.target.checked;
+              actions.rerender();
+            },
+          }),
+          t("cli.enable"),
+        ),
+      ),
+      el(
+        "div",
+        { className: "mg-modal-footer" },
+        el("button", { type: "button", className: "mg-btn", onClick: close }, t("action.cancel")),
+        el(
+          "button",
+          { type: "button", className: "mg-btn mg-btn-primary", disabled: modal.busy, onClick: submit },
+          t(draft.enabled ? "cli.saveEnabled" : "action.save"),
+        ),
+      ),
+    );
+    return backdrop;
+  }
+
   // ---------- HTTP API CRUD + cURL Parser + OpenAPI Import ----------
   if (modal.type === "api") {
     const draft = modal.draft;
@@ -1303,7 +1411,7 @@ export function renderModal({ state, t, actions }) {
         actions.rerender();
         return;
       }
-      actions.submitApiModal({
+      actions.submitCustomTool({
         ...draft,
         headers: parseKeyValueLines(draft.headersText, ":"),
         queryParams: draft.queryParamsText

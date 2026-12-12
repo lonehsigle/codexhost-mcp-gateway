@@ -93,6 +93,7 @@ export function createDefaultState() {
     categories: [],
     upstreams: [],
     apis: [],
+    clis: [],
     feeds: [],
     skills: [],
     skillSources: [],
@@ -145,6 +146,7 @@ export function normalizeState(raw) {
     categories: Array.isArray(raw.categories) ? raw.categories : [],
     upstreams: Array.isArray(raw.upstreams) ? raw.upstreams : [],
     apis: Array.isArray(raw.apis) ? raw.apis : [],
+    clis: Array.isArray(raw.clis) ? raw.clis : [],
     feeds: Array.isArray(raw.feeds) ? raw.feeds : [],
     skills: Array.isArray(raw.skills) ? raw.skills : [],
     skillSources: Array.isArray(raw.skillSources) ? raw.skillSources : [],
@@ -242,6 +244,7 @@ export class GatewayStore {
       id: generateId("log"),
       timestamp: new Date().toISOString(),
       ...entry,
+      ...(entry.sourceType === "cli" ? { argsPreview: "", error: entry.ok ? null : "CLI invocation failed" } : {}),
     };
     this.logs.unshift(record);
     if (this.logs.length > MAX_LOGS) {

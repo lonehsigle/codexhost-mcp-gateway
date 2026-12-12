@@ -17,6 +17,7 @@ import {
   findMissingEnvVars,
   FORBIDDEN_OBJ_KEYS,
   HTTP_METHODS,
+  normalizeCliConfig,
   normalizeFeedUrlInput,
   parseCurlCommand,
   parseMcpServersJson,
@@ -41,6 +42,7 @@ import { clearRegistryCache, MCP_PRESETS, searchMcpCatalog } from "./registry.mj
 import { extractFromDocumentLocal, fetchDocumentContent } from "./smart-import.mjs";
 import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
 import { executeCustomApi } from "./upstream-api.mjs";
+import { CliManager } from "./upstream-cli.mjs";
 import { UpstreamAuthRequiredError, UpstreamMcpManager } from "./upstream-mcp.mjs";
 import { RSS_PRESETS, RssManager } from "./upstream-rss.mjs";
 import {
@@ -276,6 +278,7 @@ export function createGatewayController({
   const rssManager = new RssManager({
     runtimeEnv: codexHostEnv || process.env,
   });
+  const cliManager = new CliManager({ home, runtimeEnv: codexHostEnv || process.env });
   const skillsManager = new SkillsHubManager({
     getStorageDir: () => store.activeDataDir,
     home,
@@ -468,6 +471,11 @@ export function createGatewayController({
       const apiDef = store.state.apis.find((a) => a.id === tool.sourceId);
       if (!apiDef) throw new Error(`HTTP API tool not found: ${tool.sourceId}`);
       return await executeCustomApi(apiDef, args, { runtimeEnv: codexHostEnv || process.env });
+    }
+    if (tool.sourceType === "cli") {
+      const cli = store.state.clis.find((item) => item.id === tool.sourceId);
+      if (!cli || !tool.enabled) throw new Error("CLI tool not found or disabled");
+      return await cliManager.run(cli, args);
     }
     if (tool.sourceType === "rss") {
       return await executeRssTool(tool, args, execContext);
@@ -790,6 +798,10 @@ export function createGatewayController({
       const missing = findMissingEnvVars(a, runtimeEnv);
       if (missing.length > 0) missingEnvByResource[`api:${a.id}`] = missing;
     }
+    for (const cli of store.state.clis) {
+      const missing = findMissingEnvVars(cli, runtimeEnv);
+      if (missing.length > 0) missingEnvByResource[`cli:${cli.id}`] = missing;
+    }
     for (const f of store.state.feeds || []) {
       const missing = findMissingEnvVars(f, runtimeEnv);
       if (missing.length > 0) missingEnvByResource[`rss:${f.id}`] = missing;
@@ -811,6 +823,7 @@ export function createGatewayController({
       categories: catalog.categoryStats,
       upstreams: store.state.upstreams,
       apis: store.state.apis,
+      clis: store.state.clis,
       feeds: store.state.feeds || [],
       skills: store.state.skills || [],
       skillSources: mergedSkillSources,
@@ -894,6 +907,9 @@ export function createGatewayController({
       }
       for (const a of store.state.apis) {
         if (a.categoryId === id) a.categoryId = null;
+      }
+      for (const cli of store.state.clis) {
+        if (cli.categoryId === id) cli.categoryId = null;
       }
       for (const f of store.state.feeds || []) {
         if (f.categoryId === id) f.categoryId = null;
@@ -1335,6 +1351,51 @@ export function createGatewayController({
       store.state.apis = store.state.apis.filter((a) => a.id !== id);
       if (store.state.apis.length === before) throw new Error("HTTP API tool not found");
       delete store.state.toolOverrides[`api:${id}`];
+      await store.saveState();
+      return { deletedId: id, overview: await buildOverview() };
+    });
+  }
+
+  async function saveCli(params = {}) {
+    return serialize(async () => {
+      const existing = store.state.clis.find((item) => item.id === params.id);
+      if (params.id && !existing) throw new Error("CLI tool not found");
+      const categoryId = params.categoryId || null;
+      if (categoryId && !store.state.categories.some((cat) => cat.id === categoryId)) {
+        throw new Error("CLI category not found");
+      }
+      const now = new Date().toISOString();
+      const cli = {
+        ...normalizeCliConfig(params),
+        id: existing?.id || generateId("cli"),
+        categoryId,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
+      if (existing) Object.assign(existing, cli);
+      else store.state.clis.push(cli);
+      await store.saveState();
+      return { cli, overview: await buildOverview() };
+    });
+  }
+
+  async function toggleCli({ id, enabled } = {}) {
+    return serialize(async () => {
+      const cli = store.state.clis.find((item) => item.id === id);
+      if (!cli) throw new Error("CLI tool not found");
+      cli.enabled = enabled === undefined ? !cli.enabled : enabled === true;
+      cli.updatedAt = new Date().toISOString();
+      await store.saveState();
+      return { cli, overview: await buildOverview() };
+    });
+  }
+
+  async function deleteCli({ id } = {}) {
+    return serialize(async () => {
+      const index = store.state.clis.findIndex((item) => item.id === id);
+      if (index < 0) throw new Error("CLI tool not found");
+      store.state.clis.splice(index, 1);
+      delete store.state.toolOverrides[`cli:${id}`];
       await store.saveState();
       return { deletedId: id, overview: await buildOverview() };
     });
@@ -2052,6 +2113,7 @@ export function createGatewayController({
         !(
           toolId.startsWith("mcp:") ||
           toolId.startsWith("api:") ||
+          toolId.startsWith("cli:") ||
           toolId.startsWith("rss:builtin:") ||
           toolId.startsWith("skills:builtin:")
         )
@@ -2616,6 +2678,7 @@ export function createGatewayController({
       categories: store.state.categories,
       upstreams: store.state.upstreams,
       apis: store.state.apis,
+      clis: store.state.clis,
       feeds: store.state.feeds || [],
       skills: exportedSkills,
       skillSources: store.state.skillSources || [],
@@ -2636,6 +2699,7 @@ export function createGatewayController({
       const catIdMap = new Map();
       const upstreamIdMap = new Map();
       const apiIdMap = new Map();
+      const cliIdMap = new Map();
       let redactedCount = 0;
 
       const nextCategories = replace ? [] : [...store.state.categories];
@@ -2691,6 +2755,22 @@ export function createGatewayController({
         if (api.id) apiIdMap.set(String(api.id), newId);
         redactedCount += sanitized.redactedCount;
         nextApis.push(sanitized.record);
+      }
+
+      const nextClis = replace ? [] : [...store.state.clis];
+      for (const raw of Array.isArray(parsed.clis) ? parsed.clis : []) {
+        const config = normalizeCliConfig(raw);
+        const id = generateId("cli");
+        if (raw.id) cliIdMap.set(String(raw.id), id);
+        nextClis.push({
+          ...config,
+          id,
+          enabled: false,
+          categoryId: catIdMap.get(String(raw.categoryId ?? "")) ?? null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        redactedCount += countRedactedValues(config.env) + countRedactedInTextOrList(config.args);
       }
 
       const nextFeeds = replace ? [] : [...(store.state.feeds || [])];
@@ -2787,6 +2867,9 @@ export function createGatewayController({
             const oldApiId = rawKey.slice(4);
             const newApiId = apiIdMap.get(oldApiId);
             if (newApiId) mappedKey = `api:${newApiId}`;
+          } else if (rawKey.startsWith("cli:")) {
+            const newCliId = cliIdMap.get(rawKey.slice(4));
+            if (newCliId) mappedKey = `cli:${newCliId}`;
           } else if (rawKey.startsWith("rss:builtin:") || rawKey.startsWith("skills:builtin:")) {
             mappedKey = rawKey;
           }
@@ -2847,6 +2930,7 @@ export function createGatewayController({
       store.state.categories = nextCategories;
       store.state.upstreams = nextUpstreams;
       store.state.apis = nextApis;
+      store.state.clis = nextClis;
       store.state.feeds = nextFeeds;
       store.state.skills = nextSkills;
       store.state.skillSources = nextSkillSources;
@@ -2867,6 +2951,7 @@ export function createGatewayController({
     clearRegistryCache();
     rssManager.clear();
     skillsManager.clearCache();
+    cliManager.dispose();
     await smartSessionManager.dispose();
     oauthManager.dispose();
     mcpManager.dispose();
@@ -2892,6 +2977,9 @@ export function createGatewayController({
     importOpenApi,
     toggleApi,
     deleteApi,
+    saveCli,
+    toggleCli,
+    deleteCli,
     saveFeed,
     toggleFeed,
     deleteFeed,
@@ -2990,6 +3078,9 @@ export async function activate(ctx) {
   ctx.handle("apis/import-openapi", wrap((p) => controller.importOpenApi(p)));
   ctx.handle("apis/toggle", wrap((p) => controller.toggleApi(p)));
   ctx.handle("apis/delete", wrap((p) => controller.deleteApi(p)));
+  ctx.handle("clis/save", wrap((params) => controller.saveCli(params)));
+  ctx.handle("clis/toggle", wrap((params) => controller.toggleCli(params)));
+  ctx.handle("clis/delete", wrap((params) => controller.deleteCli(params)));
   ctx.handle("feeds/save", wrap((p) => controller.saveFeed(p)));
   ctx.handle("feeds/toggle", wrap((p) => controller.toggleFeed(p)));
   ctx.handle("feeds/delete", wrap((p) => controller.deleteFeed(p)));

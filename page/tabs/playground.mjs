@@ -6,7 +6,7 @@ import { buildSampleArgsFromSchema, el, formatShortTime, svgIcon } from "../dom.
 
 export function renderPlaygroundTab({ state, t, actions }) {
   const overview = state.overview;
-  const tools = overview.tools || [];
+  const tools = (overview.tools || []).filter((tool) => tool.sourceType !== "cli" || tool.enabled);
   const logs = overview.logs || [];
 
   if (tools.length === 0) {

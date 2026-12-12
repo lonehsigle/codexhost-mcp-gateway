@@ -32,7 +32,7 @@ const PROGRESSIVE_META_TOOLS = [
   {
     name: "hub_search_tools",
     description:
-      "Search enabled upstream MCP tools, custom HTTP API tools, RSS aggregation tools, and Skills Hub tools in the local gateway by optional category slug and keyword query.",
+      "Search enabled MCP, HTTP API, local CLI, RSS, and Skills Hub tools in the gateway by optional category slug and keyword query.",
     inputSchema: {
       type: "object",
       properties: {
@@ -71,7 +71,7 @@ const PROGRESSIVE_META_TOOLS = [
   {
     name: "hub_call_tool",
     description:
-      "Execute any enabled upstream MCP tool, custom HTTP API tool, RSS aggregation tool, or Skills Hub tool through the local unified gateway.",
+      "Execute an enabled MCP, HTTP API, local CLI, RSS, or Skills Hub tool through the local unified gateway.",
     inputSchema: {
       type: "object",
       properties: {

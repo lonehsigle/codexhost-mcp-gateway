@@ -1059,15 +1059,35 @@ export async function mount(root, api) {
       render();
     },
 
-    submitApiModal: async (payload) => {
+    openCliModal: (cli, enable = false) => {
+      const selected = ["all", "uncategorized"].includes(state.selectedCategory) ? null : state.selectedCategory;
+      state.modal = {
+        type: "cli",
+        draft: {
+          id: cli?.id || "",
+          name: cli?.name || "",
+          categoryId: cli ? cli.categoryId : selected,
+          description: cli?.description || "",
+          command: cli?.command || "",
+          argsText: cli?.args?.length ? JSON.stringify(cli.args, null, 2) : "",
+          cwd: cli?.cwd || "",
+          envText: formatKeyValueLines(cli?.env),
+          timeoutMs: cli?.timeoutMs || 20_000,
+          enabled: enable || cli?.enabled === true,
+        },
+      };
+      render();
+    },
+
+    submitCustomTool: async (payload) => {
       const modal = state.modal;
-      if (!modal) return;
+      if (!modal || modal.busy) return;
       modal.busy = true;
       render();
       try {
-        const res = await invoke("apis/save", payload);
+        const res = await invoke(modal.type === "cli" ? "clis/save" : "apis/save", payload);
         applyOverview(res.overview);
-        state.modal = null;
+        if (state.modal === modal) state.modal = null;
         toast(t("toast.saved"));
       } catch (err) {
         modal.busy = false;
@@ -1097,9 +1117,10 @@ export async function mount(root, api) {
       render();
     },
 
-    toggleApi: async (id) => {
+    toggleCustomTool: async (kind, resource) => {
+      if (kind === "cli" && !resource.enabled) return actions.openCliModal(resource, true);
       try {
-        const res = await invoke("apis/toggle", { id });
+        const res = await invoke(`${kind}s/toggle`, { id: resource.id, enabled: resource.enabled === false });
         applyOverview(res.overview);
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), true);
@@ -1107,14 +1128,14 @@ export async function mount(root, api) {
       render();
     },
 
-    confirmDeleteApi: (apiDef) => {
+    confirmDeleteCustomTool: (kind, resource) => {
       state.modal = {
         type: "confirm",
         title: t("action.delete"),
-        message: t("catalog.confirmDeleteApi", { name: apiDef.name }),
+        message: t(kind === "cli" ? "catalog.confirmDeleteCli" : "catalog.confirmDeleteApi", { name: resource.name }),
         onConfirm: async () => {
           try {
-            const res = await invoke("apis/delete", { id: apiDef.id });
+            const res = await invoke(`${kind}s/delete`, { id: resource.id });
             applyOverview(res.overview);
             toast(t("toast.deleted"));
           } catch (err) {
@@ -2494,6 +2515,12 @@ export async function mount(root, api) {
           ),
           el(
             "button",
+            { type: "button", className: "mg-btn", onClick: () => actions.openCliModal(null) },
+            svgIcon("terminal", 13),
+            t("action.addCli"),
+          ),
+          el(
+            "button",
             {
               type: "button",
               className: "mg-btn",
@@ -2595,6 +2622,7 @@ export async function mount(root, api) {
     const resourceCount = overview
       ? (overview.upstreams?.length || 0) +
         (overview.apis?.length || 0) +
+        (overview.clis?.length || 0) +
         (overview.feeds?.length || 0) +
         (overview.skills?.length || 0)
       : 0;

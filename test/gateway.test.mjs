@@ -40,6 +40,7 @@ import { clearRegistryCache, MCP_PRESETS, resolveSmartMcpInput, searchMcpCatalog
 import { extractFromDocumentLocal, parseAndNormalizeAiExtraction } from "../backend/smart-import.mjs";
 import { atomicWriteJson, GatewayStore } from "../backend/store.mjs";
 import { applyJsonBodyTemplate, executeCustomApi } from "../backend/upstream-api.mjs";
+import { CliManager } from "../backend/upstream-cli.mjs";
 import { preflightStdioConfig, UpstreamMcpManager, UpstreamRpcError } from "../backend/upstream-mcp.mjs";
 import {
   assertSafePublicUrl,
@@ -60,13 +61,17 @@ import {
 import { PLUGIN_VERSION } from "../backend/version.mjs";
 import { MESSAGES } from "../shared/i18n.mjs";
 import {
+  buildCatalogSnapshot,
+  buildCliInputSchema,
   buildGatewayBaseUrl,
   buildOpmlXml,
   extractPathParams,
   findMissingEnvVars,
   formatHostForUrl,
   isSafeOAuthUrl,
+  normalizeCliConfig,
   normalizeFeedUrlInput,
+  parseCliArgs,
   parseCurlCommand,
   parseMcpServersJson,
   parseOpenApiSpec,
@@ -522,6 +527,160 @@ test("full gateway lifecycle: CRUD, stdio+HTTP MCP & HTTP API aggregation, progr
     await mocks.close();
     await rm(tmpBase, { recursive: true, force: true });
   }
+});
+
+test("CLI templates only bind declared string values and keep local settings private", async () => {
+  const args = parseCliArgs("search\n--query={text}\n--\n{text}\n${LANG}");
+  assert.deepEqual(buildCliInputSchema(args), {
+    type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false,
+  });
+  assert.deepEqual(parseCliArgs('["a b", "", "{input}"]'), ["a b", "", "{input}"]);
+  const templates = ["--token={value}", "--password", "{password}", "--api-key=${KEY}"];
+  assert.deepEqual(redactExportBundle({ clis: [{ args: templates }] }).clis[0].args, templates);
+  assert.throws(() => parseCliArgs('["unfinished"'), SyntaxError);
+  for (const template of ["{constructor}", "{__proto__}", "{foo}/bar", "{a}{b}", "bad\0arg", 1]) {
+    assert.throws(() => buildCliInputSchema([template]));
+  }
+  assert.throws(() => normalizeCliConfig({ name: "demo", command: "{program}" }), /executable/);
+  assert.throws(() => normalizeCliConfig({ name: "demo", command: "node", cwd: "{dir}" }), /directory/);
+  assert.throws(() => normalizeCliConfig({ name: "demo", command: "node", env: { "A=B": "c" } }), /environment/);
+  const manager = new CliManager({ home: repoRoot, runtimeEnv: { LOCAL_MESSAGE: "from-config", PRIVATE_VALUE: "hidden" } });
+  const cli = normalizeCliConfig({
+    name: "demo",
+    command: process.execPath,
+    args: ["-e", "console.log(JSON.stringify([process.argv.slice(1), process.env.MESSAGE, process.env.PRIVATE_VALUE]))", "--", "--query={text}", "{text}", "${LOCAL_MESSAGE}"],
+    env: { MESSAGE: "${LOCAL_MESSAGE}" },
+    enabled: true,
+  });
+  const text = "--literal $& ${PRIVATE_VALUE} | test && a b\n你好";
+  const result = await manager.run(cli, { text });
+  assert.deepEqual(JSON.parse(result.content[0].text), [[`--query=${text}`, text, "from-config"], "from-config", null]);
+  for (const invalid of [{}, { text: 1 }, { text: ["x"] }, { text: "\0" }, { text, command: "another" }, []]) {
+    await assert.rejects(manager.run(cli, invalid), /CLI argument/);
+  }
+  await assert.rejects(manager.run({ ...cli, args: ["{text}"] }, { text: "--version" }), /cannot start/);
+  await assert.rejects(manager.run({ ...cli, env: { LANG: "${NOT_SET}" } }, { text }), /NOT_SET/);
+});
+
+test("CLI tools keep existing RSS and Skills tool names stable on collision", () => {
+  const names = ["rss_list_feeds", "skills_list"];
+  const { tools } = buildCatalogSnapshot({
+    feeds: [{ id: "feed" }],
+    skills: [{ id: "skill" }],
+    clis: names.map((name) => ({ id: name, name, args: [], enabled: true })),
+  });
+  for (const name of names) {
+    assert.equal(tools.find((tool) => tool.exposedName === name)?.sourceType, name.split("_")[0]);
+    const cli = tools.find((tool) => tool.toolId === `cli:${name}`);
+    assert.ok(cli?.enabled && cli.exposedName !== name);
+  }
+});
+
+test("CLI gateway lifecycle, category isolation, playground, overrides and disabled bundle import", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "mcp-gateway-cli-"));
+  const dataDir = path.join(home, "data");
+  const controller = createGatewayController({ dataDir, home, codexHostEnv: {} });
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.port = 0;
+    const { endpointUrl } = await controller.gatewayServer.start();
+    const token = controller.store.state.gateway.token;
+    const rpc = async (scope, method, params = {}) => {
+      const response = await rpcPost(endpointUrl + scope, { jsonrpc: "2.0", id: 1, method, params }, token);
+      assert.equal(response.status, 200);
+      return response.body.result;
+    };
+    const { category } = await controller.saveCategory({ name: "Local" });
+    const config = {
+      name: "print_text",
+      categoryId: category.id,
+      command: process.execPath,
+      args: ["-e", "console.log(JSON.stringify([process.argv[1],process.cwd()]))", "--", "{text}", "--token", "private-arg"],
+      env: { API_KEY: "private-env", MESSAGE: "${MISSING_VALUE}" },
+      cwd: "~",
+    };
+    const { cli, overview } = await controller.saveCli(config);
+    const toolId = `cli:${cli.id}`;
+    assert.equal(cli.enabled, false);
+    assert.deepEqual(overview.missingEnvByResource[toolId], ["MISSING_VALUE"]);
+    assert.equal(overview.enabledToolCount, 0);
+    await assert.rejects(controller.testTool({ toolId, arguments: { text: "test" } }), /disabled/);
+    const edited = await controller.saveCli({ ...cli, env: { API_KEY: "private-env" }, enabled: true });
+    assert.equal(edited.overview.clis.length, 1);
+    assert.equal(edited.overview.categories[0].enabledTools, 1);
+    assert.equal(edited.overview.missingEnvByResource[toolId], undefined);
+    const search = await rpc("", "tools/call", { name: "hub_search_tools", arguments: { query: "print_text" } });
+    assert.equal(JSON.parse(search.content[0].text).tools[0].toolId, toolId);
+    const list = await rpc("/c/local", "tools/list");
+    assert.deepEqual(list.tools[0].inputSchema.required, ["text"]);
+    assert.doesNotMatch(JSON.stringify(list), /private-arg|private-env|process\.cwd/);
+    const call = { name: "print_text", arguments: { text: "private-input" } };
+    const direct = await rpc("/c/local", "tools/call", call);
+    const [echoed, cwd] = JSON.parse(direct.content[0].text);
+    assert.equal(echoed, call.arguments.text);
+    assert.equal(path.basename(cwd), path.basename(home));
+    assert.equal((await rpc("/c/uncategorized", "tools/call", call)).isError, true);
+    const progressive = await rpc("", "tools/call", { name: "hub_call_tool", arguments: { toolId, arguments: call.arguments } });
+    assert.deepEqual(progressive, direct);
+    assert.equal((await rpc("/c/local", "tools/call", { ...call, arguments: {} })).isError, true);
+    const playground = await controller.testTool({ toolId, arguments: call.arguments });
+    assert.deepEqual(playground.result, direct);
+    assert.doesNotMatch(JSON.stringify(playground.logs), /private-input|private-env|private-arg/);
+    await controller.saveToolOverride({ toolId, alias: "local_echo", categoryId: category.id, enabled: false });
+    assert.equal((await rpc("/c/local", "tools/list")).tools.length, 0);
+    await controller.saveToolOverride({ toolId, enabled: true });
+    await controller.updateGatewayConfig({ rootMode: "direct" });
+    assert.equal((await rpc("", "tools/list")).tools[0].name, "local_echo");
+    const reloaded = await new GatewayStore(dataDir, { home }).init();
+    assert.equal(reloaded.clis[0].enabled, true);
+    await controller.saveCategory({ ...category, enabled: false });
+    await assert.rejects(controller.testTool({ toolId, arguments: call.arguments }), /disabled/);
+    await controller.saveCategory(category);
+    const bundle = controller.exportBundle();
+    assert.doesNotMatch(JSON.stringify(bundle), /private-env|private-arg/);
+    assert.equal(bundle.clis[0].args.at(-1), "<REDACTED>");
+    assert.equal(bundle.clis[0].env.API_KEY, "<REDACTED>");
+    const imported = await controller.importBundle({ jsonText: JSON.stringify(bundle), replace: true });
+    const restored = imported.overview.clis[0];
+    assert.equal(imported.redactedCount, 2);
+    assert.notEqual(restored.id, cli.id);
+    assert.equal(restored.categoryId, imported.overview.categories[0].id);
+    assert.equal(restored.enabled, false);
+    assert.equal(imported.overview.tools[0].exposedName, "local_echo");
+    assert.equal(imported.overview.tools[0].enabled, false);
+    await controller.toggleCli({ id: restored.id, enabled: true });
+    await controller.deleteCategory({ id: restored.categoryId });
+    assert.equal((await rpc("/c/uncategorized", "tools/list")).tools[0].name, "local_echo");
+    await controller.toggleCli({ id: restored.id });
+    assert.equal((await rpc("", "tools/list")).tools.length, 0);
+    const deleted = await controller.deleteCli({ id: restored.id });
+    assert.deepEqual(deleted.overview.toolOverrides, {});
+    assert.deepEqual(deleted.overview.clis, []);
+  } finally {
+    await controller.dispose();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI reports exit status, missing executables, output limits, timeout and disposal", async () => {
+  const manager = new CliManager({ home: repoRoot, runtimeEnv: {} });
+  const run = (script) => manager.run(normalizeCliConfig({
+    name: "fixture", command: process.execPath, args: ["-e", script], timeoutMs: 1000, enabled: true,
+  }), {});
+  const failed = await run('console.error("diagnostic"); process.exitCode = 7');
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /code 7/);
+  assert.match(failed.content[1].text, /diagnostic/);
+  await assert.rejects(manager.run(normalizeCliConfig({
+    name: "missing", command: path.join(repoRoot, "nonexistent-cli"), enabled: true,
+  }), {}), /ENOENT/);
+  await assert.rejects(run('process.stdout.write("a".repeat(300000)); process.stderr.write("b".repeat(300000))'), /512 KiB/);
+  await assert.rejects(run("setTimeout(() => {}, 60000)"), /timed out/);
+  const pending = run("setTimeout(() => {}, 60000)");
+  manager.dispose();
+  await assert.rejects(pending, /cancelled/);
+  assert.equal(manager.active.size, 0);
+  await assert.rejects(run("console.log(1)"), /disposed/);
 });
 
 test("packed extension ZIP exists and satisfies CodexHost manifestVersion 2 limits", async () => {

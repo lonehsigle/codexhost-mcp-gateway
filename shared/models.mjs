@@ -117,6 +117,65 @@ export function parseArgsInput(raw) {
     .filter(Boolean);
 }
 
+export function parseCliArgs(raw) {
+  if (Array.isArray(raw)) return raw;
+  const text = String(raw ?? "").trim();
+  return text.startsWith("[") ? JSON.parse(text) : parseArgsInput(text);
+}
+
+export function cliArgName(template) {
+  const match = /^(?:--[\w.-]+=)?\{([A-Za-z_][\w.-]*)\}$/.exec(template);
+  return match?.[1] ?? null;
+}
+
+export function buildCliInputSchema(args) {
+  if (!Array.isArray(args)) throw new Error("CLI arguments must be an array");
+  const properties = {};
+  for (const template of args) {
+    if (typeof template !== "string" || template.includes("\0")) throw new Error("Invalid CLI argument");
+    const name = cliArgName(template);
+    if (name && !FORBIDDEN_OBJ_KEYS.has(name)) {
+      properties[name] = { type: "string" };
+    } else if (name || /(?<!\$)\{[\w.-]+\}/.test(template)) {
+      throw new Error("Use {name} or --option={name} for each CLI input");
+    }
+  }
+  return { type: "object", properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+export function normalizeCliConfig(raw) {
+  const name = String(raw?.name ?? "").trim();
+  const command = String(raw?.command ?? "").trim();
+  const cwd = String(raw?.cwd ?? "").trim();
+  if (!name) throw new Error("CLI tool name is required");
+  if (!command || /[\r\n\0]|(?<!\$)\{/.test(command) || (/\s/.test(command) && !/[\\/]/.test(command))) {
+    throw new Error("Specify a fixed executable name or path and put arguments in the separate field");
+  }
+  if (/[\r\n\0]|(?<!\$)\{/.test(cwd)) throw new Error("Invalid CLI working directory");
+  const args = raw.args ?? [];
+  buildCliInputSchema(args);
+  if (raw.env != null && (typeof raw.env !== "object" || Array.isArray(raw.env))) {
+    throw new Error("CLI environment must be an object");
+  }
+  const env = {};
+  for (const [key, value] of Object.entries(raw.env ?? {})) {
+    if (FORBIDDEN_OBJ_KEYS.has(key) || !/^[A-Za-z_][A-Za-z_0-9]*$/.test(key) || typeof value !== "string" || /[\0\r\n]/.test(value)) {
+      throw new Error("Invalid CLI environment variable");
+    }
+    env[key] = value;
+  }
+  return {
+    name,
+    description: String(raw.description ?? "").trim(),
+    command,
+    args: [...args],
+    cwd,
+    env,
+    timeoutMs: Math.min(Math.max(Math.round(Number(raw.timeoutMs) || 20_000), 1000), 120_000),
+    enabled: raw.enabled === true,
+  };
+}
+
 export function extractPathParams(urlTemplate) {
   const found = [];
   const seen = new Set();
@@ -487,6 +546,13 @@ export function redactExportBundle(bundle) {
                 : {}),
             }
           : { type: "none" },
+    }));
+  }
+  if (Array.isArray(clone.clis)) {
+    clone.clis = clone.clis.map((cli) => ({
+      ...cli,
+      args: redactArgsList(cli.args).map((value, index) => cliArgName(cli.args[index]) ? cli.args[index] : value),
+      env: redactSecretMap(cli.env),
     }));
   }
   if (Array.isArray(clone.feeds)) {
@@ -1414,6 +1480,7 @@ export function buildCatalogSnapshot(state) {
   const categories = Array.isArray(state?.categories) ? state.categories : [];
   const upstreams = Array.isArray(state?.upstreams) ? state.upstreams : [];
   const apis = Array.isArray(state?.apis) ? state.apis : [];
+  const clis = Array.isArray(state?.clis) ? state.clis : [];
   const feeds = Array.isArray(state?.feeds) ? state.feeds : [];
   const skills = Array.isArray(state?.skills) ? state.skills : [];
   const overrides = state?.toolOverrides && typeof state.toolOverrides === "object" ? state.toolOverrides : {};
@@ -1459,28 +1526,28 @@ export function buildCatalogSnapshot(state) {
     }
   }
 
-  for (const api of apis) {
-    const toolId = `api:${api.id}`;
+  const addCustomTool = (resource, sourceType) => {
+    const isCli = sourceType === "cli";
+    const toolId = `${sourceType}:${resource.id}`;
     const ov = overrides[toolId] || {};
-    const resolvedCatId = ov.categoryId !== undefined ? ov.categoryId : api.categoryId || null;
+    const resolvedCatId = ov.categoryId !== undefined ? ov.categoryId : resource.categoryId || null;
     const cat = resolvedCatId ? categoryById.get(resolvedCatId) ?? null : null;
     const catEnabled = cat ? cat.enabled !== false : true;
-    const toolEnabled = api.enabled !== false && catEnabled && ov.enabled !== false;
-    const baseExposed = ov.alias?.trim()
-      ? sanitizeToolName(ov.alias.trim())
-      : sanitizeToolName(api.name);
+    const upstreamEnabled = isCli ? resource.enabled === true : resource.enabled !== false;
+    const toolEnabled = upstreamEnabled && catEnabled && ov.enabled !== false;
+    const baseExposed = sanitizeToolName(ov.alias?.trim() || resource.name);
     const exposedName = makeUniqueName(baseExposed, usedExposedNames);
-    const description = (ov.description?.trim() || api.description || `${api.method} ${api.url}`).trim();
-    const inputSchema = ensureObjectSchema(api.inputSchema);
+    const fallback = isCli ? `Local CLI tool ${resource.name}` : `${resource.method} ${resource.url}`;
+    const description = (ov.description?.trim() || resource.description || fallback).trim();
+    const inputSchema = isCli ? buildCliInputSchema(resource.args) : ensureObjectSchema(resource.inputSchema);
     tools.push({
       toolId,
       exposedName,
-      originalName: api.name,
-      sourceType: "api",
-      sourceId: api.id,
-      sourceName: api.name,
-      method: api.method,
-      url: api.url,
+      originalName: resource.name,
+      sourceType,
+      sourceId: resource.id,
+      sourceName: resource.name,
+      ...(isCli ? {} : { method: resource.method, url: resource.url }),
       categoryId: cat ? cat.id : null,
       categorySlug: cat ? cat.slug : "uncategorized",
       categoryName: cat ? cat.name : "Uncategorized",
@@ -1488,11 +1555,12 @@ export function buildCatalogSnapshot(state) {
       inputSchema,
       estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
       enabled: toolEnabled,
-      upstreamEnabled: api.enabled !== false,
+      upstreamEnabled,
       overrideEnabled: ov.enabled !== false,
       hasOverride: Boolean(ov.alias || ov.description || ov.categoryId !== undefined || ov.enabled === false),
     });
-  }
+  };
+  for (const api of apis) addCustomTool(api, "api");
 
   // Mode A: Aggregate RSS feeds into fixed compact built-in tools
   const activeFeeds = [];
@@ -1623,6 +1691,7 @@ export function buildCatalogSnapshot(state) {
   }
 
   const enabledSkillsTools = skillsTools.filter((t) => t.enabled);
+  for (const cli of clis) addCustomTool(cli, "cli");
 
   const categoryStats = categories.map((cat) => {
     const directTools = tools.filter(

@@ -333,7 +333,7 @@ export function renderSettingsTab({ state, t, actions }) {
       el("textarea", {
         className: "mg-textarea",
         style: { minHeight: "96px" },
-        placeholder: '{"categories":[...],"upstreams":[...],"apis":[...],"feeds":[...],"skills":[...]}',
+        placeholder: '{"categories":[...],"upstreams":[...],"apis":[...],"clis":[...],"feeds":[...],"skills":[...]}',
         value: state.importBundleText,
         onInput: (e) => {
           state.importBundleText = e.target.value;

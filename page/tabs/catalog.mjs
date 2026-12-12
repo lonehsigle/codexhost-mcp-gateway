@@ -31,8 +31,10 @@ export function renderCatalogTab({ state, t, actions }) {
   const categories = overview.categories || [];
   const upstreams = overview.upstreams || [];
   const apis = overview.apis || [];
+  const clis = overview.clis || [];
   const feeds = overview.feeds || [];
   const skills = overview.skills || [];
+  const resources = [...upstreams, ...apis, ...clis, ...feeds, ...skills];
   const allTools = overview.tools || [];
   const rssTools = allTools.filter((tool) => tool.sourceType === "rss");
   const skillsTools = allTools.filter((tool) => tool.sourceType === "skills");
@@ -41,15 +43,12 @@ export function renderCatalogTab({ state, t, actions }) {
   const catById = new Map(categories.map((c) => [c.id, c]));
   const newLocalCount = overview.localScan?.newImportableCount || 0;
 
-  const uncategorizedCount =
-    upstreams.filter((u) => !u.categoryId).length +
-    apis.filter((a) => !a.categoryId).length +
-    feeds.filter((f) => !f.categoryId).length +
-    skills.filter((s) => !s.categoryId).length;
-  const totalResources = upstreams.length + apis.length + feeds.length + skills.length;
+  const uncategorizedCount = resources.filter((item) => !item.categoryId).length;
+  const totalResources = resources.length;
   const attentionCount =
     upstreams.filter((u) => upstreamNeedsAttention(u, oauthMap, missingEnvMap)).length +
     apis.filter((a) => a.enabled !== false && (missingEnvMap[`api:${a.id}`] || []).length > 0).length +
+    clis.filter((cli) => cli.enabled && missingEnvMap[`cli:${cli.id}`]?.length).length +
     feeds.filter((f) => feedNeedsAttention(f, missingEnvMap)).length;
   const enabledUpstreams = upstreams.filter((u) => u.enabled !== false);
 
@@ -94,11 +93,7 @@ export function renderCatalogTab({ state, t, actions }) {
   );
 
   for (const cat of categories) {
-    const resourceCount =
-      upstreams.filter((u) => u.categoryId === cat.id).length +
-      apis.filter((a) => a.categoryId === cat.id).length +
-      feeds.filter((f) => f.categoryId === cat.id).length +
-      skills.filter((s) => s.categoryId === cat.id).length;
+    const resourceCount = resources.filter((item) => item.categoryId === cat.id).length;
     catList.append(
       el(
         "div",
@@ -302,6 +297,7 @@ export function renderCatalogTab({ state, t, actions }) {
       el("option", { value: "all", selected: state.typeFilter === "all" }, t("catalog.filterAll")),
       el("option", { value: "mcp", selected: state.typeFilter === "mcp" }, t("catalog.filterMcp")),
       el("option", { value: "api", selected: state.typeFilter === "api" }, t("catalog.filterApi")),
+      el("option", { value: "cli", selected: state.typeFilter === "cli" }, t("catalog.filterCli")),
       el("option", { value: "rss", selected: state.typeFilter === "rss" }, t("catalog.filterRss")),
       el("option", { value: "skills", selected: state.typeFilter === "skills" }, t("catalog.filterSkills")),
     ),
@@ -335,7 +331,7 @@ export function renderCatalogTab({ state, t, actions }) {
     if (state.statusFilter === "disabled" && item.enabled !== false) return false;
     if (state.statusFilter === "attention") {
       if (kind === "mcp" && !upstreamNeedsAttention(item, oauthMap, missingEnvMap)) return false;
-      if (kind === "api" && !(item.enabled !== false && (missingEnvMap[`api:${item.id}`] || []).length > 0)) {
+      if ((kind === "api" || kind === "cli") && (item.enabled === false || !missingEnvMap[`${kind}:${item.id}`]?.length)) {
         return false;
       }
       if (kind === "rss" && !feedNeedsAttention(item, missingEnvMap)) return false;
@@ -653,18 +649,20 @@ export function renderCatalogTab({ state, t, actions }) {
     );
   }
 
-  // Render Custom HTTP API cards
-  for (const api of apis) {
-    const toolObj = allTools.find((tItem) => tItem.sourceType === "api" && tItem.sourceId === api.id);
-    if (!matchesFilter(api, "api", toolObj ? [toolObj] : [])) continue;
+  const renderCustomTool = (resource, kind) => {
+    const isCli = kind === "cli";
+    const toolObj = allTools.find((item) => item.sourceType === kind && item.sourceId === resource.id);
+    if (!matchesFilter(resource, kind, toolObj ? [toolObj] : [])) return;
     shownCount += 1;
 
-    const cat = api.categoryId ? catById.get(api.categoryId) : null;
-    const apiMissingEnvs = missingEnvMap[`api:${api.id}`] || [];
+    const cat = resource.categoryId ? catById.get(resource.categoryId) : null;
+    const missingEnvs = missingEnvMap[`${kind}:${resource.id}`] || [];
+    const enabled = resource.enabled !== false;
+    const unavailable = isCli && enabled && toolObj && !toolObj.enabled;
     cards.append(
       el(
         "article",
-        { className: `mg-card ${api.enabled === false ? "is-disabled" : ""}` },
+        { className: `mg-card ${enabled ? "" : "is-disabled"}` },
         el(
           "div",
           { className: "mg-card-top" },
@@ -674,9 +672,9 @@ export function renderCatalogTab({ state, t, actions }) {
             el(
               "div",
               { className: "mg-card-title-row" },
-              el("h4", { className: "mg-card-title mg-mono" }, toolObj?.exposedName || api.name),
-              el("span", { className: "mg-badge mg-badge-api" }, t("catalog.typeApi")),
-              el("span", { className: "mg-badge mg-badge-method" }, api.method),
+              el("h4", { className: "mg-card-title mg-mono" }, toolObj?.exposedName || resource.name),
+              el("span", { className: "mg-badge mg-badge-api" }, isCli ? "CLI" : t("catalog.typeApi")),
+              isCli ? null : el("span", { className: "mg-badge mg-badge-method" }, resource.method),
               cat
                 ? el(
                     "span",
@@ -690,32 +688,44 @@ export function renderCatalogTab({ state, t, actions }) {
                 : el("span", { className: "mg-badge" }, t("catalog.uncategorized")),
               el(
                 "span",
-                { className: `mg-badge ${api.enabled !== false ? "mg-badge-ok" : ""}` },
-                api.enabled !== false ? t("action.enabled") : t("action.disabled"),
+                { className: `mg-badge ${unavailable ? "mg-badge-warn" : enabled ? "mg-badge-ok" : ""}` },
+                unavailable
+                  ? t(toolObj.overrideEnabled ? "cli.categoryDisabled" : "cli.overrideDisabled")
+                  : t(enabled ? "action.enabled" : "action.disabled"),
               ),
-              apiMissingEnvs.length > 0
+              missingEnvs.length > 0
                 ? el(
                     "span",
                     {
                       className: "mg-badge mg-badge-warn",
-                      title: t("catalog.missingEnvTitle", { vars: apiMissingEnvs.join(", ") }),
+                      title: t("catalog.missingEnvTitle", { vars: missingEnvs.join(", ") }),
                     },
-                    t("catalog.missingEnvBadge", { count: apiMissingEnvs.length }),
+                    t("catalog.missingEnvBadge", { count: missingEnvs.length }),
                   )
                 : null,
             ),
-            el("div", { className: "mg-card-endpoint" }, api.url),
-            api.description ? el("div", { className: "mg-card-sub" }, api.description) : null,
+            el("div", { className: "mg-card-endpoint" }, isCli ? resource.command : resource.url),
+            resource.description ? el("div", { className: "mg-card-sub" }, resource.description) : null,
           ),
           el(
             "div",
             { className: "mg-card-actions" },
+            isCli && toolObj
+              ? el("button", {
+                  type: "button",
+                  className: "mg-icon-btn",
+                  title: t("catalog.toolOverride"),
+                  "aria-label": t("catalog.toolOverride"),
+                  onClick: () => actions.openToolOverrideModal(toolObj),
+                }, svgIcon("sliders", 13))
+              : null,
             toolObj
               ? el(
                   "button",
                   {
                     type: "button",
                     className: "mg-btn mg-btn-sm",
+                    disabled: isCli && !toolObj.enabled,
                     onClick: () => actions.openPlaygroundForTool(toolObj),
                   },
                   svgIcon("play", 12),
@@ -728,9 +738,9 @@ export function renderCatalogTab({ state, t, actions }) {
               {
                 type: "button",
                 className: "mg-btn mg-btn-sm mg-btn-ghost",
-                onClick: () => actions.toggleApi(api.id),
+                onClick: () => actions.toggleCustomTool(kind, resource),
               },
-              api.enabled !== false ? t("action.disable") : t("action.enable"),
+              enabled ? t("action.disable") : t("action.enable"),
             ),
             el(
               "button",
@@ -739,7 +749,7 @@ export function renderCatalogTab({ state, t, actions }) {
                 className: "mg-icon-btn",
                 title: t("action.edit"),
                 "aria-label": t("action.edit"),
-                onClick: () => actions.openApiModal(api),
+                onClick: () => isCli ? actions.openCliModal(resource) : actions.openApiModal(resource),
               },
               svgIcon("edit", 13),
             ),
@@ -750,7 +760,7 @@ export function renderCatalogTab({ state, t, actions }) {
                 className: "mg-icon-btn is-danger",
                 title: t("action.delete"),
                 "aria-label": t("action.delete"),
-                onClick: () => actions.confirmDeleteApi(api),
+                onClick: () => actions.confirmDeleteCustomTool(kind, resource),
               },
               svgIcon("trash", 13),
             ),
@@ -758,7 +768,9 @@ export function renderCatalogTab({ state, t, actions }) {
         ),
       ),
     );
-  }
+  };
+  for (const api of apis) renderCustomTool(api, "api");
+  for (const cli of clis) renderCustomTool(cli, "cli");
 
   // Render RSS Aggregation Built-in Tools summary bar + RSS feed governance cards
   const visibleFeeds = feeds.filter((feed) => matchesFilter(feed, "rss", []));
@@ -1242,6 +1254,12 @@ export function renderCatalogTab({ state, t, actions }) {
                 { type: "button", className: "mg-btn", onClick: () => actions.openApiModal(null) },
                 svgIcon("globe", 13),
                 t("action.addApi"),
+              ),
+              el(
+                "button",
+                { type: "button", className: "mg-btn", onClick: () => actions.openCliModal(null) },
+                svgIcon("terminal", 13),
+                t("action.addCli"),
               ),
               el(
                 "button",

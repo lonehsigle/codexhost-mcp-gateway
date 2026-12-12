@@ -1,12 +1,12 @@
 <div align="center">
   <img src="assets/icon.png" alt="MCP Unified Gateway" width="80" height="80" />
   <h1>MCP Unified Gateway（MCP 聚合网关）</h1>
-  <p><strong>把市面上任意 MCP、HTTP API、RSS/Atom/Reddit 订阅源与 Agent Skills 自由分类，聚合为本地唯一 MCP 网关的 CodexHost Desktop &amp; Web 跨端插件</strong></p>
+  <p><strong>把 MCP、HTTP API、本地 CLI、RSS/Atom/Reddit 订阅源与 Agent Skills 自由分类，聚合为本地唯一 MCP 网关的 CodexHost Desktop &amp; Web 跨端插件</strong></p>
 </div>
 
 ---
 
-**MCP Unified Gateway** 遵循 CodexHost `manifestVersion: 2` 规范（零外部依赖、纯 Node 22 ESM），在共享 Host 单实例后端中运行一个本地 Streamable HTTP MCP 网关，让你把分散在各处的上游 MCP 和普通 HTTP API 统一归类治理，对外只暴露**唯一 1 个本地 MCP 地址**。
+**MCP Unified Gateway** 遵循 CodexHost `manifestVersion: 2` 规范（零外部依赖、纯 Node 22 ESM），在共享 Host 单实例后端中运行一个本地 Streamable HTTP MCP 网关，让你把上游 MCP、HTTP API、本地 CLI 和订阅源统一归类治理，对外只暴露**唯一 1 个本地 MCP 地址**。
 
 ![分类与工具工作台](assets/preview-catalog.png)
 
@@ -32,7 +32,8 @@
   - 无论在网关内管理多少条 RSS 订阅源，对外恒定仅暴露 3 个精炼聚合工具（`rss_list_feeds`、`rss_fetch_feeds`、`rss_fetch_item`），支持单工具即时开关与在线调试台试跑；
   - 纯 Node 零依赖解析 RSS 2.0、Atom 1.0、JSON Feed 1.1 与 Reddit 公开 `.json`（带点赞/评论/Flair，失败自动回退 `.rss`），支持按需拉取 + 内存 TTL 缓存（不存文章库）、`${ENV_VAR}` 私有源请求头托管、SSRF 安全防护与 OPML 批量导入/导出；
   - 分类直连端点 `/mcp/c/<slug>` 强制锁定分类作用域：无 RSS 源的分类零工具污染，有 RSS 源的分类严格隔离在当前分类下，供各单聊/群聊 Agent 或自定义应用按分类自由调度。
-- **任意 MCP + 任意 HTTP API + RSS 统一接入、本机一键收拢与右侧抽屉工作台**
+- **MCP、HTTP API、CLI 和 RSS 统一接入、本机一键收拢与右侧抽屉工作台**
+  - **本地 CLI**：将一个非交互式命令配置为一个 MCP 工具，自动识别必填参数，支持分类、启停、别名和调试台试跑。程序在 CodexHost 后端所在的机器上运行。
   - **本机已有 MCP 一键扫描导入**：自动扫描本机已安装的各 AI 客户端配置文件，按指纹合并去重并标注来源，一键将分散的 MCP 收拢进聚合网关统一归类；自动展开 VS Code `${userHome}` 变量，并自动跳过厂商内置 MCP（如 Codex `node_repl`）与本网关/CodexHost 本地回环条目防套娃。
   - **上游 MCP**：支持 `stdio`、`Streamable HTTP`、`SSE`，内置带行号代码编辑器与实时识别预览的 JSON 批量导入（附官方 MCP Registry / MCP.so 目录入口）、`stdio` 路径预检诊断、单条与批量并发探测拉取 `tools/list`、右侧滑出「探测结果与工具清单」抽屉，以及**单工具级独立归类、别名覆写与高危工具开关**。
   - **自定义 HTTP API**：支持路径参数 `{param}`、Query、JSON/模板 Body、Bearer / API-Key / Basic 鉴权，内置**粘贴 cURL 一键自动解析**与 **OpenAPI 3.x / Swagger JSON 批量导入**。
@@ -73,9 +74,18 @@ node scripts/pack.mjs
 node --test test/gateway.test.mjs
 ```
 
+### 将本地 CLI 接入网关
+
+在「分类与工具」中点 **添加 CLI**。以 macOS 或 Linux 上的 `printf` 为例，名称填 `echo_text`，可执行文件填 `printf`，参数填 `["%s", "{text}"]`。确认命令后勾选「允许网关调用此命令」，点击「保存并启用」。在卡片点「试跑」，输入 `{"text":"hello world"}`，运行后应看到 `hello world`。
+
+- 参数可以每行一个，也可以填 JSON 字符串数组。`{text}` 和 `--name={text}` 会生成必填字符串参数 `text`，重复使用只需传一次。调用者不能指定其他参数、程序、工作目录或环境变量。若位置参数可能以 `-` 开头，请在支持的命令中先放一个固定的 `--`。
+- 可执行文件可填写绝对路径。工作目录支持 `~`。子进程只继承基本路径、语言、用户目录和临时目录等环境配置，其他变量请用 `KEY=${ENV_VAR}` 显式传入。调用者提供的字符串不会展开环境变量。
+- 每次调用启动一个进程，标准输入关闭，标准输出和错误输出以文本返回。退出码非零时返回 MCP 工具错误。默认超时 20 秒，可设为 1 到 120 秒。两路输出合计上限 512 KiB，最多同时运行 8 个 CLI 进程。
+
 ## 安全说明
 
-- 仅 `backend/upstream-mcp.mjs` 在用户显式配置了 `stdio` 类型上游 MCP 时使用 `node:child_process` 的 `spawn` 启动对应本地 MCP 进程（不使用 `shell: true`，扩展禁用或卸载时自动清理子进程）。
+- `backend/upstream-mcp.mjs` 和 `backend/upstream-cli.mjs` 通过 `spawn` 启动用户配置的本地程序，不经 shell 拼接命令。新建和导入的 CLI 默认停用。启用前请检查固定参数及程序如何处理输入，避免让调用者提供可执行脚本、任意子命令或敏感文件路径。
+- CLI 使用宿主账户权限运行，程序输出会返回给调用者。请保持网关鉴权开启，仅接入可信程序。CLI 审计日志省略参数值和输出。默认导出会脱敏常见凭据字段，分享配置前仍需检查自定义参数和环境变量。
 - 所有前端页面代码（`page/`、`shared/`）均为零依赖纯 ESM，不含 `eval`、`new Function` 或任何子进程调用。
 - 本地聚合网关默认仅监听 `127.0.0.1` 并启用高熵随机 Bearer Token 校验。
 
