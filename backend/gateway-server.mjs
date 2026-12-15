@@ -46,7 +46,14 @@ const PROGRESSIVE_META_TOOLS = [
         },
         limit: {
           type: "integer",
+          minimum: 1,
+          maximum: 100,
           description: "Maximum number of results to return (default 30, max 100).",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Start at zero or use nextOffset from the previous result with the same filters. Stop when nextOffset is null.",
         },
       },
       additionalProperties: false,
@@ -707,6 +714,7 @@ export class LocalMcpGatewayServer {
 
   #listExposedTools(categorySlug) {
     const state = this.getState();
+    if (!categorySlug && state.gateway.rootMode === "progressive") return PROGRESSIVE_META_TOOLS;
     const catalog = buildCatalogSnapshot(state);
 
     if (categorySlug) {
@@ -736,10 +744,6 @@ export class LocalMcpGatewayServer {
           inputSchema: t.inputSchema,
         };
       });
-    }
-
-    if (state.gateway.rootMode === "progressive") {
-      return PROGRESSIVE_META_TOOLS;
     }
 
     return catalog.enabledTools.map((t) => ({
@@ -801,7 +805,8 @@ export class LocalMcpGatewayServer {
       if (name === "hub_search_tools") {
         const catFilter = String(args.category ?? "").trim().toLowerCase();
         const query = String(args.query ?? "").trim().toLowerCase();
-        const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
+        const limit = Math.min(Math.max(Math.trunc(Number(args.limit)) || 30, 1), 100);
+        const offset = Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0;
         const matches = catalog.enabledTools
           .filter((t) => {
             if (catFilter) {
@@ -820,8 +825,9 @@ export class LocalMcpGatewayServer {
             const skillsSlugs = Array.isArray(t.skillsCategorySlugs) ? t.skillsCategorySlugs.join(" ") : "";
             const haystack = `${t.toolId} ${t.exposedName} ${t.originalName} ${t.sourceName} ${t.categoryName} ${rssSlugs} ${skillsSlugs} ${t.description}`.toLowerCase();
             return haystack.includes(query);
-          })
-          .slice(0, limit)
+          });
+        const tools = matches
+          .slice(offset, offset + limit)
           .map((t) => ({
             toolId: t.toolId,
             exposedName: t.exposedName,
@@ -832,7 +838,8 @@ export class LocalMcpGatewayServer {
             ...(t.sourceType === "skills" ? { skillCategories: t.skillsCategorySlugs || [] } : {}),
             description: t.description,
           }));
-        return textToolResult({ count: matches.length, tools: matches });
+        const end = offset + tools.length;
+        return textToolResult({ count: tools.length, total: matches.length, nextOffset: end < matches.length ? end : null, tools });
       }
 
       if (name === "hub_describe_tool") {

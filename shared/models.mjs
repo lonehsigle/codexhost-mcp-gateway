@@ -55,25 +55,23 @@ export function sanitizeToolName(raw, fallback = "tool") {
   return /^[a-zA-Z0-9]/.test(cleaned) ? cleaned : `t_${cleaned}`.slice(0, 64);
 }
 
-export function makeUniqueName(base, usedSet) {
+export function makeUniqueName(base, usedSet, nextSuffix) {
   const clean = sanitizeToolName(base, "tool");
   if (!usedSet.has(clean)) {
     usedSet.add(clean);
     return clean;
   }
-  let idx = 2;
-  while (idx < 1000) {
+  let idx = nextSuffix?.get(clean) ?? 2;
+  while (true) {
     const suffix = `_${idx}`;
     const candidate = `${clean.slice(0, 64 - suffix.length)}${suffix}`;
     if (!usedSet.has(candidate)) {
       usedSet.add(candidate);
+      nextSuffix?.set(clean, idx + 1);
       return candidate;
     }
     idx += 1;
   }
-  const fallback = `tool_${Date.now().toString(36)}`.slice(0, 64);
-  usedSet.add(fallback);
-  return fallback;
 }
 
 export function parseKeyValueLines(raw, separator = "=") {
@@ -193,16 +191,15 @@ export function extractPathParams(urlTemplate) {
   return found;
 }
 
-export function ensureObjectSchema(schema) {
+export function ensureObjectSchema(schema, { preserveKeywords = false } = {}) {
   if (schema && typeof schema === "object" && !Array.isArray(schema)) {
+    const { properties, required, additionalProperties, ...keywords } = schema;
     return {
+      ...(preserveKeywords ? keywords : {}),
       type: "object",
-      properties:
-        schema.properties && typeof schema.properties === "object" ? schema.properties : {},
-      ...(Array.isArray(schema.required) ? { required: schema.required } : {}),
-      ...(schema.additionalProperties !== undefined
-        ? { additionalProperties: schema.additionalProperties }
-        : {}),
+      properties: properties && typeof properties === "object" && !Array.isArray(properties) ? properties : {},
+      ...(Array.isArray(required) ? { required } : {}),
+      ...(additionalProperties !== undefined ? { additionalProperties } : {}),
     };
   }
   return { type: "object", properties: {} };
@@ -1487,6 +1484,8 @@ export function buildCatalogSnapshot(state) {
 
   const categoryById = new Map(categories.map((cat) => [cat.id, cat]));
   const usedExposedNames = new Set();
+  const nextSuffix = new Map();
+  const reserveName = (base) => makeUniqueName(base, usedExposedNames, nextSuffix);
   const tools = [];
 
   for (const upstream of upstreams) {
@@ -1501,9 +1500,9 @@ export function buildCatalogSnapshot(state) {
       const baseExposed = ov.alias?.trim()
         ? sanitizeToolName(ov.alias.trim())
         : sanitizeToolName(`${upstream.name}_${rawTool.name}`);
-      const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+      const exposedName = reserveName(baseExposed);
       const description = (ov.description?.trim() || rawTool.description || `MCP tool ${rawTool.name} from ${upstream.name}`).trim();
-      const inputSchema = ensureObjectSchema(rawTool.inputSchema);
+      const inputSchema = ensureObjectSchema(rawTool.inputSchema, { preserveKeywords: true });
       tools.push({
         toolId,
         exposedName,
@@ -1536,7 +1535,7 @@ export function buildCatalogSnapshot(state) {
     const upstreamEnabled = isCli ? resource.enabled === true : resource.enabled !== false;
     const toolEnabled = upstreamEnabled && catEnabled && ov.enabled !== false;
     const baseExposed = sanitizeToolName(ov.alias?.trim() || resource.name);
-    const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+    const exposedName = reserveName(baseExposed);
     const fallback = isCli ? `Local CLI tool ${resource.name}` : `${resource.method} ${resource.url}`;
     const description = (ov.description?.trim() || resource.description || fallback).trim();
     const inputSchema = isCli ? buildCliInputSchema(resource.args) : ensureObjectSchema(resource.inputSchema);
@@ -1592,7 +1591,7 @@ export function buildCatalogSnapshot(state) {
       const baseExposed = ov.alias?.trim()
         ? sanitizeToolName(ov.alias.trim())
         : sanitizeToolName(def.originalName);
-      const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+      const exposedName = reserveName(baseExposed);
       const autoDesc =
         def.toolId === "rss:builtin:fetch_item"
           ? def.defaultDescription
@@ -1657,7 +1656,7 @@ export function buildCatalogSnapshot(state) {
       const baseExposed = ov.alias?.trim()
         ? sanitizeToolName(ov.alias.trim())
         : sanitizeToolName(def.originalName);
-      const exposedName = makeUniqueName(baseExposed, usedExposedNames);
+      const exposedName = reserveName(baseExposed);
       const autoDesc =
         def.toolId === "skills:builtin:read_file"
           ? def.defaultDescription

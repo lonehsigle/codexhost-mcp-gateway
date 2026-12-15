@@ -4,7 +4,7 @@
  */
 
 import { buildGatewayBaseUrl } from "../../shared/models.mjs";
-import { el, formatShortTime, svgIcon } from "../dom.mjs";
+import { el, filterTools, formatShortTime, svgIcon, TOOL_PAGE_SIZE } from "../dom.mjs";
 import { renderSkillCard } from "./skills.mjs";
 
 function upstreamNeedsAttention(upstream, oauthMap, missingEnvMap) {
@@ -36,6 +36,12 @@ export function renderCatalogTab({ state, t, actions }) {
   const skills = overview.skills || [];
   const resources = [...upstreams, ...apis, ...clis, ...feeds, ...skills];
   const allTools = overview.tools || [];
+  const toolsBySource = new Map();
+  for (const tool of allTools) {
+    const key = `${tool.sourceType}:${tool.sourceId}`;
+    if (!toolsBySource.has(key)) toolsBySource.set(key, []);
+    toolsBySource.get(key).push(tool);
+  }
   const rssTools = allTools.filter((tool) => tool.sourceType === "rss");
   const skillsTools = allTools.filter((tool) => tool.sourceType === "skills");
   const oauthMap = overview.oauthStatusByUpstream || {};
@@ -325,7 +331,7 @@ export function renderCatalogTab({ state, t, actions }) {
       : null;
 
   const query = state.search.trim().toLowerCase();
-  const matchesFilter = (item, kind, relatedTools) => {
+  const matchesFilter = (item, kind, relatedTools, toolMatches) => {
     if (state.typeFilter !== "all" && state.typeFilter !== kind) return false;
     if (state.statusFilter === "enabled" && item.enabled === false) return false;
     if (state.statusFilter === "disabled" && item.enabled !== false) return false;
@@ -353,12 +359,11 @@ export function renderCatalogTab({ state, t, actions }) {
       item.command,
       ...(Array.isArray(item.tags) ? item.tags : []),
       ...(Array.isArray(item.triggers) ? item.triggers : []),
-      ...relatedTools.map((rt) => `${rt.exposedName} ${rt.originalName} ${rt.description}`),
     ]
       .filter(Boolean)
       .join(" ")
       .toLowerCase();
-    return text.includes(query);
+    return text.includes(query) || (toolMatches ?? filterTools(relatedTools, query)).length > 0;
   };
 
   const cards = el("div", { className: "mg-card-list" });
@@ -366,9 +371,12 @@ export function renderCatalogTab({ state, t, actions }) {
 
   // Render Upstream MCP cards
   for (const upstream of upstreams) {
-    const relatedTools = allTools.filter((tool) => tool.sourceType === "mcp" && tool.sourceId === upstream.id);
-    if (!matchesFilter(upstream, "mcp", relatedTools)) continue;
+    const relatedTools = toolsBySource.get(`mcp:${upstream.id}`) || [];
+    const matches = filterTools(relatedTools, query);
+    if (!matchesFilter(upstream, "mcp", relatedTools, matches)) continue;
     shownCount += 1;
+    const visibleTools = matches.length ? matches : relatedTools;
+    const openDrawer = () => actions.openToolsDrawer(upstream, matches.length ? state.search : "");
 
     const cat = upstream.categoryId ? catById.get(upstream.categoryId) : null;
     const oauthInfo = oauthMap[upstream.id] || null;
@@ -384,7 +392,8 @@ export function renderCatalogTab({ state, t, actions }) {
 
     const toolsBox = el("div", { className: "mg-tools-box" });
     if (relatedTools.length === 0) {
-      toolsBox.append(el("div", { className: "mg-hint" }, t("catalog.noProbedTools")));
+      const empty = upstream.lastProbedAt && !upstream.lastProbeError;
+      toolsBox.append(el("div", { className: "mg-hint" }, t(empty ? "catalog.emptyTools" : "catalog.noProbedTools")));
     } else {
       toolsBox.append(
         el(
@@ -409,7 +418,7 @@ export function renderCatalogTab({ state, t, actions }) {
             {
               type: "button",
               className: "mg-btn mg-btn-sm mg-btn-ghost",
-              onClick: () => actions.openToolsDrawer(upstream),
+              onClick: openDrawer,
             },
             svgIcon("externalLink", 12),
             t("action.viewTools"),
@@ -419,7 +428,7 @@ export function renderCatalogTab({ state, t, actions }) {
 
       if (expanded) {
         const rows = el("div", { className: "mg-tool-rows" });
-        for (const tool of relatedTools) {
+        for (const tool of visibleTools.slice(0, TOOL_PAGE_SIZE)) {
           const toolCat = tool.categoryId ? catById.get(tool.categoryId) : null;
           rows.append(
             el(
@@ -491,6 +500,13 @@ export function renderCatalogTab({ state, t, actions }) {
           );
         }
         toolsBox.append(rows);
+        if (visibleTools.length > TOOL_PAGE_SIZE) {
+          toolsBox.append(el(
+            "button",
+            { type: "button", className: "mg-btn mg-btn-sm", onClick: openDrawer },
+            t("catalog.browseTools", { count: visibleTools.length }),
+          ));
+        }
       }
     }
 
@@ -651,7 +667,7 @@ export function renderCatalogTab({ state, t, actions }) {
 
   const renderCustomTool = (resource, kind) => {
     const isCli = kind === "cli";
-    const toolObj = allTools.find((item) => item.sourceType === kind && item.sourceId === resource.id);
+    const toolObj = toolsBySource.get(`${kind}:${resource.id}`)?.[0];
     if (!matchesFilter(resource, kind, toolObj ? [toolObj] : [])) return;
     shownCount += 1;
 

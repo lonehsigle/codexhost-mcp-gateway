@@ -4,6 +4,16 @@
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+export const TOOL_PAGE_SIZE = 25;
+
+export function filterTools(tools, query) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return tools;
+  return tools.filter((tool) =>
+    [tool.originalName, tool.exposedName, tool.description].some((value) => value?.toLowerCase().includes(needle)),
+  );
+}
+
 export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   let deferredValue;

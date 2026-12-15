@@ -43,7 +43,7 @@ import { extractFromDocumentLocal, fetchDocumentContent } from "./smart-import.m
 import { atomicWriteText, GatewayStore, generateGatewayToken, generateId, normalizeState } from "./store.mjs";
 import { executeCustomApi } from "./upstream-api.mjs";
 import { CliManager } from "./upstream-cli.mjs";
-import { UpstreamAuthRequiredError, UpstreamMcpManager } from "./upstream-mcp.mjs";
+import { configFingerprint, UpstreamAuthRequiredError, UpstreamMcpManager } from "./upstream-mcp.mjs";
 import { RSS_PRESETS, RssManager } from "./upstream-rss.mjs";
 import {
   BUILTIN_SKILL_PRESETS,
@@ -108,7 +108,7 @@ function sanitizeImportedUpstream(raw, { id, categoryId }) {
         .map((item) => ({
           name: item.name.trim(),
           description: typeof item.description === "string" ? item.description : "",
-          inputSchema: ensureObjectSchema(item.inputSchema),
+          inputSchema: ensureObjectSchema(item.inputSchema, { preserveKeywords: true }),
         }))
     : [];
   const nowIso = new Date().toISOString();
@@ -945,35 +945,26 @@ export function createGatewayController({
           ? params.categoryId
           : null;
 
-      const nextArgs = transport === "stdio" && Array.isArray(params.args) ? params.args.map(String) : [];
-      const nextEnv = transport === "stdio" ? cleanStringRecord(params.env) : {};
-      const nextUrl = transport !== "stdio" ? url : "";
-      const nextHeaders = transport !== "stdio" ? cleanStringRecord(params.headers) : {};
-      const connectionChanged =
-        Boolean(existing) &&
-        (existing.transport !== transport ||
-          existing.command !== (transport === "stdio" ? command : "") ||
-          existing.url !== nextUrl ||
-          JSON.stringify(existing.args || []) !== JSON.stringify(nextArgs) ||
-          JSON.stringify(existing.env || {}) !== JSON.stringify(nextEnv) ||
-          JSON.stringify(existing.headers || {}) !== JSON.stringify(nextHeaders));
-
+      const connection = {
+        transport,
+        command: transport === "stdio" ? command : "",
+        args: transport === "stdio" && Array.isArray(params.args) ? params.args.map(String) : [],
+        cwd: transport === "stdio" ? String(params.cwd ?? "").trim() : "",
+        env: transport === "stdio" ? cleanStringRecord(params.env) : {},
+        url: transport !== "stdio" ? url : "",
+        headers: transport !== "stdio" ? cleanStringRecord(params.headers) : {},
+      };
+      const connectionChanged = Boolean(existing) && configFingerprint(existing) !== configFingerprint(connection);
       const record = {
         id: existing?.id || generateId("mcp"),
         name,
         description: String(params.description ?? "").trim(),
         categoryId,
-        transport,
-        command: transport === "stdio" ? command : "",
-        args: nextArgs,
-        cwd: transport === "stdio" ? String(params.cwd ?? "").trim() : "",
-        env: nextEnv,
-        url: nextUrl,
-        headers: nextHeaders,
+        ...connection,
         timeoutMs: Math.min(Math.max(Number(params.timeoutMs) || 20_000, 1000), 120_000),
         enabled: params.enabled !== false,
-        discoveredTools: existing?.discoveredTools || [],
-        lastProbedAt: existing?.lastProbedAt || null,
+        discoveredTools: connectionChanged ? [] : existing?.discoveredTools || [],
+        lastProbedAt: connectionChanged ? null : existing?.lastProbedAt || null,
         lastProbeError: connectionChanged ? null : existing?.lastProbeError || null,
         authRequired: connectionChanged ? false : Boolean(existing?.authRequired),
         lastWwwAuthenticate: connectionChanged ? "" : existing?.lastWwwAuthenticate || "",
@@ -984,12 +975,12 @@ export function createGatewayController({
       if (existing) {
         const idx = store.state.upstreams.findIndex((u) => u.id === existing.id);
         store.state.upstreams[idx] = record;
-        mcpManager.evict(existing.id);
+        if (connectionChanged || !record.enabled) mcpManager.evict(existing.id);
       } else {
         store.state.upstreams.push(record);
       }
       await store.saveState();
-      return { upstream: record, overview: await buildOverview() };
+      return { upstream: record, connectionChanged, overview: await buildOverview() };
     });
   }
 
@@ -1056,46 +1047,51 @@ export function createGatewayController({
     });
   }
 
-  async function probeUpstream({ id } = {}) {
-    const item = store.state.upstreams.find((u) => u.id === id);
-    if (!item) throw new Error("Upstream MCP not found");
-    const snapshot = { ...item };
+  async function runUpstreamProbe(item, { enabled = item.enabled, batch = false } = {}) {
+    const { id, name } = item;
+    const isCurrent = () => store.state.upstreams.includes(item) && item.enabled === enabled;
+    const skipped = { id, name, ok: false, skipped: true };
+    if (!isCurrent()) return skipped;
+    let tools;
+    let failure;
     try {
-      const tools = await mcpManager.probeAndListTools(snapshot);
-      return await serialize(async () => {
-        const live = store.state.upstreams.find((u) => u.id === id);
-        if (live) {
-          live.discoveredTools = tools;
-          live.lastProbedAt = new Date().toISOString();
-          live.lastProbeError = null;
-          live.authRequired = false;
-          live.updatedAt = new Date().toISOString();
-          await store.saveState();
-        }
-        return { tools, overview: await buildOverview() };
-      });
+      tools = await mcpManager.probeAndListTools({ ...item });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isAuthErr = err instanceof UpstreamAuthRequiredError || err?.code === "AUTH_REQUIRED";
-      await serialize(async () => {
-        const live = store.state.upstreams.find((u) => u.id === id);
-        if (live) {
-          live.lastProbedAt = new Date().toISOString();
-          live.lastProbeError = msg;
-          if (isAuthErr) {
-            live.authRequired = true;
-            live.lastWwwAuthenticate = err.wwwAuthenticate || "";
-          }
-          await store.saveState();
-        }
-      });
-      if (isAuthErr) {
-        const authErr = new Error(msg);
-        authErr.code = "AUTH_REQUIRED";
-        throw authErr;
-      }
-      throw new Error(msg);
+      if (err?.code === "PROBE_SUPERSEDED") return skipped;
+      failure = err instanceof Error ? err : new Error(String(err));
     }
+    return serialize(async () => {
+      if (!isCurrent()) return skipped;
+      item.lastProbedAt = new Date().toISOString();
+      item.lastProbeError = failure?.message ?? null;
+      const authRequired = failure instanceof UpstreamAuthRequiredError || failure?.code === "AUTH_REQUIRED";
+      if (!failure) {
+        item.discoveredTools = tools;
+        item.updatedAt = item.lastProbedAt;
+        item.authRequired = false;
+        item.lastWwwAuthenticate = "";
+      } else if (authRequired) {
+        item.authRequired = true;
+        item.lastWwwAuthenticate = failure.wwwAuthenticate || "";
+      }
+      if (!batch) await store.saveState();
+      if (failure) {
+        return { id, name, ok: false, authRequired, error: failure.message };
+      }
+      return { id, name, ok: true, toolCount: tools.length, ...(batch ? {} : { tools }) };
+    });
+  }
+
+  async function probeUpstream({ id } = {}) {
+    const item = store.state.upstreams.find((upstream) => upstream.id === id);
+    if (!item) throw new Error("Upstream MCP not found");
+    const result = await runUpstreamProbe(item);
+    if (!result.ok && !result.skipped) {
+      const error = new Error(result.error);
+      if (result.authRequired) error.code = "AUTH_REQUIRED";
+      throw error;
+    }
+    return { tools: result.tools || [], skipped: Boolean(result.skipped), overview: await buildOverview() };
   }
 
   async function scanLocalMcps() {
@@ -1161,69 +1157,30 @@ export function createGatewayController({
   }
 
   async function probeUpstreamsBatch({ ids = [] } = {}) {
-    const requested = Array.isArray(ids) && ids.length > 0
-      ? store.state.upstreams.filter((u) => ids.includes(u.id))
-      : store.state.upstreams.filter((u) => u.enabled !== false);
+    const selected = Array.isArray(ids) && ids.length > 0 ? new Set(ids) : null;
+    const requested = store.state.upstreams
+      .filter((item) => selected ? selected.has(item.id) : item.enabled !== false)
+      .map((item) => ({ item, enabled: item.enabled }));
 
-    const queue = requested.map((u) => ({ ...u }));
-    const results = [];
-    let passed = 0;
-    let failed = 0;
-    let authRequired = 0;
-    const concurrency = Math.min(4, Math.max(1, queue.length));
-
+    const results = new Array(requested.length);
+    let nextIndex = 0;
     const worker = async () => {
-      while (queue.length > 0) {
-        const snapshot = queue.shift();
-        if (!snapshot) break;
-        try {
-          const tools = await mcpManager.probeAndListTools(snapshot);
-          await serialize(async () => {
-            const live = store.state.upstreams.find((u) => u.id === snapshot.id);
-            if (live) {
-              live.discoveredTools = tools;
-              live.lastProbedAt = new Date().toISOString();
-              live.lastProbeError = null;
-              live.authRequired = false;
-              live.updatedAt = new Date().toISOString();
-            }
-          });
-          passed += 1;
-          results.push({ id: snapshot.id, name: snapshot.name, ok: true, toolCount: tools.length });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const isAuthErr = err instanceof UpstreamAuthRequiredError || err?.code === "AUTH_REQUIRED";
-          await serialize(async () => {
-            const live = store.state.upstreams.find((u) => u.id === snapshot.id);
-            if (live) {
-              live.lastProbedAt = new Date().toISOString();
-              live.lastProbeError = msg;
-              if (isAuthErr) {
-                live.authRequired = true;
-                live.lastWwwAuthenticate = err.wwwAuthenticate || "";
-              }
-            }
-          });
-          if (isAuthErr) authRequired += 1;
-          else failed += 1;
-          results.push({
-            id: snapshot.id,
-            name: snapshot.name,
-            ok: false,
-            authRequired: isAuthErr,
-            error: msg,
-          });
-        }
+      while (nextIndex < requested.length) {
+        const index = nextIndex++;
+        const { item, enabled } = requested[index];
+        results[index] = await runUpstreamProbe(item, { enabled, batch: true });
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    await serialize(() => store.saveState());
+    await Promise.all(Array.from({ length: Math.min(4, requested.length) }, worker));
+    const skipped = results.filter((result) => result.skipped).length;
+    if (results.length > skipped) await serialize(() => store.saveState());
     return {
       total: results.length,
-      passed,
-      failed,
-      authRequired,
+      passed: results.filter((result) => result.ok).length,
+      failed: results.filter((result) => !result.ok && !result.skipped && !result.authRequired).length,
+      authRequired: results.filter((result) => result.authRequired).length,
+      skipped,
       results,
       overview: await buildOverview(),
     };

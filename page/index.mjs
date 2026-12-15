@@ -445,11 +445,13 @@ export async function mount(root, api) {
       render();
     },
 
-    openToolsDrawer: (upstream) => {
+    openToolsDrawer: (upstream, query = "") => {
       if (!upstream) return;
       state.modal = {
         type: "tools-drawer",
         upstreamId: upstream.id,
+        toolQuery: query,
+        toolPage: 0,
       };
       render();
     },
@@ -461,13 +463,14 @@ export async function mount(root, api) {
       try {
         const res = await invoke("upstreams/probe-batch", {});
         applyOverview(res.overview);
-        const authSuffix =
-          res.authRequired > 0 ? t("toast.probeBatchAuthSuffix", { count: res.authRequired }) : "";
+        const authSuffix = res.authRequired > 0 ? t("toast.probeBatchAuthSuffix", { count: res.authRequired }) : "";
+        const skippedSuffix = res.skipped > 0 ? t("toast.probeBatchSkipped", { count: res.skipped }) : "";
         toast(
           t("toast.probeBatchDone", {
             passed: res.passed || 0,
             failed: res.failed || 0,
             authSuffix,
+            skippedSuffix,
           }),
           (res.failed || 0) > 0 && (res.passed || 0) === 0,
         );
@@ -488,7 +491,7 @@ export async function mount(root, api) {
         const res = await invoke("upstreams/save", payload);
         applyOverview(res.overview);
         state.modal = null;
-        toast(t("toast.saved"));
+        toast(t(res.connectionChanged ? "toast.probeAfterEdit" : "toast.saved"));
       } catch (err) {
         modal.busy = false;
         modal.error = err instanceof Error ? err.message : String(err);
@@ -551,6 +554,10 @@ export async function mount(root, api) {
       try {
         const res = await invoke("upstreams/probe", { id });
         applyOverview(res.overview);
+        if (res.skipped) {
+          toast(t("toast.probeSkipped"));
+          return;
+        }
         state.expandedUpstreams.add(id);
         toast(t("toast.probedCount", { count: (res.tools || []).length }));
       } catch (err) {

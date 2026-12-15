@@ -22,6 +22,9 @@ const CLIENT_INFO = { name: "codexhost-mcp-gateway", version: PLUGIN_VERSION };
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_HTTP_MCP_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_STDIO_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_TOOL_PAGES = 256;
+const MAX_TOOL_LIST_BYTES = 16 * 1024 * 1024;
+const MAX_DISCOVERED_TOOLS = 10_000;
 
 function isLocalAbsoluteFilePath(value) {
   const s = String(value ?? "").trim();
@@ -109,15 +112,15 @@ export class UpstreamRpcError extends Error {
   }
 }
 
-function configFingerprint(upstream) {
+export function configFingerprint(upstream) {
   return JSON.stringify({
     transport: upstream.transport,
-    command: upstream.command,
-    args: upstream.args,
-    cwd: upstream.cwd,
-    env: upstream.env,
-    url: upstream.url,
-    headers: upstream.headers,
+    command: upstream.command || "",
+    args: upstream.args || [],
+    cwd: upstream.cwd || "",
+    env: Object.entries(upstream.env || {}).sort(([left], [right]) => left.localeCompare(right)),
+    url: upstream.url || "",
+    headers: Object.entries(upstream.headers || {}).sort(([left], [right]) => left.localeCompare(right)),
   });
 }
 
@@ -253,6 +256,7 @@ class StdioMcpConnection {
 
   async #startAndInit(timeoutMs) {
     const preflight = await preflightStdioConfig(this.upstream, os.homedir(), this.runtimeEnv);
+    if (this.closed) throw new Error("Connection closed");
     const cmd = preflight.cmd;
     const args = preflight.args;
     const env = {
@@ -1070,6 +1074,7 @@ export class UpstreamMcpManager {
     this.getOAuthToken = getOAuthToken;
     this.runtimeEnv = runtimeEnv || process.env;
     this.connections = new Map();
+    this.pendingProbes = new WeakMap();
   }
 
   #getConnection(upstream) {
@@ -1101,23 +1106,57 @@ export class UpstreamMcpManager {
   }
 
   async probeAndListTools(upstream) {
-    const timeoutMs = Number(upstream.timeoutMs) > 0 ? Number(upstream.timeoutMs) : DEFAULT_TIMEOUT_MS;
     const conn = this.#getConnection(upstream);
+    if (!this.pendingProbes.has(conn)) {
+      const probe = this.#listTools(upstream, conn).finally(() => this.pendingProbes.delete(conn));
+      this.pendingProbes.set(conn, probe);
+    }
+    return this.pendingProbes.get(conn);
+  }
+
+  async #listTools(upstream, conn) {
+    const timeoutMs = Math.ceil(Number(upstream.timeoutMs) > 0 ? Number(upstream.timeoutMs) : DEFAULT_TIMEOUT_MS);
     try {
       await conn.ensureReady(timeoutMs);
-      const result = await conn.request("tools/list", {}, timeoutMs);
-      const rawTools = Array.isArray(result?.tools) ? result.tools : [];
-      return rawTools
-        .filter((item) => item && typeof item.name === "string" && item.name.trim())
-        .map((item) => ({
-          name: item.name.trim(),
-          description: typeof item.description === "string" ? item.description : "",
-          inputSchema:
-            item.inputSchema && typeof item.inputSchema === "object"
+      const deadline = performance.now() + timeoutMs;
+      const tools = new Map();
+      const cursors = new Set();
+      let cursor;
+      let bytes = 0;
+      for (let page = 1; page <= MAX_TOOL_PAGES; page += 1) {
+        if (this.connections.get(upstream.id) !== conn) throw new Error("MCP connection changed during probe");
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining <= 0) throw new Error(`tools/list timed out after ${timeoutMs}ms`);
+        const result = await conn.request("tools/list", cursor === undefined ? {} : { cursor }, remaining);
+        if (this.connections.get(upstream.id) !== conn) throw new Error("MCP connection changed during probe");
+        if (!Array.isArray(result?.tools)) throw new UpstreamRpcError(`Invalid tools/list response on page ${page}`);
+        bytes += Buffer.byteLength(JSON.stringify(result));
+        if (bytes > MAX_TOOL_LIST_BYTES) throw new UpstreamRpcError("tools/list exceeds 16 MiB");
+        for (const item of result.tools) {
+          const name = typeof item?.name === "string" ? item.name.trim() : "";
+          if (!name) throw new UpstreamRpcError(`Missing tool name in tools/list on page ${page}`);
+          if (tools.has(name)) continue;
+          if (tools.size >= MAX_DISCOVERED_TOOLS) throw new UpstreamRpcError(`tools/list exceeds ${MAX_DISCOVERED_TOOLS} tools`);
+          tools.set(name, {
+            name,
+            description: typeof item.description === "string" ? item.description : "",
+            inputSchema: item.inputSchema && typeof item.inputSchema === "object" && !Array.isArray(item.inputSchema)
               ? item.inputSchema
               : { type: "object", properties: {} },
-        }));
+          });
+        }
+        cursor = result.nextCursor;
+        if (cursor == null || cursor === "") return [...tools.values()];
+        if (typeof cursor !== "string" || cursors.has(cursor)) {
+          throw new UpstreamRpcError(`Invalid or repeated tools/list cursor on page ${page}`);
+        }
+        cursors.add(cursor);
+      }
+      throw new UpstreamRpcError(`tools/list exceeds ${MAX_TOOL_PAGES} pages`);
     } catch (err) {
+      if (this.connections.get(upstream.id) !== conn) {
+        throw Object.assign(new Error("MCP connection changed during probe"), { code: "PROBE_SUPERSEDED" });
+      }
       // Only evict on transport/connection failure; preserve healthy connections on JSON-RPC business errors
       if (!(err instanceof UpstreamRpcError && conn.initialized)) {
         this.evict(upstream.id);
@@ -1142,7 +1181,7 @@ export class UpstreamMcpManager {
       return result;
     } catch (err) {
       // Never kill an initialized connection (or sibling concurrent requests) due to a JSON-RPC business/param error
-      if (!(err instanceof UpstreamRpcError && conn.initialized)) {
+      if (this.connections.get(upstream.id) === conn && !(err instanceof UpstreamRpcError && conn.initialized)) {
         this.evict(upstream.id);
       }
       throw err;

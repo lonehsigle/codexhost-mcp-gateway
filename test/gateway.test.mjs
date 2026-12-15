@@ -59,7 +59,9 @@ import {
   resolveSkillInput,
 } from "../backend/skills-hub.mjs";
 import { PLUGIN_VERSION } from "../backend/version.mjs";
-import { MESSAGES } from "../shared/i18n.mjs";
+import { renderModal } from "../page/modals.mjs";
+import { renderCatalogTab } from "../page/tabs/catalog.mjs";
+import { createTranslator, MESSAGES } from "../shared/i18n.mjs";
 import {
   buildCatalogSnapshot,
   buildCliInputSchema,
@@ -85,13 +87,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const mockStdioPath = path.join(__dirname, "mock-stdio-mcp.mjs");
 
-async function startMockServers() {
+async function startMockServers({ listTools, onInitialize } = {}) {
   // 1. Mock upstream Streamable HTTP MCP server
   const mcpServer = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (body.method === "initialize") {
+      onInitialize?.(req);
       res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "mock-http-sess" });
       res.end(
         JSON.stringify({
@@ -112,6 +115,12 @@ async function startMockServers() {
       return;
     }
     if (body.method === "tools/list") {
+      if (listTools) {
+        const reply = await listTools(body.params, req);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, ...reply }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -526,6 +535,303 @@ test("full gateway lifecycle: CRUD, stdio+HTTP MCP & HTTP API aggregation, progr
     await controller.dispose();
     await mocks.close();
     await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("tools/list follows opaque cursors once per concurrent probe and keeps the first duplicate", async () => {
+  const requests = [];
+  const cursor = " next+/= 1 ";
+  const mocks = await startMockServers({
+    listTools(params, request) {
+      requests.push([params, request.headers["mcp-session-id"]]);
+      if (!Object.hasOwn(params, "cursor")) return { result: { tools: [{ name: "first" }], nextCursor: cursor } };
+      if (params.cursor === cursor) return { result: { tools: [], nextCursor: "last" } };
+      return { result: { tools: [{ name: " first ", description: "duplicate" }, { name: "last" }] } };
+    },
+  });
+  const manager = new UpstreamMcpManager({ runtimeEnv: {} });
+  const upstream = { id: "multi", name: "multi", transport: "http", url: mocks.mcpUrl };
+  try {
+    const [first, second] = await Promise.all([
+      manager.probeAndListTools(upstream),
+      manager.probeAndListTools({ ...upstream }),
+    ]);
+    assert.deepEqual(first.map((tool) => tool.name), ["first", "last"]);
+    assert.equal(first[0].description, "");
+    assert.deepEqual(second, first);
+    assert.deepEqual(requests, [{}, { cursor }, { cursor: "last" }].map((params) => [params, "mock-http-sess"]));
+    await manager.probeAndListTools(upstream);
+    assert.equal(requests.length, 6);
+  } finally {
+    manager.dispose();
+    await mocks.close();
+  }
+});
+
+test("partial or malformed paged probes keep the last complete tools in memory and on disk", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "mgw-partial-"));
+  const dataDir = path.join(home, "data");
+  const controller = createGatewayController({ dataDir, home, codexHostEnv: {} });
+  let reply = { result: { tools: [{ name: "known" }] } };
+  const mocks = await startMockServers({ listTools: () => reply });
+  try {
+    await controller.store.init();
+    const { upstream } = await controller.saveUpstream({ name: "paged", transport: "http", url: mocks.mcpUrl });
+    const id = upstream.id;
+    await controller.probeUpstream({ id });
+    reply = { result: { tools: [{ name: "partial" }], nextCursor: "repeat" } };
+    const batch = await controller.probeUpstreamsBatch();
+    assert.equal(batch.failed, 1);
+    assert.match(batch.results[0].error, /cursor/i);
+    assert.deepEqual(batch.overview.tools.map((tool) => tool.originalName), ["known"]);
+    reply = { result: { tools: [], nextCursor: 2 } };
+    await assert.rejects(controller.probeUpstream({ id }), /cursor/i);
+    reply = { result: {} };
+    await assert.rejects(controller.probeUpstream({ id }), /tools\/list/);
+    reply = { result: { tools: Array.from({ length: 10001 }, (_, index) => ({ name: `tool_${index}` })) } };
+    await assert.rejects(controller.probeUpstream({ id }), /10000 tools/);
+    const saved = await new GatewayStore(dataDir, { home }).init();
+    assert.deepEqual(saved.upstreams[0].discoveredTools.map((tool) => tool.name), ["known"]);
+    reply = { result: { tools: [] } };
+    const cleared = await controller.probeUpstream({ id });
+    assert.equal(cleared.overview.tools.length, 0);
+    assert.equal(cleared.overview.upstreams[0].lastProbeError, null);
+  } finally {
+    await controller.dispose();
+    await mocks.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("editing an upstream while probing cannot publish old results or evict its new connection", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "mgw-probe-edit-"));
+  const controller = createGatewayController({ dataDir: path.join(home, "data"), home, codexHostEnv: {} });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let defer = false;
+  const initializations = [];
+  const mocks = await startMockServers({
+    onInitialize: (request) => initializations.push(request.url),
+    async listTools(params, request) {
+      if (request.url === "/new") return { result: { tools: [{ name: "new" }] } };
+      if (defer) {
+        started.resolve();
+        await release.promise;
+      }
+      return { result: { tools: [{ name: "old" }] } };
+    },
+  });
+  try {
+    await controller.store.init();
+    const { upstream } = await controller.saveUpstream({ name: "one", transport: "http", url: mocks.mcpUrl });
+    const id = upstream.id;
+    await controller.probeUpstream({ id });
+    const renamed = await controller.saveUpstream({ ...upstream, name: "renamed" });
+    assert.equal(renamed.overview.tools[0].originalName, "old");
+    defer = true;
+    const batch = controller.probeUpstreamsBatch();
+    await started.promise;
+    const edited = await controller.saveUpstream({ ...renamed.upstream, url: new URL("/new", mocks.mcpUrl).href });
+    assert.equal(edited.overview.tools.length, 0);
+    assert.equal(edited.upstream.lastProbedAt, null);
+    await controller.probeUpstream({ id });
+    release.resolve();
+    const result = await batch;
+    assert.equal(result.skipped, 1);
+    assert.equal(result.passed, 0);
+    assert.equal(result.failed, 0);
+    assert.deepEqual(result.overview.tools.map((tool) => tool.originalName), ["new"]);
+    assert.equal(result.overview.upstreams[0].lastProbeError, null);
+    await controller.probeUpstream({ id });
+    assert.deepEqual(initializations, ["/mcp", "/new"]);
+  } finally {
+    release.resolve();
+    await controller.dispose();
+    await mocks.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("batch probes skip queued upstreams disabled before their turn", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "mgw-queued-"));
+  const controller = createGatewayController({ dataDir: path.join(home, "data"), home, codexHostEnv: {} });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let count = 0;
+  const mocks = await startMockServers({
+    async listTools() {
+      count += 1;
+      if (count === 4) started.resolve();
+      await release.promise;
+      return { result: { tools: [] } };
+    },
+  });
+  try {
+    await controller.store.init();
+    for (let index = 0; index < 5; index += 1) {
+      await controller.saveUpstream({ name: `queued_${index}`, transport: "http", url: mocks.mcpUrl });
+    }
+    const batch = controller.probeUpstreamsBatch();
+    await started.promise;
+    const queued = controller.store.state.upstreams.at(-1);
+    await controller.toggleUpstream({ id: queued.id, enabled: false });
+    release.resolve();
+    const result = await batch;
+    assert.equal(result.total, 5);
+    assert.equal(result.passed, 4);
+    assert.equal(result.skipped, 1);
+    assert.equal(result.results.at(-1).id, queued.id);
+    assert.equal(queued.lastProbedAt, null);
+    assert.equal(count, 4);
+  } finally {
+    release.resolve();
+    await controller.dispose();
+    await mocks.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("progressive tool discovery pages after filters and can call the last tool from a paged batch", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "mgw-discovery-"));
+  const controller = createGatewayController({ dataDir: path.join(home, "data"), home, codexHostEnv: {} });
+  const inputSchema = {
+    type: "object",
+    properties: { a: { $ref: "#/$defs/operand" }, b: { $ref: "#/$defs/operand" } },
+    $defs: { operand: { type: "number", minimum: 0 } },
+    oneOf: [{ required: ["a", "b"] }, { maxProperties: 0 }],
+    additionalProperties: false,
+  };
+  const mocks = await startMockServers({
+    listTools: ({ cursor }) => cursor
+      ? { result: { tools: [{ name: "sum_numbers", inputSchema }] } }
+      : { result: { tools: Array.from({ length: 125 }, (_, index) => ({ name: `numbers_${index}` })), nextCursor: "more" } },
+  });
+  try {
+    await controller.store.init();
+    controller.store.state.gateway.port = 0;
+    const { endpointUrl } = await controller.gatewayServer.start();
+    const { category } = await controller.saveCategory({ name: "Math", slug: "math" });
+    const { upstream } = await controller.saveUpstream({ name: "remote", transport: "http", url: mocks.mcpUrl, categoryId: category.id });
+    const batch = await controller.probeUpstreamsBatch();
+    assert.equal(batch.results[0].toolCount, 126);
+    await controller.saveToolOverride({ toolId: `mcp:${upstream.id}:numbers_0`, enabled: false });
+    await controller.saveToolOverride({ toolId: `mcp:${upstream.id}:numbers_1`, categoryId: null });
+    const rpc = async (method, params, suffix = "") => {
+      const response = await rpcPost(endpointUrl + suffix, { jsonrpc: "2.0", id: 1, method, params }, controller.store.state.gateway.token);
+      return response.body.result;
+    };
+    const meta = await rpc("tools/list", {});
+    assert.equal(meta.tools.find((tool) => tool.name === "hub_search_tools").inputSchema.properties.offset.minimum, 0);
+    const search = async (args) => {
+      const response = await rpc("tools/call", { name: "hub_search_tools", arguments: { category: "math", query: "numbers", ...args } });
+      return JSON.parse(response.content[0].text);
+    };
+    const first = await search({ limit: 200 });
+    assert.equal(first.count, 100);
+    assert.equal(first.total, 124);
+    assert.equal(first.nextOffset, 100);
+    const last = await search({ offset: first.nextOffset });
+    assert.equal(last.count, 24);
+    assert.equal(last.nextOffset, null);
+    assert.equal(new Set([...first.tools, ...last.tools].map((tool) => tool.toolId)).size, 124);
+    assert.equal((await search({ offset: 999 })).count, 0);
+    assert.equal((await search({ offset: -1 })).count, 30);
+    const finalTool = last.tools.at(-1);
+    const direct = await rpc("tools/list", {}, "/c/math");
+    assert.equal(direct.tools.length, 124);
+    assert.equal(direct.tools.at(-1).name, finalTool.exposedName);
+    assert.deepEqual(direct.tools.at(-1).inputSchema, inputSchema);
+    const description = await rpc("tools/call", { name: "hub_describe_tool", arguments: { toolId: finalTool.toolId } });
+    assert.deepEqual(JSON.parse(description.content[0].text).inputSchema, inputSchema);
+    const result = await rpc("tools/call", { name: "hub_call_tool", arguments: { toolId: finalTool.toolId, arguments: { a: 5, b: 9 } } });
+    assert.equal(result.content[0].text, "SUM=14");
+    const restored = await controller.importBundle({ jsonText: JSON.stringify(controller.exportBundle()), replace: true });
+    assert.deepEqual(restored.overview.tools.at(-1).inputSchema, inputSchema);
+  } finally {
+    await controller.dispose();
+    await mocks.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("more than 1000 truncated MCP names remain unique and stable across catalog builds", () => {
+  const upstream = {
+    id: "long", name: "long".repeat(16),
+    discoveredTools: Array.from({ length: 1050 }, (_, index) => ({ name: `lookup_${index}` })),
+  };
+  const names = () => buildCatalogSnapshot({ upstreams: [upstream] }).tools.map((tool) => tool.exposedName);
+  const first = names();
+  assert.equal(new Set(first).size, 1050);
+  assert.ok(first.every((name) => name.length <= 64));
+  assert.equal(first[1], `${upstream.name.slice(0, 62)}_2`);
+  assert.deepEqual(names(), first);
+});
+
+test("catalog and tool drawer limit rendered rows, search across pages and keep the chosen tool", () => {
+  const previous = globalThis.document;
+  const nodes = [];
+  const createElement = (tag) => {
+    const node = {
+      tag, style: {}, dataset: {}, children: [],
+      append(...children) { this.children.push(...children); },
+      appendChild(child) { this.append(child); },
+      setAttribute(key, value) { this[key] = value; },
+      addEventListener(event, handler) { this[event] = handler; },
+    };
+    nodes.push(node);
+    return node;
+  };
+  globalThis.document = { createElement, createElementNS: (_, tag) => createElement(tag), createTextNode: (text) => text };
+  try {
+    const upstream = {
+      id: "sample", name: "sample", transport: "http", url: "https://example.com/mcp",
+      discoveredTools: Array.from({ length: 52 }, (_, index) => ({ name: `lookup_${index}` })),
+    };
+    const toolId = "mcp:sample:lookup_51";
+    const catalog = buildCatalogSnapshot({ upstreams: [upstream], toolOverrides: { [toolId]: { alias: "find_me", description: "查找文档" } } });
+    const state = {
+      overview: { upstreams: [upstream], tools: catalog.tools, gateway: {} },
+      expandedUpstreams: new Set([upstream.id]), probingIds: new Set(),
+      selectedCategory: "all", typeFilter: "all", statusFilter: "all", search: "",
+    };
+    const translate = createTranslator("zh-CN");
+    let toggled;
+    const actions = {
+      toggleToolEnabled(tool) { toggled = tool.toolId; },
+      rerender() {
+        nodes.length = 0;
+        renderModal({ state, actions, t: translate });
+      },
+    };
+    const names = () => nodes.filter((node) => node.className === "mg-tool-name").map((node) => node.children[0]);
+    const button = (label) => nodes.find((node) => node.tag === "button" && node.children.includes(translate(label)));
+    const search = (value, isComposing = false) => nodes.find((node) => node.type === "search").input({ target: { value }, isComposing });
+    renderCatalogTab({ state, actions, t: translate });
+    assert.equal(names().length, 25);
+    state.modal = { type: "tools-drawer", upstreamId: upstream.id };
+    actions.rerender();
+    assert.equal(names().length, 25);
+    button("action.nextPage").click();
+    button("action.nextPage").click();
+    assert.deepEqual(names(), ["sample_lookup_50", "find_me"]);
+    assert.ok(Object.hasOwn(button("action.nextPage"), "disabled"));
+    button("action.previousPage").click();
+    search("查找", true);
+    assert.equal(names().length, 25);
+    for (const query of ["查找文档", "LOOKUP_51", "find_me"]) {
+      search(query);
+      assert.equal(state.modal.toolPage, 0);
+      assert.deepEqual(names(), ["find_me"]);
+    }
+    nodes.find((node) => node.role === "switch").click();
+    assert.equal(toggled, toolId);
+    search("no match");
+    assert.deepEqual(names(), []);
+    search("");
+    assert.equal(names().length, 25);
+  } finally {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
   }
 });
 

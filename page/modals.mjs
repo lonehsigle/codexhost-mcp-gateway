@@ -27,7 +27,7 @@ import {
   parseSingleLineStdioCommand,
   slugify,
 } from "../shared/models.mjs";
-import { codeEditor, copyToClipboard, el, formatShortTime, pathText, svgIcon } from "./dom.mjs";
+import { codeEditor, copyToClipboard, el, filterTools, formatShortTime, pathText, svgIcon, TOOL_PAGE_SIZE } from "./dom.mjs";
 
 function categoryOptions(categories, t, includeInherit = false) {
   const opts = [];
@@ -2330,7 +2330,7 @@ export function renderModal({ state, t, actions }) {
     const oauthInfo = upstream ? state.overview?.oauthStatusByUpstream?.[upstream.id] || null : null;
     const isRemote = upstream && upstream.transport !== "stdio";
     const needsAuth = isRemote && Boolean(upstream.authRequired) && !oauthInfo?.authorized;
-    const probing = upstream ? state.probingIds.has(upstream.id) : false;
+    const probing = upstream && (state.probingIds.has(upstream.id) || (state.batchProbing && upstream.enabled !== false));
 
     const body = el("div", { className: "mg-modal-body" });
     if (upstream) {
@@ -2362,7 +2362,8 @@ export function renderModal({ state, t, actions }) {
     }
 
     if (relatedTools.length === 0) {
-      body.append(el("div", { className: "mg-panel mg-hint" }, t("catalog.toolsDrawerEmpty")));
+      const empty = upstream?.lastProbedAt && !upstream.lastProbeError;
+      body.append(el("div", { className: "mg-panel mg-hint" }, t(empty ? "catalog.emptyTools" : "catalog.toolsDrawerEmpty")));
     } else {
       const enabledToolTokens = relatedTools
         .filter((item) => item.enabled)
@@ -2389,14 +2390,52 @@ export function renderModal({ state, t, actions }) {
                   className: "mg-btn mg-btn-sm mg-btn-ghost",
                   onClick: () => actions.enableAllUpstreamTools(upstream.id),
                 },
-                t("action.enableAllTools"),
+                t("catalog.enableAllUpstream", { count: relatedTools.length }),
               )
             : null,
         ),
       );
 
+      const matches = filterTools(relatedTools, modal.toolQuery || "");
+      const lastPage = Math.max(0, Math.ceil(matches.length / TOOL_PAGE_SIZE) - 1);
+      const page = Math.min(modal.toolPage || 0, lastPage);
+      const start = page * TOOL_PAGE_SIZE;
+      const changePage = (nextPage) => {
+        modal.toolPage = nextPage;
+        body.scrollTop = 0;
+        actions.rerender();
+      };
+      const updateQuery = (event) => {
+        modal.toolQuery = event.target.value;
+        if (!event.isComposing) changePage(0);
+      };
+      body.append(
+        el("div", { className: "mg-search-wrap", style: { flex: "none" } },
+          svgIcon("search", 14),
+          el("input", {
+            type: "search",
+            className: "mg-input mg-search-input",
+            placeholder: t("catalog.searchTools"),
+            "aria-label": t("catalog.searchTools"),
+            dataset: { preserveFocus: "drawer-tool-search" },
+            value: modal.toolQuery || "",
+            onInput: updateQuery,
+            onCompositionend: updateQuery,
+          }),
+        ),
+        el("div", { className: "mg-detail-section-head" },
+          el("span", { className: "mg-hint", "aria-live": "polite" }, matches.length
+            ? t("catalog.toolRange", { first: start + 1, last: Math.min(start + TOOL_PAGE_SIZE, matches.length), total: matches.length })
+            : t("catalog.noMatchingTools")),
+          lastPage > 0 ? el("div", { className: "mg-card-actions" },
+            el("button", { type: "button", className: "mg-btn mg-btn-sm", disabled: page === 0, onClick: () => changePage(page - 1) }, t("action.previousPage")),
+            el("button", { type: "button", className: "mg-btn mg-btn-sm", disabled: page === lastPage, onClick: () => changePage(page + 1) }, t("action.nextPage")),
+          ) : null,
+        ),
+      );
+
       const list = el("div", { className: "mg-tool-rows", style: { marginTop: "0" } });
-      for (const tool of relatedTools) {
+      for (const tool of matches.slice(start, start + TOOL_PAGE_SIZE)) {
         const toolCat = tool.categoryId ? catById.get(tool.categoryId) : null;
         list.append(
           el(
