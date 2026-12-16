@@ -29,7 +29,7 @@ import {
 import { buildDocParserPrompt, readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { safeArgsPreview } from "../backend/gateway-server.mjs";
 import { readBoundedJson, readBoundedText } from "../backend/http-utils.mjs";
-import { createGatewayController } from "../backend/index.mjs";
+import { activate, createGatewayController, fitIpcResponsePayload, sanitizeIpcPayload } from "../backend/index.mjs";
 import {
   assertSafeOAuthEndpointUrl,
   discoverOAuthMetadata,
@@ -54,6 +54,7 @@ import {
   DEFAULT_SKILL_SOURCES,
   assertSafeRemoteSkillUrl,
   buildSkillMarkdown,
+  getLocalSkillScanDirs,
   normalizeSafeRelativePath,
   parseSkillMarkdown,
   resolveSkillInput,
@@ -3986,6 +3987,228 @@ test("v0.7.2 gateway port conflict diagnostics: EADDRINUSE errorCode, suggestedP
         resolve();
       }
     });
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.8.2 CodexHost 0.48+ adaptation: strict IPC JSON & 2 MiB ceiling, bounded harness concurrency, WorkBuddy/WorkBuddy CN, CODEX_HOME & 0.48 skill roots", async () => {
+  // 1. Strict JSON serialization guard matching CodexHost 0.45+ backend IPC serializer
+  const assertCodexHostStrictJson = (value) => {
+    JSON.stringify(value, (_k, v) => {
+      if (v === undefined || typeof v === "function" || typeof v === "symbol" || (typeof v === "number" && !Number.isFinite(v))) {
+        throw new TypeError("Not a JSON value");
+      }
+      return v;
+    });
+  };
+
+  const dirty = {
+    a: 1,
+    b: undefined,
+    c: NaN,
+    d: Infinity,
+    fn: () => {},
+    arr: [1, undefined, NaN, { nested: undefined, ok: "yes" }],
+    date: new Date("2026-12-16T00:00:00.000Z"),
+  };
+  const cleaned = sanitizeIpcPayload(dirty);
+  assertCodexHostStrictJson(cleaned);
+  assert.equal("b" in cleaned, false);
+  assert.equal("fn" in cleaned, false);
+  assert.equal(cleaned.c, null);
+  assert.equal(cleaned.d, null);
+  assert.deepEqual(cleaned.arr, [1, null, null, { ok: "yes" }]);
+  assert.equal(cleaned.date, "2026-12-16T00:00:00.000Z");
+
+  // 2. 2 MiB IPC payload trimming for huge overview & graceful error for oversized non-overview payloads
+  const bigOverview = {
+    ok: true,
+    gateway: { host: "127.0.0.1", port: 4399 },
+    upstreams: [
+      {
+        id: "u1",
+        name: "huge",
+        discoveredTools: Array.from({ length: 60 }, (_, idx) => ({
+          name: `tool_${idx}`,
+          description: "x".repeat(600),
+          inputSchema: { type: "object", properties: { blob: { type: "string", description: "y".repeat(600) } } },
+        })),
+      },
+    ],
+    tools: Array.from({ length: 60 }, (_, idx) => ({
+      toolId: `mcp:u1:tool_${idx}`,
+      description: "z".repeat(600),
+      inputSchema: { type: "object", properties: { blob: { type: "string", description: "w".repeat(600) } } },
+    })),
+    logs: Array.from({ length: 200 }, (_, idx) => ({ id: idx, argsPreview: "L".repeat(200) })),
+  };
+  const fittedOverview = fitIpcResponsePayload(bigOverview, { maxBytes: 40_000 });
+  assertCodexHostStrictJson(fittedOverview);
+  assert.equal(fittedOverview.ok, true);
+  assert.equal(fittedOverview.ipcTrimmed, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(fittedOverview), "utf8") <= 40_000);
+
+  const oversizedNonOverview = fitIpcResponsePayload(
+    { ok: true, bundle: { raw: "A".repeat(80_000) } },
+    { maxBytes: 20_000 },
+  );
+  assert.equal(oversizedNonOverview.ok, false);
+  assert.equal(oversizedNonOverview.code, "IPC_PAYLOAD_TOO_LARGE");
+
+  // 3. Built-in targets updated for CodexHost 0.45+ (23 targets including WorkBuddy ~/.workbuddy-ai & WorkBuddy CN ~/.workbuddy + Kimi Code)
+  const fakeHome = "/tmp/fake-home-045";
+  const targets = getBuiltinAiTargets(fakeHome, "darwin", {});
+  assert.equal(targets.length, 23);
+  const wbGlobal = targets.find((t) => t.id === "workbuddy");
+  const wbCn = targets.find((t) => t.id === "workbuddy-cn");
+  const kimi = targets.find((t) => t.id === "kimi");
+  const cursor = targets.find((t) => t.id === "cursor");
+  assert.ok(wbGlobal && wbGlobal.defaultPath === path.join(fakeHome, ".workbuddy-ai", "mcp.json"));
+  assert.ok(wbCn && wbCn.defaultPath === path.join(fakeHome, ".workbuddy", "mcp.json"));
+  assert.ok(kimi && kimi.detectFiles.includes(path.join(fakeHome, ".kimi-code", "config.toml")));
+  assert.ok(cursor && cursor.detectFiles.includes(path.join(fakeHome, ".cursor", "cli-config.json")));
+
+  const envTargets = getBuiltinAiTargets(fakeHome, "darwin", {
+    WORKBUDDY_CONFIG_DIR: "~/custom-wb",
+    WORKBUDDYCN_CONFIG_DIR: "/opt/wb-cn",
+    HERMES_HOME: "/opt/hermes",
+    CODEX_HOME: "/opt/codex-home",
+    CLAUDE_CONFIG_DIR: "/opt/claude-cfg",
+  });
+  assert.equal(envTargets.find((t) => t.id === "codex").defaultPath, path.join("/opt/codex-home", "config.toml"));
+  assert.ok(envTargets.find((t) => t.id === "claude-code").detectFiles.includes(path.join("/opt/claude-cfg", "settings.json")));
+  assert.equal(envTargets.find((t) => t.id === "workbuddy").defaultPath, path.join(fakeHome, "custom-wb", "mcp.json"));
+  assert.equal(envTargets.find((t) => t.id === "workbuddy-cn").defaultPath, path.join("/opt/wb-cn", "mcp.json"));
+  assert.equal(envTargets.find((t) => t.id === "hermes").defaultPath, path.join("/opt/hermes", "config.yaml"));
+
+  // 4. Local skill scan dirs include CodexHost 0.45+ clients (antigravity-cli, minimax-code, hermes, copilot, workbuddy, workbuddy-cn, kimi-code)
+  const skillDirs = getLocalSkillScanDirs(fakeHome, "darwin", {});
+  const skillDirPaths = new Set(skillDirs.map((d) => d.dir));
+  for (const expected of [
+    path.join(fakeHome, ".agent", "skills"),
+    path.join(fakeHome, ".gemini", "antigravity-cli", "skills"),
+    path.join(fakeHome, ".copilot", "skills"),
+    path.join(fakeHome, ".hermes", "skills"),
+    path.join(fakeHome, ".minimax", "skills"),
+    path.join(fakeHome, ".workbuddy-ai", "skills"),
+    path.join(fakeHome, ".workbuddy", "skills"),
+    path.join(fakeHome, ".kimi-code", "skills"),
+    path.join(fakeHome, ".pi", "agent", "skills"),
+    path.join(fakeHome, ".pi", "skills"),
+    path.join(fakeHome, ".config", "opencode", "skill"),
+    path.join(fakeHome, ".dsh", "skills"),
+  ]) {
+    assert.ok(skillDirPaths.has(expected), `Expected skill scan dir: ${expected}`);
+  }
+  const envSkillDirs = new Set(
+    getLocalSkillScanDirs(fakeHome, "darwin", {
+      CODEX_HOME: "/opt/codex-custom",
+      DSH_HOME: "/opt/dsh-custom",
+      PI_CODING_AGENT_DIR: "/opt/pi-custom",
+    }).map((d) => d.dir),
+  );
+  assert.ok(envSkillDirs.has(path.join("/opt/codex-custom", "skills")));
+  assert.ok(envSkillDirs.has(path.join("/opt/dsh-custom", "skills")));
+  assert.ok(envSkillDirs.has(path.join("/opt/pi-custom", "skills")));
+
+  // 5. Bounded describeHarness concurrency (never exceeds CodexHost's 16-request limit even with 24 harnesses)
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mgw-ch045-"));
+  const all24Harnesses = [
+    "codex",
+    "claude-code",
+    "antigravity",
+    "cursor-cli",
+    "opencode",
+    "copilot",
+    "grok",
+    "pi",
+    "omp",
+    "codebuddy",
+    "qwen-code",
+    "kiro-cli",
+    "kimi-code",
+    "workbuddy",
+    "workbuddy-cn",
+    "qoder",
+    "qoder-cn",
+    "zcode",
+    "devin",
+    "hermes",
+    "minimax-code",
+    "doubao",
+    "deepseek-harness",
+    "custom-extra",
+  ];
+  let inFlightDescribe = 0;
+  let peakDescribe = 0;
+  let codexHostServer = null;
+  let disposeActivated = null;
+  try {
+    codexHostServer = http.createServer((req, res) => {
+      if (req.url === "/v1/harness/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ harnesses: all24Harnesses }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => codexHostServer.listen(0, "127.0.0.1", resolve));
+    const chPort = codexHostServer.address().port;
+    const chDataDir = path.join(tmpBase, "codexhost-data");
+    const extDataDir = path.join(chDataDir, "host-extension-data", "mcp-gateway");
+    await mkdir(extDataDir, { recursive: true });
+    const credPath = path.join(chDataDir, "cli-credentials.json");
+    await writeFile(
+      credPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        endpoint: `http://127.0.0.1:${chPort}`,
+        token: "chc_testtoken123456789012345678901234567890123",
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    await chmod(credPath, 0o600);
+
+    const handlers = new Map();
+    disposeActivated = await activate({
+      dataDir: extDataDir,
+      harnesses: {
+        describe: async (id) => {
+          inFlightDescribe += 1;
+          if (inFlightDescribe > peakDescribe) peakDescribe = inFlightDescribe;
+          if (inFlightDescribe > 16) {
+            inFlightDescribe -= 1;
+            throw new Error("Too many pending backend harness requests (limit: 16)");
+          }
+          await new Promise((r) => setTimeout(r, 8));
+          inFlightDescribe -= 1;
+          return { name: `Host:${id}` };
+        },
+      },
+      handle: (method, fn) => {
+        handlers.set(method, fn);
+      },
+    });
+
+    const sessionRes = await handlers.get("smart-import/session-info")({ forceRefresh: true });
+    assertCodexHostStrictJson(sessionRes);
+    assert.equal(sessionRes.ok, true);
+    assert.equal(sessionRes.available, true);
+    assert.equal(sessionRes.harnesses.length, 24);
+    assert.ok(peakDescribe <= 6, `Expected peak describeHarness concurrency <= 6, got ${peakDescribe}`);
+    assert.equal(sessionRes.harnesses.find((h) => h.id === "minimax-code")?.name, "Host:minimax-code");
+    assert.equal(sessionRes.harnesses.find((h) => h.id === "workbuddy-cn")?.name, "Host:workbuddy-cn");
+
+    // Verify overview handler output passes CodexHost 0.45+ strict JSON serialization
+    const overviewRes = await handlers.get("overview")({});
+    assertCodexHostStrictJson(overviewRes);
+    assert.equal(overviewRes.ok, true);
+  } finally {
+    if (disposeActivated) await disposeActivated();
+    if (codexHostServer) await new Promise((resolve) => codexHostServer.close(resolve));
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

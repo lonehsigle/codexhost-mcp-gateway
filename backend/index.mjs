@@ -777,6 +777,7 @@ export function createGatewayController({
   const getTargetOpts = () => ({
     home,
     platform,
+    env: codexHostEnv || process.env,
     gatewayPort: gatewayServer.getStatus().port || store.state?.gateway?.port || 4399,
   });
 
@@ -2997,6 +2998,106 @@ export function createGatewayController({
   };
 }
 
+const CODEXHOST_IPC_SAFE_MAX_BYTES = 1_850_000;
+
+/**
+ * Recursively strips `undefined`, functions, symbols, and non-finite numbers so backend
+ * RPC responses always satisfy CodexHost 0.45+ strict JSON-only IPC serialization.
+ */
+export function sanitizeIpcPayload(value, seen = new WeakSet()) {
+  if (value === null || value === undefined) return null;
+  const t = typeof value;
+  if (t === "string" || t === "boolean") return value;
+  if (t === "number") return Number.isFinite(value) ? value : null;
+  if (t === "bigint") return value.toString();
+  if (t !== "object") return null;
+
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  if (seen.has(value)) return null;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeIpcPayload(item, seen));
+    }
+    const out = {};
+    for (const [key, rawVal] of Object.entries(value)) {
+      if (rawVal === undefined) continue;
+      const vt = typeof rawVal;
+      if (vt === "function" || vt === "symbol") continue;
+      out[key] = sanitizeIpcPayload(rawVal, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function trimOverviewForIpc(ov, level = 1) {
+  if (!ov || typeof ov !== "object") return ov;
+  const next = { ...ov, ipcTrimmed: true };
+  if (Array.isArray(next.logs)) {
+    const maxLogs = level >= 4 ? 0 : level >= 2 ? 20 : 50;
+    if (next.logs.length > maxLogs) next.logs = next.logs.slice(0, maxLogs);
+  }
+  if (level >= 2 && Array.isArray(next.upstreams)) {
+    next.upstreams = next.upstreams.map((u) => ({
+      ...u,
+      discoveredTools: Array.isArray(u.discoveredTools)
+        ? u.discoveredTools.map((dt) =>
+            level >= 4
+              ? { name: dt.name }
+              : {
+                  name: dt.name,
+                  description: String(dt.description ?? "").slice(0, 240),
+                  inputSchema: { type: "object", properties: {} },
+                },
+          )
+        : [],
+    }));
+  }
+  if (level >= 3 && Array.isArray(next.tools)) {
+    next.tools = next.tools.map((tool) => ({
+      ...tool,
+      description: String(tool.description ?? "").slice(0, level >= 4 ? 80 : 240),
+      inputSchema: level >= 4 ? { type: "object" } : { type: "object", properties: {} },
+    }));
+  }
+  return next;
+}
+
+/**
+ * Ensures an RPC payload never exceeds CodexHost's 2 MiB backend IPC frame ceiling.
+ */
+export function fitIpcResponsePayload(payload, { maxBytes = CODEXHOST_IPC_SAFE_MAX_BYTES } = {}) {
+  const clean = sanitizeIpcPayload(payload);
+  let serialized = JSON.stringify(clean);
+  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
+    return clean;
+  }
+
+  const isDirectOverview = Boolean(clean && typeof clean === "object" && "gateway" in clean && "upstreams" in clean);
+  const hasNestedOverview = Boolean(clean && typeof clean === "object" && clean.overview && typeof clean.overview === "object");
+
+  if (isDirectOverview || hasNestedOverview) {
+    let candidate = clean;
+    for (let level = 1; level <= 4; level += 1) {
+      candidate = isDirectOverview
+        ? trimOverviewForIpc(candidate, level)
+        : { ...candidate, overview: trimOverviewForIpc(candidate.overview, level) };
+      serialized = JSON.stringify(candidate);
+      if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
+        return candidate;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    code: "IPC_PAYLOAD_TOO_LARGE",
+    error: `Response exceeds CodexHost 2 MiB IPC limit (${Math.ceil(Buffer.byteLength(serialized, "utf8") / 1024)} KiB). Try reducing exported items or clearing logs.`,
+  };
+}
+
 export async function activate(ctx) {
   const controller = createGatewayController({
     dataDir: ctx.dataDir,
@@ -3007,14 +3108,16 @@ export async function activate(ctx) {
   const wrap = (fn) => async (params) => {
     try {
       const res = await fn(params ?? {});
-      return res && typeof res === "object" && !Array.isArray(res) ? { ok: true, ...res } : { ok: true, data: res };
+      const envelope =
+        res && typeof res === "object" && !Array.isArray(res) ? { ok: true, ...res } : { ok: true, data: res };
+      return fitIpcResponsePayload(envelope);
     } catch (err) {
-      return {
+      return fitIpcResponsePayload({
         ok: false,
         code: typeof err?.code === "string" && err.code ? err.code : "GATEWAY_ERROR",
         error: err instanceof Error ? err.message : String(err),
         ...(err?.meta && typeof err.meta === "object" ? { meta: err.meta } : {}),
-      };
+      });
     }
   };
 

@@ -53,15 +53,23 @@ export async function activate(api) {
       let currentScheme = detectColorScheme(doc);
       let currentLocale = detectLocale(doc);
 
+      const applyContainerHostAttrs = () => {
+        container.lang = currentLocale;
+        container.style.colorScheme = currentScheme;
+      };
+      applyContainerHostAttrs();
+
       const syncAppearance = () => {
         const nextScheme = detectColorScheme(doc);
         if (nextScheme !== currentScheme) {
           currentScheme = nextScheme;
+          applyContainerHostAttrs();
           for (const fn of schemeListeners) fn(currentScheme);
         }
         const nextLocale = detectLocale(doc);
         if (nextLocale !== currentLocale) {
           currentLocale = nextLocale;
+          applyContainerHostAttrs();
           for (const fn of localeListeners) fn(currentLocale);
         }
       };
@@ -99,13 +107,21 @@ export async function activate(api) {
       panelSignal?.addEventListener?.("abort", cleanup, { once: true });
 
       const pageApi = {
-        id: "mcp-gateway",
-        apiVersion: 1,
+        id: api.id || "mcp-gateway",
+        apiVersion: api.apiVersion || 1,
         hostTarget: "web",
-        locale: currentLocale,
-        colorScheme: currentScheme,
+        get locale() {
+          return currentLocale;
+        },
+        get colorScheme() {
+          return currentScheme;
+        },
         signal: panelSignal,
         backend: api.backend,
+        assets: api.assets,
+        storage: api.storage,
+        navigate: api.navigate,
+        harnesses: api.harnesses,
         onLocaleChange: (cb) => {
           localeListeners.add(cb);
           return () => localeListeners.delete(cb);

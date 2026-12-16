@@ -1,28 +1,29 @@
 /* MCP Unified Gateway — Refined Plugin-Native Stylesheet
- * Strictly derives surfaces, borders, and accents from CodexHost `--cx-page-*` host tokens
- * so the page feels native inside both CodexHost Desktop (Shadow DOM) and Web (light & dark).
+ * Strictly derives surfaces, borders, and accents from CodexHost `--cx-page-*` (Desktop/Page)
+ * and `--dsw-alias-*` (CodexHost 0.45+ Web sidebar panel) host tokens so the UI feels native
+ * across both CodexHost Desktop (Shadow DOM) and Web (light & dark).
  */
 
 .mg-root {
-  --mg-bg: var(--cx-page-bg, #ffffff);
-  --mg-surface: var(--cx-page-surface, #f8fafc);
+  --mg-bg: var(--cx-page-bg, var(--dsw-alias-bg-layer-1, #ffffff));
+  --mg-surface: var(--cx-page-surface, var(--dsw-alias-bg-layer-2, #f8fafc));
   --mg-surface-elevated: color-mix(in srgb, var(--mg-bg) 72%, var(--mg-surface));
   --mg-surface-subtle: color-mix(in srgb, var(--mg-surface) 78%, var(--mg-bg));
-  --mg-text: var(--cx-page-text, #0f172a);
-  --mg-muted: var(--cx-page-text-muted, #64748b);
-  --mg-border: var(--cx-page-border, rgba(15, 23, 42, 0.1));
+  --mg-text: var(--cx-page-text, var(--dsw-alias-label-primary, #0f172a));
+  --mg-muted: var(--cx-page-text-muted, var(--dsw-alias-label-secondary, #64748b));
+  --mg-border: var(--cx-page-border, var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.1)));
   --mg-border-strong: color-mix(in srgb, var(--mg-text) 18%, transparent);
-  --mg-accent: var(--cx-page-accent, #2563eb);
+  --mg-accent: var(--cx-page-accent, var(--dsw-alias-state-business-primary, #2563eb));
   --mg-accent-soft: color-mix(in srgb, var(--mg-accent) 11%, transparent);
   --mg-accent-border: color-mix(in srgb, var(--mg-accent) 28%, transparent);
-  --mg-danger: var(--cx-page-danger, #dc2626);
+  --mg-danger: var(--cx-page-danger, var(--dsw-alias-state-error-primary, #dc2626));
   --mg-danger-soft: color-mix(in srgb, var(--mg-danger) 10%, transparent);
   --mg-danger-border: color-mix(in srgb, var(--mg-danger) 28%, transparent);
   --mg-success: #16a34a;
   --mg-success-soft: rgba(22, 163, 74, 0.11);
   --mg-warn: #d97706;
   --mg-warn-soft: rgba(217, 119, 6, 0.12);
-  --mg-radius: var(--cx-page-radius, 10px);
+  --mg-radius: var(--cx-page-radius, var(--dsw-radius-md, 10px));
   --mg-radius-sm: max(6px, calc(var(--mg-radius) - 3px));
   --mg-code-bg: color-mix(in srgb, var(--mg-text) 4.5%, var(--mg-bg));
   --mg-hover: color-mix(in srgb, var(--mg-text) 5%, transparent);
@@ -36,7 +37,7 @@
   color: var(--mg-text);
   background: var(--mg-bg);
   min-height: 100%;
-  padding: 16px 20px 28px;
+  padding: calc(16px + var(--dsh-frame-top-clearance, 0px)) 20px 28px;
   font-size: 13px;
   line-height: 1.5;
   position: relative;
@@ -47,13 +48,13 @@
 }
 
 .mg-root.is-dark {
-  --mg-bg: var(--cx-page-bg, #0d1117);
-  --mg-surface: var(--cx-page-surface, #161b22);
-  --mg-text: var(--cx-page-text, #e6edf3);
-  --mg-muted: var(--cx-page-text-muted, #8b949e);
-  --mg-border: var(--cx-page-border, rgba(240, 246, 252, 0.12));
-  --mg-accent: var(--cx-page-accent, #3b82f6);
-  --mg-danger: var(--cx-page-danger, #f87171);
+  --mg-bg: var(--cx-page-bg, var(--dsw-alias-bg-layer-1, #0d1117));
+  --mg-surface: var(--cx-page-surface, var(--dsw-alias-bg-layer-2, #161b22));
+  --mg-text: var(--cx-page-text, var(--dsw-alias-label-primary, #e6edf3));
+  --mg-muted: var(--cx-page-text-muted, var(--dsw-alias-label-secondary, #8b949e));
+  --mg-border: var(--cx-page-border, var(--dsw-alias-border-l2, rgba(240, 246, 252, 0.12)));
+  --mg-accent: var(--cx-page-accent, var(--dsw-alias-state-business-primary, #3b82f6));
+  --mg-danger: var(--cx-page-danger, var(--dsw-alias-state-error-primary, #f87171));
   --mg-surface-elevated: color-mix(in srgb, var(--mg-surface) 92%, #ffffff 8%);
   --mg-surface-subtle: color-mix(in srgb, var(--mg-surface) 58%, var(--mg-bg));
   --mg-border-strong: color-mix(in srgb, #ffffff 18%, transparent);

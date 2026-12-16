@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.8.2 - 2026-12-16
+
+- **全面适配最新版 CodexHost 0.48.0（向下兼容 0.45+）后端 IPC 严格契约与并发限流**：
+  - 修复 CodexHost 0.45+ / 0.48.0 后端 `op: "harness"` 并发上限（16）在全部 23 款内置 Harness 下被触发的问题：`SmartImportSessionManager.#decorateHarnesses` 升级为有界并发池（并发上限 6），并补齐全部 23 款内置 Harness 展示名称（含 `minimax-code`、`doubao`、`dsh`、`workbuddy-cn`、`antigravity`、`cursor-cli`、`kimi-code`、`kiro-cli` 等）。
+  - 后端 `activate(ctx)` 所有 RPC 出口统一接入严格 JSON 清洗器（`sanitizeIpcPayload`，递归剔除 `undefined` 与非有限数字，100% 满足严格 JSON IPC 序列化校验）与 `2 MiB` 响应体积 4 级渐进瘦身保护（`fitIpcResponsePayload`，极端大目录场景下避免触碰宿主 IPC 帧上限）。
+- **对齐 CodexHost 0.48.0 内置客户端配置路径与本机 Skills 扫描目录（内置目标扩至 23 款）**：
+  - 按 CodexHost 官方内置插件约定拆分并对齐国际版 **WorkBuddy**（`~/.workbuddy-ai/mcp.json`，支持 `WORKBUDDY_CONFIG_DIR`）与中国版 **WorkBuddy CN**（`~/.workbuddy/mcp.json`，支持 `WORKBUDDYCN_CONFIG_DIR`）。
+  - 增强 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、Kimi Code（`~/.kimi-code` / `KIMI_CODE_HOME`）、Cursor（`cli-config.json` / `CURSOR_CONFIG_DIR`）、Hermes（`HERMES_HOME`）、Grok CLI（`GROK_HOME`）、Kiro（`KIRO_HOME`）与 Qwen Code（`QWEN_HOME`）的探测与环境变量支持。
+  - 同步 CodexHost 0.48.0 `skill-library` 目录规范，本机 Skills 扫描新增 `$CODEX_HOME/skills`、`~/.pi/agent/skills`、`~/.pi/skills`、`~/.config/opencode/skill`、`~/.dsh/skills`（`DSH_HOME`）、`~/.agent/skills`、`~/.gemini/antigravity-cli/skills`、`~/.copilot/skills`、`~/.hermes/skills`、`~/.minimax/skills`、`~/.workbuddy-ai/skills`、`~/.workbuddy/skills` 与 `~/.kimi-code/skills`，并增强单个畸形 `SKILL.md` 容错跳过保护。
+- **升级 CodexHost 0.48.0 Web 一级侧边栏原生主题、安全区与会话直达**：
+  - `page/style.css` 与 `web/style.css` 升级为三层语义变量回退（`--cx-page-*` → `--dsw-alias-*` → 兜底色值）并接入 `var(--dsh-frame-top-clearance, 0px)` 窗口顶部安全区避让，Web 侧边栏与 Desktop 亮暗主题更贴合原生宿主。
+  - `web/index.mjs` 完整透传 CodexHost Web `api.navigate.openThread`、`assets`、`storage`、`harnesses` 能力并实时同步容器 `lang`/`colorScheme`；「智能导入」会话解析中与完成后在 Web 端新增**「打开会话」**按钮一键直达对应 Thread。
+- **打包校验对齐 CodexHost 0.48.0 `hostExtensionManifestV2Schema` 规范**：
+  - `scripts/pack.mjs` 新增扩展名白名单、可移植路径与保留名检查、大小写与 NFC 路径去重、前后端入口互斥、Manifest 字段长度上限及静态安全预检。
+
 ## 0.8.1 - 2026-12-15
 
 - 修复上游 `tools/list` 只读第一页的问题。单次和批量探测自动翻页，合并同一连接上的并发请求。重复游标、格式错误或超出限制时保留上次完整清单。

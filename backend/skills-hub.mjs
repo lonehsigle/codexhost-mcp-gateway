@@ -1187,17 +1187,44 @@ export function normalizeSafeRelativePath(relPath) {
 
 // ---------- Local AI Client Skills Discovery ----------
 
-export function getLocalSkillScanDirs(home = os.homedir(), platform = process.platform) {
-  const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+export function getLocalSkillScanDirs(home = os.homedir(), platform = process.platform, env = process.env) {
+  const appData = env?.APPDATA || process.env.APPDATA || path.join(home, "AppData", "Roaming");
+  const envSubDir = (keys, fallback) => {
+    for (const k of keys) {
+      const val = typeof env?.[k] === "string" ? env[k].trim() : "";
+      if (val) return path.resolve(val.startsWith("~/") ? path.join(home, val.slice(2)) : val);
+    }
+    return fallback;
+  };
+  const codexDir = envSubDir(["CODEX_HOME"], path.join(home, ".codex"));
+  const dshDir = envSubDir(["DSH_HOME"], path.join(home, ".dsh"));
+  const piAgentDir = envSubDir(["PI_CODING_AGENT_DIR"], path.join(home, ".pi", "agent"));
+  const hermesDir = envSubDir(["HERMES_HOME"], path.join(home, ".hermes"));
+  const minimaxDir = envSubDir(["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"], path.join(home, ".minimax"));
+  const workbuddyDir = envSubDir(["WORKBUDDY_CONFIG_DIR"], path.join(home, ".workbuddy-ai"));
+  const workbuddyCnDir = envSubDir(["WORKBUDDYCN_CONFIG_DIR"], path.join(home, ".workbuddy"));
+  const kimiCodeDir = envSubDir(["KIMI_CODE_HOME"], path.join(home, ".kimi-code"));
   const list = [
     { clientId: "agents", clientName: "Agents Shared (~/.agents/skills)", dir: path.join(home, ".agents", "skills") },
+    { clientId: "agent-compat", clientName: "Agent Shared (~/.agent/skills)", dir: path.join(home, ".agent", "skills") },
     { clientId: "claude-code", clientName: "Claude Code (~/.claude/skills)", dir: path.join(home, ".claude", "skills") },
-    { clientId: "codex", clientName: "Codex (~/.codex/skills)", dir: path.join(home, ".codex", "skills") },
+    { clientId: "codex", clientName: "Codex (~/.codex/skills)", dir: path.join(codexDir, "skills") },
     { clientId: "cursor", clientName: "Cursor (~/.cursor/skills)", dir: path.join(home, ".cursor", "skills") },
     { clientId: "gemini-config", clientName: "Gemini / Antigravity (~/.gemini/config/skills)", dir: path.join(home, ".gemini", "config", "skills") },
     { clientId: "gemini-skills", clientName: "Gemini CLI (~/.gemini/skills)", dir: path.join(home, ".gemini", "skills") },
+    { clientId: "antigravity-cli", clientName: "Antigravity CLI (~/.gemini/antigravity-cli/skills)", dir: path.join(home, ".gemini", "antigravity-cli", "skills") },
     { clientId: "antigravity", clientName: "Antigravity (~/.gemini/antigravity/skills)", dir: path.join(home, ".gemini", "antigravity", "skills") },
     { clientId: "opencode", clientName: "OpenCode (~/.config/opencode/skills)", dir: path.join(home, ".config", "opencode", "skills") },
+    { clientId: "opencode-singular", clientName: "OpenCode (~/.config/opencode/skill)", dir: path.join(home, ".config", "opencode", "skill") },
+    { clientId: "pi-agent", clientName: "Pi (~/.pi/agent/skills)", dir: path.join(piAgentDir, "skills") },
+    { clientId: "pi-legacy", clientName: "Pi (~/.pi/skills)", dir: path.join(home, ".pi", "skills") },
+    { clientId: "dsh", clientName: "DSH (~/.dsh/skills)", dir: path.join(dshDir, "skills") },
+    { clientId: "copilot", clientName: "GitHub Copilot (~/.copilot/skills)", dir: path.join(home, ".copilot", "skills") },
+    { clientId: "hermes", clientName: "Hermes (~/.hermes/skills)", dir: path.join(hermesDir, "skills") },
+    { clientId: "minimax-code", clientName: "MiniMax Code (~/.minimax/skills)", dir: path.join(minimaxDir, "skills") },
+    { clientId: "workbuddy", clientName: "WorkBuddy (~/.workbuddy-ai/skills)", dir: path.join(workbuddyDir, "skills") },
+    { clientId: "workbuddy-cn", clientName: "WorkBuddy CN (~/.workbuddy/skills)", dir: path.join(workbuddyCnDir, "skills") },
+    { clientId: "kimi-code", clientName: "Kimi Code (~/.kimi-code/skills)", dir: path.join(kimiCodeDir, "skills") },
     { clientId: "windsurf", clientName: "Windsurf (~/.codeium/windsurf/skills)", dir: path.join(home, ".codeium", "windsurf", "skills") },
     { clientId: "kiro", clientName: "Kiro (~/.kiro/skills)", dir: path.join(home, ".kiro", "skills") },
     { clientId: "qwen", clientName: "Qwen Code (~/.qwen/skills)", dir: path.join(home, ".qwen", "skills") },
@@ -1598,7 +1625,7 @@ export class SkillsHubManager {
   // ---------- Local AI Clients Scanner ----------
 
   async scanLocalSkills(installedSkills = []) {
-    const dirs = getLocalSkillScanDirs(this.home, this.platform);
+    const dirs = getLocalSkillScanDirs(this.home, this.platform, this.runtimeEnv);
     const installedBySlug = new Set(
       (installedSkills || []).map((s) => String(s.slug || "").trim().toLowerCase()).filter(Boolean),
     );
@@ -1635,9 +1662,15 @@ export class SkillsHubManager {
         } catch {
           continue;
         }
-        const parsed = parseSkillMarkdown(rawMd, entry.name);
+        let parsed;
+        let extraFiles;
+        try {
+          parsed = parseSkillMarkdown(rawMd, entry.name);
+          extraFiles = await collectTextFilesInDir(skillDir);
+        } catch {
+          continue;
+        }
         const slug = slugify(parsed.name || entry.name, slugify(entry.name, "skill"));
-        const extraFiles = await collectTextFilesInDir(skillDir);
         const fileCount = Object.keys(extraFiles).length;
         const resolvedDir = path.resolve(skillDir);
         const key = slug || entry.name.toLowerCase();

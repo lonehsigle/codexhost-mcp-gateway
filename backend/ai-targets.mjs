@@ -2,7 +2,7 @@
  * Multi-AI client config synchronizer, native config inspector, and local MCP scanner.
  *
  * Responsibilities:
- * 1. Maintains 22 built-in AI client targets (+ user custom targets) across JSON, JSONC, TOML, and YAML.
+ * 1. Maintains 23 built-in AI client targets (+ user custom targets) across JSON, JSONC, TOML, and YAML.
  * 2. Writes ONLY the single unified local gateway entry (root or chosen category) into local AI clients
  *    while preserving unrelated settings, comments (TOML / YAML), VS Code metadata, and existing MCPs,
  *    creating an automatic backup before every write.
@@ -61,10 +61,25 @@ function devinDefaultPath(home, platform) {
   return path.join(home, ".config", "devin", "mcp_config.json");
 }
 
-export function getBuiltinAiTargets(home = os.homedir(), platform = process.platform) {
+function resolveEnvDir(env, key, fallback, home) {
+  const raw = typeof env?.[key] === "string" ? env[key].trim() : "";
+  return raw ? expandUserPath(raw, home) : fallback;
+}
+
+export function getBuiltinAiTargets(home = os.homedir(), platform = process.platform, env = process.env) {
   const claudeDesktop = claudeDesktopDefaultPath(home, platform);
   const vscode = vscodeDefaultPath(home, platform);
   const devin = devinDefaultPath(home, platform);
+  const codexDir = resolveEnvDir(env, "CODEX_HOME", path.join(home, ".codex"), home);
+  const claudeConfigDir = resolveEnvDir(env, "CLAUDE_CONFIG_DIR", path.join(home, ".claude"), home);
+  const cursorDir = resolveEnvDir(env, "CURSOR_CONFIG_DIR", path.join(home, ".cursor"), home);
+  const grokDir = resolveEnvDir(env, "GROK_HOME", path.join(home, ".grok"), home);
+  const qwenDir = resolveEnvDir(env, "QWEN_HOME", path.join(home, ".qwen"), home);
+  const kiroDir = resolveEnvDir(env, "KIRO_HOME", path.join(home, ".kiro"), home);
+  const kimiCodeDir = resolveEnvDir(env, "KIMI_CODE_HOME", path.join(home, ".kimi-code"), home);
+  const workbuddyDir = resolveEnvDir(env, "WORKBUDDY_CONFIG_DIR", path.join(home, ".workbuddy-ai"), home);
+  const workbuddyCnDir = resolveEnvDir(env, "WORKBUDDYCN_CONFIG_DIR", path.join(home, ".workbuddy"), home);
+  const hermesDir = resolveEnvDir(env, "HERMES_HOME", path.join(home, ".hermes"), home);
 
   return [
     {
@@ -72,8 +87,8 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       name: "Codex CLI / Desktop",
       shortName: "Codex",
       format: "codex-toml",
-      defaultPath: path.join(home, ".codex", "config.toml"),
-      detectFiles: [path.join(home, ".codex", "config.toml"), path.join(home, ".codex", "auth.json")],
+      defaultPath: path.join(codexDir, "config.toml"),
+      detectFiles: [path.join(codexDir, "config.toml"), path.join(codexDir, "auth.json")],
       builtin: true,
     },
     {
@@ -82,7 +97,7 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       shortName: "Claude Code",
       format: "json-mcp-servers",
       defaultPath: path.join(home, ".claude.json"),
-      detectFiles: [path.join(home, ".claude.json"), path.join(home, ".claude", "settings.json")],
+      detectFiles: [path.join(home, ".claude.json"), path.join(claudeConfigDir, "settings.json")],
       builtin: true,
     },
     {
@@ -104,8 +119,12 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       name: "Cursor / Cursor CLI",
       shortName: "Cursor",
       format: "json-mcp-servers",
-      defaultPath: path.join(home, ".cursor", "mcp.json"),
-      detectFiles: [path.join(home, ".cursor", "mcp.json"), path.join(home, ".cursor", "argv.json")],
+      defaultPath: path.join(cursorDir, "mcp.json"),
+      detectFiles: [
+        path.join(cursorDir, "mcp.json"),
+        path.join(cursorDir, "cli-config.json"),
+        path.join(cursorDir, "argv.json"),
+      ],
       builtin: true,
     },
     {
@@ -164,8 +183,8 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       name: "Grok",
       shortName: "Grok",
       format: "codex-toml",
-      defaultPath: path.join(home, ".grok", "config.toml"),
-      detectFiles: [path.join(home, ".grok", "config.toml"), path.join(home, ".grok", "auth.json")],
+      defaultPath: path.join(grokDir, "config.toml"),
+      detectFiles: [path.join(grokDir, "config.toml"), path.join(grokDir, "auth.json")],
       builtin: true,
     },
     {
@@ -210,8 +229,8 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       name: "Qwen Code",
       shortName: "Qwen Code",
       format: "json-mcp-servers",
-      defaultPath: path.join(home, ".qwen", "settings.json"),
-      detectFiles: [path.join(home, ".qwen", "settings.json")],
+      defaultPath: path.join(qwenDir, "settings.json"),
+      detectFiles: [path.join(qwenDir, "settings.json")],
       builtin: true,
     },
     {
@@ -219,10 +238,10 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       name: "Kiro CLI",
       shortName: "Kiro",
       format: "json-mcp-servers",
-      defaultPath: path.join(home, ".kiro", "settings", "mcp.json"),
+      defaultPath: path.join(kiroDir, "settings", "mcp.json"),
       detectFiles: [
-        path.join(home, ".kiro", "settings", "mcp.json"),
-        path.join(home, ".kiro", "settings", "cli.json"),
+        path.join(kiroDir, "settings", "mcp.json"),
+        path.join(kiroDir, "settings", "cli.json"),
       ],
       builtin: true,
     },
@@ -232,7 +251,14 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       shortName: "Kimi",
       format: "json-mcp-servers",
       defaultPath: path.join(home, ".kimi", "mcp.json"),
-      detectFiles: [path.join(home, ".kimi", "mcp.json"), path.join(home, ".kimi", "config.toml")],
+      detectFiles: [
+        path.join(home, ".kimi", "mcp.json"),
+        path.join(home, ".kimi", "config.toml"),
+        path.join(kimiCodeDir, "config.toml"),
+        path.join(kimiCodeDir, "state.json"),
+        path.join(kimiCodeDir, "mcp.json"),
+      ],
+      legacyScanPaths: [path.join(kimiCodeDir, "mcp.json")],
       builtin: true,
     },
     {
@@ -240,10 +266,22 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       name: "WorkBuddy",
       shortName: "WorkBuddy",
       format: "json-mcp-servers",
-      defaultPath: path.join(home, ".workbuddy", "mcp.json"),
+      defaultPath: path.join(workbuddyDir, "mcp.json"),
       detectFiles: [
-        path.join(home, ".workbuddy", "mcp.json"),
-        path.join(home, ".workbuddy", "settings.json"),
+        path.join(workbuddyDir, "mcp.json"),
+        path.join(workbuddyDir, "settings.json"),
+      ],
+      builtin: true,
+    },
+    {
+      id: "workbuddy-cn",
+      name: "WorkBuddy CN",
+      shortName: "WorkBuddy CN",
+      format: "json-mcp-servers",
+      defaultPath: path.join(workbuddyCnDir, "mcp.json"),
+      detectFiles: [
+        path.join(workbuddyCnDir, "mcp.json"),
+        path.join(workbuddyCnDir, "settings.json"),
       ],
       builtin: true,
     },
@@ -288,8 +326,8 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       name: "Hermes",
       shortName: "Hermes",
       format: "hermes-yaml",
-      defaultPath: path.join(home, ".hermes", "config.yaml"),
-      detectFiles: [path.join(home, ".hermes", "config.yaml"), path.join(home, ".hermes", ".env")],
+      defaultPath: path.join(hermesDir, "config.yaml"),
+      detectFiles: [path.join(hermesDir, "config.yaml"), path.join(hermesDir, ".env")],
       builtin: true,
     },
   ];
@@ -1151,8 +1189,11 @@ function extractGatewayUrlFromEntry(entry) {
   return null;
 }
 
-export function listAllTargets(state, { home = os.homedir(), platform = process.platform } = {}) {
-  const builtins = getBuiltinAiTargets(home, platform).map((item) => {
+export function listAllTargets(
+  state,
+  { home = os.homedir(), platform = process.platform, env = process.env } = {},
+) {
+  const builtins = getBuiltinAiTargets(home, platform, env).map((item) => {
     const overridePath = state.targetPathOverrides?.[item.id];
     const resolvedPath = overridePath ? expandUserPath(overridePath, home) : item.defaultPath;
     const syncMeta = state.targetSyncMeta?.[item.id] || {};

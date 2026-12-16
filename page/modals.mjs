@@ -1892,6 +1892,20 @@ export function renderModal({ state, t, actions }) {
             el(
               "div",
               { className: "mg-card-actions" },
+              activeJob?.threadId && actions.canOpenSessionThread?.()
+                ? el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "mg-btn mg-btn-sm",
+                      onClick: () => {
+                        void actions.openSessionThread(activeJob.threadId, activeJob.deepLink || "");
+                      },
+                    },
+                    svgIcon("externalLink", 12),
+                    t("smart.sessionOpenThread"),
+                  )
+                : null,
               activeJob?.deepLink
                 ? el(
                     "button",
@@ -1947,6 +1961,20 @@ export function renderModal({ state, t, actions }) {
                     { className: "mg-badge mg-badge-ok" },
                     t("smart.sessionDoneTag", { agent: res.harnessName || res.harnessId || "CodexHost" }),
                   ),
+                  res.threadId && actions.canOpenSessionThread?.()
+                    ? el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "mg-btn mg-btn-sm",
+                          onClick: () => {
+                            void actions.openSessionThread(res.threadId, res.deepLink || "");
+                          },
+                        },
+                        svgIcon("externalLink", 11),
+                        t("smart.sessionOpenThread"),
+                      )
+                    : null,
                   res.deepLink
                     ? el(
                         "button",

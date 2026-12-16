@@ -25,18 +25,38 @@ const INFO_CACHE_TTL_MS = 15_000;
 const MAX_SESSION_DURATION_MS = 10 * 60_000;
 const JOB_TTL_MS = 30 * 60_000;
 const MAX_STORED_JOBS = 20;
+// CodexHost 0.45+ enforces a hard limit of 16 concurrent backend `op: "harness"` IPC requests.
+// Keep describeHarness concurrency bounded well below that ceiling even with 23+ built-in harnesses.
+const HARNESS_DESCRIBE_CONCURRENCY = 6;
 
 const KNOWN_HARNESS_LABELS = {
   codex: "Codex",
   claude: "Claude Code",
   "claude-code": "Claude Code",
+  antigravity: "Antigravity CLI",
+  "cursor-cli": "Cursor CLI",
+  cursor: "Cursor",
   opencode: "OpenCode",
-  deepseek: "DeepSeek",
+  copilot: "GitHub Copilot CLI",
+  deepseek: "DeepSeek Harness",
+  "deepseek-harness": "DeepSeek Harness",
+  grok: "Grok",
   pi: "Pi",
-  omp: "OMP",
+  omp: "Oh My Pi",
+  codebuddy: "CodeBuddy",
+  "qwen-code": "Qwen Code",
+  "kiro-cli": "Kiro CLI",
+  "kimi-code": "Kimi Code",
+  workbuddy: "WorkBuddy",
+  "workbuddy-cn": "WorkBuddy CN",
+  qoder: "Qoder",
+  "qoder-cn": "Qoder CN",
   zcode: "ZCode",
+  devin: "Devin CLI",
   gemini: "Gemini CLI",
   hermes: "Hermes",
+  "minimax-code": "MiniMax Code",
+  doubao: "Doubao",
 };
 
 function formatHarnessFallbackLabel(id) {
@@ -392,22 +412,32 @@ export class SmartImportSessionManager {
 
   async #decorateHarnesses(ids) {
     const uniqueIds = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id || "").trim()).filter(Boolean))];
-    const items = await Promise.all(
-      uniqueIds.map(async (id) => {
+    if (!this.describeHarness) {
+      return uniqueIds.map((id) => ({ id, name: formatHarnessFallbackLabel(id) }));
+    }
+    const items = new Array(uniqueIds.length);
+    const workerCount = Math.min(HARNESS_DESCRIBE_CONCURRENCY, uniqueIds.length);
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < uniqueIds.length) {
+        const index = cursor;
+        cursor += 1;
+        const id = uniqueIds[index];
         let name = formatHarnessFallbackLabel(id);
-        if (this.describeHarness) {
-          try {
-            const meta = await this.describeHarness(id);
-            if (meta && typeof meta.name === "string" && meta.name.trim()) {
-              name = meta.name.trim();
-            }
-          } catch {
-            // Fall back to formatted id
+        try {
+          const meta = await this.describeHarness(id);
+          if (meta && typeof meta.name === "string" && meta.name.trim()) {
+            name = meta.name.trim();
           }
+        } catch {
+          // Fall back to formatted id
         }
-        return { id, name };
-      }),
-    );
+        items[index] = { id, name };
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
     return items;
   }
 

@@ -119,6 +119,78 @@ const manifest = JSON.parse(manifestEntry.bytes.toString("utf8"));
 if (manifest.manifestVersion !== 2) {
   throw new Error(`Expected manifestVersion 2, got ${manifest.manifestVersion}`);
 }
+
+// Validate against CodexHost 0.45+ hostExtensionManifestV2Schema & packageLimit rules
+const RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/iu;
+const ALLOWED_SUFFIX_RE = /\.(?:js|mjs|cjs|css|json|png|jpe?g|webp|gif|woff2|md|txt|svg|ts|tsx|ya?ml)$/iu;
+const ALLOWED_BASENAME_RE = /^(?:licen[cs]e|notice|\.gitignore|\.gitattributes)$/iu;
+const UNSAFE_STATIC_PATTERNS = [
+  { label: "eval()", re: /\beval\s*\(/ },
+  { label: "new Function()", re: /\bnew\s+Function\s*\(/ },
+];
+
+const canonicalSeen = new Set();
+for (const f of files) {
+  const canonical = f.name.normalize("NFC").toLowerCase();
+  if (canonical === ".host-extension-generation.json") {
+    throw new Error(`Forbidden internal index file in package: ${f.name}`);
+  }
+  if (canonicalSeen.has(canonical)) {
+    throw new Error(`Duplicate canonical path in package: ${f.name}`);
+  }
+  canonicalSeen.add(canonical);
+  const parts = f.name.split("/");
+  if (parts.length > 32) {
+    throw new Error(`Resource path exceeds 32 segments: ${f.name}`);
+  }
+  if (/[\x00-\x1f\x7f<>"|*]/u.test(f.name) || parts.some((p) => /[. ]$/u.test(p) || RESERVED_NAME_RE.test(p))) {
+    throw new Error(`Non-portable extension resource path: ${f.name}`);
+  }
+  if (!ALLOWED_SUFFIX_RE.test(f.name) && !ALLOWED_BASENAME_RE.test(path.posix.basename(f.name))) {
+    throw new Error(`Unsupported extension package file: ${f.name}`);
+  }
+  if (/\.(?:mjs|cjs|js)$/i.test(f.name)) {
+    const src = f.bytes.toString("utf8");
+    for (const pat of UNSAFE_STATIC_PATTERNS) {
+      if (pat.re.test(src)) {
+        throw new Error(`Static scan warning (${pat.label}) in ${f.name}`);
+      }
+    }
+  }
+}
+
+for (const [field, maxLen] of [
+  ["name", 128],
+  ["description", 4096],
+  ["details", 16384],
+]) {
+  const val = manifest[field];
+  if (!val) continue;
+  for (const lang of ["en", "zh-CN"]) {
+    if (typeof val[lang] === "string" && val[lang].length > maxLen) {
+      throw new Error(`manifest.${field}.${lang} exceeds ${maxLen} char limit`);
+    }
+  }
+}
+
+const frontendEntries = [manifest.page?.entry, manifest.widget?.entry, manifest.web?.entry]
+  .filter(Boolean)
+  .map((p) => p.normalize("NFC").toLowerCase());
+if (manifest.backend?.entry && frontendEntries.includes(manifest.backend.entry.normalize("NFC").toLowerCase())) {
+  throw new Error("A backend entry cannot also be a frontend entry");
+}
+for (const entryPath of [
+  manifest.page?.entry,
+  manifest.page?.style,
+  manifest.web?.entry,
+  manifest.web?.style,
+  manifest.backend?.entry,
+].filter(Boolean)) {
+  if (!files.some((f) => f.name === entryPath)) {
+    throw new Error(`Declared manifest entry missing from package: ${entryPath}`);
+  }
+}
+
 const iconEntry = files.find((f) => f.name === manifest.icon);
 if (!iconEntry || iconEntry.bytes.length > 128 * 1024) {
   throw new Error("Icon missing or exceeds 128 KiB limit");

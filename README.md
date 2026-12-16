@@ -38,15 +38,15 @@
   - **上游 MCP**：支持 `stdio`、`Streamable HTTP`、`SSE`，内置带行号代码编辑器与实时识别预览的 JSON 批量导入（附官方 MCP Registry / MCP.so 目录入口）、`stdio` 路径预检诊断、单条与批量并发探测拉取 `tools/list`、右侧滑出「探测结果与工具清单」抽屉，以及**单工具级独立归类、别名覆写与高危工具开关**。
   - **自定义 HTTP API**：支持路径参数 `{param}`、Query、JSON/模板 Body、Bearer / API-Key / Basic 鉴权，内置**粘贴 cURL 一键自动解析**与 **OpenAPI 3.x / Swagger JSON 批量导入**。
   - **自由分类与智能筛选**：任意新建、编辑（名称、Slug、描述、标签色、启停）、删除分类；工作台支持「全部 / 需要处理」计数筛选、类型/启停筛选与即时搜索。
-- **一键复制配置 & 22+ AI 客户端主从分栏同步（含自动备份与原生配置预览）**
+- **一键复制配置 & 23+ AI 客户端主从分栏同步（含自动备份与原生配置预览）**
   - 支持针对总入口或任意分类，一键复制 **Claude Code CLI**、**Codex `config.toml`**、**Cursor / Antigravity / 通用 HTTP JSON**、**Claude Desktop（`mcp-remote`）** 与 **群聊 / 群记忆快捷调用指引**。
-  - 内置 **22 个主流 AI 客户端目标**（Codex、Claude Code、Antigravity、Cursor、VS Code、Claude Desktop、Gemini CLI、OpenCode、GitHub Copilot CLI、Grok、Pi、Oh My Pi `omp`、CodeBuddy、Qwen Code、Kiro CLI、Kimi Code、WorkBuddy、Qoder、Qoder CN、ZCode、Devin CLI、Hermes）并支持自定义目标；采用左列表右详情主从分栏视图，支持行内路径编辑/恢复默认、带行号原生配置只读预览、TOML/YAML 注释保留型局部写入、VS Code JSONC 元数据保留，以及每次写入前自动备份与一键还原。
+  - 内置 **23 个主流 AI 客户端目标**（Codex、Claude Code、Antigravity、Cursor、VS Code、Claude Desktop、Gemini CLI、OpenCode、GitHub Copilot CLI、Grok、Pi、Oh My Pi `omp`、CodeBuddy、Qwen Code、Kiro CLI、Kimi Code、WorkBuddy、WorkBuddy CN、Qoder、Qoder CN、ZCode、Devin CLI、Hermes）并支持自定义目标；采用左列表右详情主从分栏视图，支持行内路径编辑/恢复默认、带行号原生配置只读预览、TOML/YAML 注释保留型局部写入、VS Code JSONC 元数据保留，以及每次写入前自动备份与一键还原。
 - **自定义数据存放位置 & 在线调试台**
   - 支持在「网关与存储」页面自由指定本地存放目录（支持 `~` 路径），一键迁移已有配置、OAuth 令牌与备份，或随时恢复默认目录。
   - 内置工具试跑调试台与网关调用审计日志，上游 API Key 与 OAuth 令牌全部封存在本地网关内，不向外部 AI 配置文件泄露真实密钥。
 - **小白友好「智能导入」+ 零配置 CodexHost 会话智能解析**
   - 粘贴任意接口文档链接（含 GitHub 仓库）、整段 Markdown / 命令行（`claude mcp add` / `codex mcp add` / `npx` / `uvx`）/ cURL / JSON，支持本地规则秒级提取候选 MCP 与 HTTP API，并自动标出 `<YOUR_API_KEY>` 等占位符生成傻瓜填空表；
-  - 遇到纯自然语言或复杂文档时，**无需填写任何 AI 网关、Base URL 或 API Key**，直接点击「调用会话智能解析」即可复用当前 CodexHost 已就绪的会话 Agent（支持下拉切换 Harness、查看实时进度、复制会话链接或随时取消），解析完成后自动回填候选列表与密钥填空表。
+  - 遇到纯自然语言或复杂文档时，**无需填写任何 AI 网关、Base URL 或 API Key**，直接点击「调用会话智能解析」即可复用当前 CodexHost 已就绪的会话 Agent（全面兼容 CodexHost 0.48+（兼容 0.45+） 全部 23 款内置 Harness，支持下拉切换、查看实时进度、Web 端一键打开解析会话、复制会话链接或随时取消），解析完成后自动回填候选列表与密钥填空表。
 - **远程 MCP 实时浏览器 OAuth 2.1 授权与自动续期**
   - 探测远程 MCP 遇到 HTTP 401 时自动识别并弹出浏览器登录授权（纯 Node 实现 RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256）；不支持动态注册的平台自动提供固定回环回调地址与手动 Client ID 表单；授权完成后自动拉取工具清单，并在后台及 401 时静默刷新续期，一次登录全端与群聊共享。
 

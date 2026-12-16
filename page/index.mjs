@@ -809,6 +809,25 @@ export async function mount(root, api) {
       }
     },
 
+    canOpenSessionThread: () => typeof api.navigate?.openThread === "function",
+
+    openSessionThread: async (threadId, deepLink = "") => {
+      const id = String(threadId ?? "").trim();
+      if (id && typeof api.navigate?.openThread === "function") {
+        try {
+          await api.navigate.openThread(id);
+          return true;
+        } catch {
+          // Fall back to copying deepLink below
+        }
+      }
+      if (deepLink) {
+        await copyToClipboard(deepLink);
+        toast(t("smart.sessionOpenFailed"));
+      }
+      return false;
+    },
+
     cancelSmartImportSession: async () => {
       const modal = state.modal;
       if (!modal || modal.type !== "smart-import") return;
