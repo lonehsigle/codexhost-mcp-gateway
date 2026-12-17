@@ -2,7 +2,7 @@
  * Multi-AI client config synchronizer, native config inspector, and local MCP scanner.
  *
  * Responsibilities:
- * 1. Maintains 23 built-in AI client targets (+ user custom targets) across JSON, JSONC, TOML, and YAML.
+ * 1. Maintains 25 built-in AI client targets (+ user custom targets & project-level configs) across JSON, JSONC, TOML, and YAML.
  * 2. Writes ONLY the single unified local gateway entry (root or chosen category) into local AI clients
  *    while preserving unrelated settings, comments (TOML / YAML), VS Code metadata, and existing MCPs,
  *    creating an automatic backup before every write.
@@ -32,6 +32,40 @@ export const ALLOWED_TARGET_FORMATS = [
   "json-zcode",
   "codex-toml",
   "hermes-yaml",
+  "dsh-cordis-yaml",
+];
+
+export const PROJECT_MCP_FORMATS = [
+  {
+    id: "claude-code",
+    name: "Claude Code",
+    relPath: ".mcp.json",
+    format: "json-mcp-servers",
+  },
+  {
+    id: "cursor",
+    name: "Cursor",
+    relPath: ".cursor/mcp.json",
+    format: "json-mcp-servers",
+  },
+  {
+    id: "vscode",
+    name: "VS Code",
+    relPath: ".vscode/mcp.json",
+    format: "json-servers",
+  },
+  {
+    id: "codex",
+    name: "Codex CLI",
+    relPath: ".codex/config.toml",
+    format: "codex-toml",
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    relPath: "opencode.json",
+    format: "json-opencode",
+  },
 ];
 
 function claudeDesktopDefaultPath(home, platform) {
@@ -80,6 +114,7 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
   const workbuddyDir = resolveEnvDir(env, "WORKBUDDY_CONFIG_DIR", path.join(home, ".workbuddy-ai"), home);
   const workbuddyCnDir = resolveEnvDir(env, "WORKBUDDYCN_CONFIG_DIR", path.join(home, ".workbuddy"), home);
   const hermesDir = resolveEnvDir(env, "HERMES_HOME", path.join(home, ".hermes"), home);
+  const dshDir = resolveEnvDir(env, "DSH_HOME", path.join(home, ".dsh"), home);
 
   return [
     {
@@ -328,6 +363,30 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       format: "hermes-yaml",
       defaultPath: path.join(hermesDir, "config.yaml"),
       detectFiles: [path.join(hermesDir, "config.yaml"), path.join(hermesDir, ".env")],
+      builtin: true,
+    },
+    {
+      id: "deepseek-desktop",
+      name: "DeepSeek Desktop (Cordis)",
+      shortName: "DeepSeek Desktop",
+      format: "dsh-cordis-yaml",
+      defaultPath: path.join(dshDir, "profiles", "desktop", "cordis.patch.yml"),
+      detectFiles: [
+        path.join(dshDir, "profiles", "desktop", "cordis.patch.yml"),
+        path.join(dshDir, "profiles", "desktop", "cordis.yml"),
+      ],
+      builtin: true,
+    },
+    {
+      id: "deepseek-web",
+      name: "DeepSeek Web (Cordis)",
+      shortName: "DeepSeek Web",
+      format: "dsh-cordis-yaml",
+      defaultPath: path.join(dshDir, "profiles", "web", "cordis.patch.yml"),
+      detectFiles: [
+        path.join(dshDir, "profiles", "web", "cordis.patch.yml"),
+        path.join(dshDir, "profiles", "web", "cordis.yml"),
+      ],
       builtin: true,
     },
   ];
@@ -871,7 +930,7 @@ function parseYamlInlineObject(val) {
   return obj;
 }
 
-function findHermesMcpSectionBounds(lines) {
+function findYamlSectionBounds(lines, sectionKey) {
   let start = -1;
   let end = -1;
   let lastNonEmpty = -1;
@@ -885,7 +944,7 @@ function findHermesMcpSectionBounds(lines) {
         end = lastNonEmpty + 1;
       }
       const kv = splitYamlKv(trimmed);
-      if (kv && kv.key === "mcp_servers") {
+      if (kv && kv.key === sectionKey) {
         start = i;
         lastNonEmpty = i;
       }
@@ -897,12 +956,9 @@ function findHermesMcpSectionBounds(lines) {
   return { start, end };
 }
 
-/**
- * Parse `mcp_servers:` entries from Hermes `~/.hermes/config.yaml`.
- */
-export function parseHermesYamlServers(rawText, { homeDir = "" } = {}) {
+function parseYamlSectionServers(rawText, sectionKey, { homeDir = "" } = {}) {
   const lines = String(rawText ?? "").replace(/^\uFEFF/, "").split(/\r?\n/);
-  const { start, end } = findHermesMcpSectionBounds(lines);
+  const { start, end } = findYamlSectionBounds(lines, sectionKey);
   if (start === -1) return {};
 
   const serversRaw = {};
@@ -984,31 +1040,41 @@ export function parseHermesYamlServers(rawText, { homeDir = "" } = {}) {
   return out;
 }
 
+/**
+ * Parse `mcp_servers:` entries from Hermes `~/.hermes/config.yaml`.
+ */
+export function parseHermesYamlServers(rawText, opts = {}) {
+  return parseYamlSectionServers(rawText, "mcp_servers", opts);
+}
+
+/**
+ * Parse `mcp-manager:` entries from DeepSeek Cordis `cordis.patch.yml`.
+ */
+export function parseDshCordisYamlServers(rawText, opts = {}) {
+  return parseYamlSectionServers(rawText, "mcp-manager", opts);
+}
+
 function formatYamlKey(key) {
   return /^[a-zA-Z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
 }
 
-/**
- * Surgically upsert or remove a single server block inside Hermes `config.yaml`'s `mcp_servers:` section,
- * leaving all other top-level keys, comments, and sibling MCP servers untouched.
- */
-export function patchHermesYaml(rawText, serverName, entryOrNull) {
+function patchYamlSection(rawText, sectionKey, serverName, entryOrNull, { includeTypeHttp = false } = {}) {
   const eol = String(rawText ?? "").includes("\r\n") ? "\r\n" : "\n";
   const src = String(rawText ?? "").replace(/^\uFEFF/, "");
   const lines = src ? src.replace(/\r\n/g, "\n").split("\n") : [];
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
 
-  const { start, end } = findHermesMcpSectionBounds(lines);
+  const { start, end } = findYamlSectionBounds(lines, sectionKey);
 
   const buildBlockLines = (indentSize) => {
     const p1 = " ".repeat(indentSize);
     const p2 = " ".repeat(indentSize + 2);
     const p3 = " ".repeat(indentSize + 4);
-    const block = [
-      `${p1}${formatYamlKey(serverName)}:`,
-      `${p2}url: ${JSON.stringify(entryOrNull.url)}`,
-      `${p2}enabled: true`,
-    ];
+    const block = [`${p1}${formatYamlKey(serverName)}:`];
+    if (includeTypeHttp) {
+      block.push(`${p2}type: http`);
+    }
+    block.push(`${p2}url: ${JSON.stringify(entryOrNull.url)}`, `${p2}enabled: true`);
     if (entryOrNull.authHeader) {
       block.push(`${p2}headers:`, `${p3}Authorization: ${JSON.stringify(entryOrNull.authHeader)}`);
     }
@@ -1022,7 +1088,7 @@ export function patchHermesYaml(rawText, serverName, entryOrNull) {
     const base = [...lines];
     while (base.length > 0 && base[base.length - 1].trim() === "") base.pop();
     if (base.length > 0) base.push("");
-    base.push("mcp_servers:", ...buildBlockLines(2));
+    base.push(`${sectionKey}:`, ...buildBlockLines(2));
     return `${base.join(eol)}${eol}`;
   }
 
@@ -1044,7 +1110,6 @@ export function patchHermesYaml(rawText, serverName, entryOrNull) {
     const trimmed = stripYamlComment(line).trim();
     const ind = yamlIndent(line);
     if (!trimmed && rawTrimmed.startsWith("#") && ind <= itemIndent) {
-      // Preserve sibling/top-level comments inside `mcp_servers:` when removing a server block
       skipping = false;
     } else if (trimmed && ind <= itemIndent) {
       const kv = splitYamlKv(trimmed);
@@ -1057,16 +1122,30 @@ export function patchHermesYaml(rawText, serverName, entryOrNull) {
     if (!skipping) keptBody.push(line);
   }
 
-  // Trim trailing blank lines inside section body
   while (keptBody.length > 0 && keptBody[keptBody.length - 1].trim() === "") keptBody.pop();
 
   if (entryOrNull !== null) {
     keptBody.push(...buildBlockLines(itemIndent));
   }
 
-  const headerLine = keptBody.length === 0 ? "mcp_servers: {}" : "mcp_servers:";
+  const headerLine = keptBody.length === 0 ? `${sectionKey}: {}` : `${sectionKey}:`;
   const nextLines = [...lines.slice(0, start), headerLine, ...keptBody, ...lines.slice(end)];
   return `${nextLines.join(eol)}${eol}`;
+}
+
+/**
+ * Surgically upsert or remove a single server block inside Hermes `config.yaml`'s `mcp_servers:` section,
+ * leaving all other top-level keys, comments, and sibling MCP servers untouched.
+ */
+export function patchHermesYaml(rawText, serverName, entryOrNull) {
+  return patchYamlSection(rawText, "mcp_servers", serverName, entryOrNull);
+}
+
+/**
+ * Surgically upsert or remove a single server block inside DeepSeek Cordis `cordis.patch.yml`'s `mcp-manager:` section.
+ */
+export function patchDshCordisYaml(rawText, serverName, entryOrNull) {
+  return patchYamlSection(rawText, "mcp-manager", serverName, entryOrNull, { includeTypeHttp: true });
 }
 
 // ---------- JSON / JSONC Multi-Format Entry Builders & Readers ----------
@@ -1159,6 +1238,9 @@ export function parseNativeServersFromText(rawText, format, { homeDir = "" } = {
   }
   if (format === "hermes-yaml") {
     return parseHermesYamlServers(src, { homeDir });
+  }
+  if (format === "dsh-cordis-yaml") {
+    return parseDshCordisYamlServers(src, { homeDir });
   }
   const parsed = JSON.parse(stripJsonc(src));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -1529,6 +1611,12 @@ export async function syncGatewayToTarget({
       safeName,
       remove ? null : { url: endpointUrl, authHeader: authHeader || null },
     );
+  } else if (target.format === "dsh-cordis-yaml") {
+    nextText = patchDshCordisYaml(
+      raw,
+      safeName,
+      remove ? null : { url: endpointUrl, authHeader: authHeader || null },
+    );
   } else if (target.format === "json-zcode") {
     let parsed = {};
     if (raw.trim()) {
@@ -1583,4 +1671,72 @@ export async function syncGatewayToTarget({
   const writeMode = !remove && authHeader ? 0o600 : existingMode !== undefined ? existingMode : 0o600;
   await atomicWriteText(target.path, nextText, writeMode);
   return { targetId: target.id, targetPath: target.path, serverName: safeName, removed: remove };
+}
+
+/**
+ * Write or remove the unified MCP gateway entry across one or more project-level config files
+ * inside a repository directory (e.g. `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`,
+ * `.codex/config.toml`, `opencode.json`), creating automatic backups before modifying existing files.
+ */
+export async function syncGatewayToProjectDir({
+  projectDir,
+  formats = [],
+  endpointUrl,
+  authHeader,
+  serverName = "mcp-gateway",
+  remove = false,
+  store,
+  home = os.homedir(),
+}) {
+  const resolvedDir = expandUserPath(projectDir, home);
+  if (!resolvedDir) {
+    throw new Error("Project directory path is required");
+  }
+  let dirStat;
+  try {
+    dirStat = await stat(resolvedDir);
+  } catch {
+    throw new Error(`Project directory does not exist: ${resolvedDir}`);
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(`Project path is not a directory: ${resolvedDir}`);
+  }
+
+  const wantedIds = new Set(
+    (Array.isArray(formats) && formats.length > 0 ? formats : ["claude-code"]).map((f) => String(f).trim()),
+  );
+  const selectedDefs = PROJECT_MCP_FORMATS.filter((item) => wantedIds.has(item.id));
+  if (selectedDefs.length === 0) {
+    throw new Error("Please select at least one project MCP config format");
+  }
+
+  const results = [];
+  for (const def of selectedDefs) {
+    const targetPath = path.join(resolvedDir, ...def.relPath.split("/"));
+    const res = await syncGatewayToTarget({
+      target: {
+        id: `project:${def.id}`,
+        name: `Project · ${def.name} (${def.relPath})`,
+        path: targetPath,
+        format: def.format,
+        serverName,
+      },
+      endpointUrl,
+      authHeader,
+      serverName,
+      remove,
+      store,
+    });
+    results.push({
+      formatId: def.id,
+      name: def.name,
+      relPath: def.relPath,
+      ...res,
+    });
+  }
+  return {
+    projectDir: resolvedDir,
+    count: results.length,
+    results,
+  };
 }

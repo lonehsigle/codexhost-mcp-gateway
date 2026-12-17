@@ -2,16 +2,24 @@
  * Local unified Streamable HTTP MCP Server (zero external dependencies).
  *
  * Exposes:
- * - `GET  /health`            — non-secret status probe
+ * - `GET  /health`            — non-secret status & observability probe
  * - `POST /mcp`               — root unified MCP endpoint (progressive meta-tools OR direct flatten)
  * - `POST /mcp/c/<slug>`      — per-category direct MCP endpoint (exposes native tools of that category)
+ * - `POST /mcp/u/<id-or-slug>`— per-upstream direct MCP endpoint (exposes native tools of a single upstream MCP)
  * - `GET/DELETE/OPTIONS /mcp*` — Streamable HTTP handshake & CORS preflight compliance
  */
 
 import crypto from "node:crypto";
 import http from "node:http";
 import net from "node:net";
-import { buildCatalogSnapshot, buildGatewayBaseUrl, formatHostForUrl } from "../shared/models.mjs";
+import {
+  buildCatalogSnapshot,
+  buildGatewayBaseUrl,
+  compressToolResult,
+  formatHostForUrl,
+  isToolAllowedInReadOnlyMode,
+  slugify,
+} from "../shared/models.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
 
 const PROTOCOL_VERSION = "2025-03-26";
@@ -27,6 +35,11 @@ const PROGRESSIVE_META_TOOLS = [
       type: "object",
       properties: {},
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
   {
@@ -58,6 +71,11 @@ const PROGRESSIVE_META_TOOLS = [
       },
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: "hub_describe_tool",
@@ -73,6 +91,11 @@ const PROGRESSIVE_META_TOOLS = [
       },
       required: ["toolId"],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
   {
@@ -93,6 +116,10 @@ const PROGRESSIVE_META_TOOLS = [
       },
       required: ["toolId"],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      openWorldHint: true,
     },
   },
 ];
@@ -169,7 +196,7 @@ function buildCorsHeaders(req) {
   return {
     "Access-Control-Allow-Origin": allowed,
     Vary: "Origin",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-MCP-Read-Only",
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   };
 }
@@ -235,11 +262,21 @@ function extractListenErrorCode(err, message) {
 }
 
 export class LocalMcpGatewayServer {
-  constructor({ getState, executeCatalogTool, listScopedPrompts = null, getScopedPrompt = null, onCallLogged }) {
+  constructor({
+    getState,
+    executeCatalogTool,
+    listScopedPrompts = null,
+    getScopedPrompt = null,
+    getRuntimeStats = null,
+    getObservabilityStats = null,
+    onCallLogged,
+  }) {
     this.getState = getState;
     this.executeCatalogTool = executeCatalogTool;
     this.listScopedPrompts = listScopedPrompts;
     this.getScopedPrompt = getScopedPrompt;
+    this.getRuntimeStats = getRuntimeStats;
+    this.getObservabilityStats = getObservabilityStats;
     this.onCallLogged = onCallLogged;
     this.server = null;
     this.sockets = new Set();
@@ -259,8 +296,9 @@ export class LocalMcpGatewayServer {
     return { ...this.status };
   }
 
-  getEndpointUrl(categorySlug = null) {
+  getEndpointUrl(categorySlug = null, upstreamKey = null) {
     const base = buildGatewayBaseUrl(this.status.host, this.status.port);
+    if (upstreamKey) return `${base}/u/${encodeURIComponent(upstreamKey)}`;
     if (categorySlug) return `${base}/c/${encodeURIComponent(categorySlug)}`;
     return base;
   }
@@ -412,26 +450,37 @@ export class LocalMcpGatewayServer {
     }
 
     if (pathname === "/health" && req.method === "GET") {
-      const catalog = buildCatalogSnapshot(this.getState());
+      const state = this.getState();
+      const catalog = buildCatalogSnapshot(state);
+      const runtimeStats = typeof this.getRuntimeStats === "function" ? this.getRuntimeStats() || {} : {};
+      const obs = typeof this.getObservabilityStats === "function" ? this.getObservabilityStats() || {} : {};
       this.#sendJson(req, res, 200, {
         ok: true,
         name: SERVER_INFO.name,
         version: SERVER_INFO.version,
-        rootMode: this.getState().gateway.rootMode,
+        rootMode: state.gateway.rootMode,
+        readOnlyMode: Boolean(state.gateway.readOnlyMode),
+        maxToolOutputChars: state.gateway.maxToolOutputChars || 0,
+        stdioIdleTimeoutSec: state.gateway.stdioIdleTimeoutSec ?? 600,
+        activeStdioConnections: runtimeStats.activeStdioConnections || 0,
+        totalCalls: obs.totalCalls || 0,
+        errorCalls: obs.errorCalls || 0,
+        savedChars: obs.savedChars || 0,
         enabledTools: catalog.enabledTools.length,
         totalTools: catalog.tools.length,
         enabledFeeds: catalog.activeFeedCount || 0,
         enabledSkills: catalog.activeSkillCount || 0,
-        totalSkills: Array.isArray(this.getState().skills) ? this.getState().skills.length : 0,
+        totalSkills: Array.isArray(state.skills) ? state.skills.length : 0,
         categories: catalog.categoryStats.length,
       });
       return;
     }
 
-    let categorySlug = null;
+    let scope = { kind: "root", key: null };
     if (pathname === "/mcp") {
-      categorySlug = null;
+      scope = { kind: "root", key: null };
     } else if (pathname.startsWith("/mcp/c/")) {
+      let categorySlug = "";
       try {
         categorySlug = decodeURIComponent(pathname.slice("/mcp/c/".length)).trim();
       } catch {
@@ -442,8 +491,22 @@ export class LocalMcpGatewayServer {
         this.#sendJson(req, res, 404, jsonRpcError(null, -32004, "Category slug is required"));
         return;
       }
+      scope = { kind: "category", key: categorySlug };
+    } else if (pathname.startsWith("/mcp/u/")) {
+      let upstreamKey = "";
+      try {
+        upstreamKey = decodeURIComponent(pathname.slice("/mcp/u/".length)).trim();
+      } catch {
+        this.#sendJson(req, res, 400, jsonRpcError(null, -32600, "Malformed upstream identifier encoding"));
+        return;
+      }
+      if (!upstreamKey) {
+        this.#sendJson(req, res, 404, jsonRpcError(null, -32004, "Upstream identifier is required"));
+        return;
+      }
+      scope = { kind: "upstream", key: upstreamKey };
     } else {
-      this.#sendJson(req, res, 404, { error: "Not Found. Use /mcp or /mcp/c/<category-slug>" });
+      this.#sendJson(req, res, 404, { error: "Not Found. Use /mcp, /mcp/c/<category-slug>, or /mcp/u/<upstream-slug>" });
       return;
     }
 
@@ -491,6 +554,9 @@ export class LocalMcpGatewayServer {
     }
 
     const sessionId = String(req.headers["mcp-session-id"] || "").trim() || `mgw-sess-${crypto.randomBytes(6).toString("hex")}`;
+    const reqOpts = {
+      readOnly: /^(?:1|true|yes)$/i.test(String(req.headers["x-mcp-read-only"] || "").trim()),
+    };
 
     if (Array.isArray(parsed)) {
       if (parsed.length === 0) {
@@ -499,7 +565,7 @@ export class LocalMcpGatewayServer {
       }
       const responses = [];
       for (const msg of parsed) {
-        const resp = await this.#handleRpcMessage(msg, categorySlug);
+        const resp = await this.#handleRpcMessage(msg, scope, reqOpts);
         if (resp !== null) responses.push(resp);
       }
       if (responses.length === 0) {
@@ -514,7 +580,7 @@ export class LocalMcpGatewayServer {
       return;
     }
 
-    const response = await this.#handleRpcMessage(parsed, categorySlug);
+    const response = await this.#handleRpcMessage(parsed, scope, reqOpts);
     if (response === null) {
       res.writeHead(202, {
         ...buildCorsHeaders(req),
@@ -526,7 +592,7 @@ export class LocalMcpGatewayServer {
     this.#sendJson(req, res, 200, response, { "mcp-session-id": sessionId });
   }
 
-  async #handleRpcMessage(msg, categorySlug) {
+  async #handleRpcMessage(msg, scope, reqOpts = {}) {
     if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof msg.method !== "string") {
       const reqId = msg && typeof msg === "object" && Object.hasOwn(msg, "id") && msg.id !== undefined ? msg.id : null;
       return jsonRpcError(reqId, -32600, "Invalid Request");
@@ -536,6 +602,8 @@ export class LocalMcpGatewayServer {
     const id = msg.id;
     const method = msg.method;
     const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+    const categorySlug = scope?.kind === "category" ? scope.key : null;
+    const upstreamKey = scope?.kind === "upstream" ? scope.key : null;
 
     if (method === "notifications/initialized" || method.startsWith("notifications/")) {
       return isNotification ? null : jsonRpcResult(id, {});
@@ -548,20 +616,34 @@ export class LocalMcpGatewayServer {
     if (method === "initialize") {
       if (isNotification) return null;
       const state = this.getState();
-      const isUncategorized = categorySlug === "uncategorized";
-      const cat =
-        categorySlug && !isUncategorized
+      let instructions = "";
+      let scopedServerName = state.gateway.serverName;
+      if (upstreamKey) {
+        const targetUp = this.#resolveTargetUpstream(state, upstreamKey);
+        scopedServerName = `${state.gateway.serverName}-${slugify(targetUp?.name || upstreamKey, "upstream")}`;
+        instructions = targetUp
+          ? `Single-upstream direct MCP endpoint for "${targetUp.name}". Call its native tools directly.`
+          : `Unknown or disabled upstream "${upstreamKey}".`;
+      } else if (categorySlug) {
+        const isUncategorized = categorySlug === "uncategorized";
+        const cat = !isUncategorized
           ? state.categories.find((c) => c.slug === categorySlug && c.enabled !== false)
           : null;
-      const instructions = categorySlug
-        ? isUncategorized
+        scopedServerName = `${state.gateway.serverName}-${categorySlug}`;
+        instructions = isUncategorized
           ? 'Category direct MCP endpoint for uncategorized tools ("uncategorized"). Call tools directly.'
           : cat
             ? `Category direct MCP endpoint for "${cat.name}" (${cat.slug}). Call tools directly.`
-            : `Unknown or disabled category "${categorySlug}".`
-        : state.gateway.rootMode === "progressive"
-          ? "Local MCP Unified Gateway in progressive discovery mode. Use hub_list_categories or hub_search_tools to find tools, hub_describe_tool to inspect parameters, and hub_call_tool to execute."
-          : "Local MCP Unified Gateway in direct mode. Call aggregated tools directly.";
+            : `Unknown or disabled category "${categorySlug}".`;
+      } else {
+        instructions =
+          state.gateway.rootMode === "progressive"
+            ? "Local MCP Unified Gateway in progressive discovery mode. Use hub_list_categories or hub_search_tools to find tools, hub_describe_tool to inspect parameters, and hub_call_tool to execute."
+            : "Local MCP Unified Gateway in direct mode. Call aggregated tools directly.";
+      }
+      if (state.gateway.readOnlyMode || reqOpts.readOnly) {
+        instructions += " [Read-only safety mode active: mutating and destructive tools are blocked.]";
+      }
       return jsonRpcResult(id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: {
@@ -570,7 +652,7 @@ export class LocalMcpGatewayServer {
         },
         serverInfo: {
           ...SERVER_INFO,
-          name: categorySlug ? `${state.gateway.serverName}-${categorySlug}` : state.gateway.serverName,
+          name: scopedServerName,
         },
         instructions,
       });
@@ -578,7 +660,7 @@ export class LocalMcpGatewayServer {
 
     if (method === "tools/list") {
       if (isNotification) return null;
-      return jsonRpcResult(id, { tools: this.#listExposedTools(categorySlug) });
+      return jsonRpcResult(id, { tools: this.#listExposedTools(scope) });
     }
 
     if (method === "tools/call") {
@@ -590,16 +672,20 @@ export class LocalMcpGatewayServer {
       if (!name) {
         return isNotification ? null : jsonRpcError(id, -32602, "Missing tool name");
       }
-      const result = await this.#invokeExposedTool(name, toolArgs, categorySlug);
+      const result = await this.#invokeExposedTool(name, toolArgs, scope, reqOpts);
       return isNotification ? null : jsonRpcResult(id, result);
     }
 
     if (method === "prompts/list") {
+      if (upstreamKey) return jsonRpcResult(id, { prompts: [] });
       const prompts = await this.#listExposedPrompts(categorySlug);
       return jsonRpcResult(id, { prompts });
     }
 
     if (method === "prompts/get") {
+      if (upstreamKey) {
+        return jsonRpcError(id, -32602, `Prompts are not exposed on single-upstream endpoint /mcp/u/${upstreamKey}`);
+      }
       const name = String(params.name ?? "").trim();
       const promptArgs =
         params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
@@ -626,6 +712,20 @@ export class LocalMcpGatewayServer {
       return { id: null, slug: "uncategorized", enabled: true };
     }
     return state.categories.find((c) => c.slug === categorySlug && c.enabled !== false) || null;
+  }
+
+  #resolveTargetUpstream(state, upstreamKey) {
+    const key = String(upstreamKey ?? "").trim();
+    if (!key) return null;
+    const lower = key.toLowerCase();
+    const upstreams = Array.isArray(state.upstreams) ? state.upstreams : [];
+    return (
+      upstreams.find(
+        (u) =>
+          u.enabled !== false &&
+          (u.id === key || slugify(u.name, u.id) === lower || String(u.name || "").trim().toLowerCase() === lower),
+      ) || null
+    );
   }
 
   async #listExposedPrompts(categorySlug) {
@@ -712,10 +812,25 @@ export class LocalMcpGatewayServer {
     };
   }
 
-  #listExposedTools(categorySlug) {
+  #listExposedTools(scope) {
     const state = this.getState();
-    if (!categorySlug && state.gateway.rootMode === "progressive") return PROGRESSIVE_META_TOOLS;
+    const categorySlug = scope?.kind === "category" ? scope.key : null;
+    const upstreamKey = scope?.kind === "upstream" ? scope.key : null;
+    if (!categorySlug && !upstreamKey && state.gateway.rootMode === "progressive") return PROGRESSIVE_META_TOOLS;
     const catalog = buildCatalogSnapshot(state);
+
+    if (upstreamKey) {
+      const targetUpstream = this.#resolveTargetUpstream(state, upstreamKey);
+      if (!targetUpstream) return [];
+      return catalog.enabledTools
+        .filter((t) => t.sourceType === "mcp" && t.sourceId === targetUpstream.id)
+        .map((t) => ({
+          name: t.exposedName,
+          description: `[MCP:${t.sourceName}] ${t.description}`,
+          inputSchema: t.inputSchema,
+          ...(t.annotations ? { annotations: t.annotations } : {}),
+        }));
+    }
 
     if (categorySlug) {
       const targetCat = this.#resolveTargetCategory(state, categorySlug);
@@ -728,6 +843,7 @@ export class LocalMcpGatewayServer {
             name: t.exposedName,
             description: `[RSS:${targetCat.slug}] ${t.description} (${scopedHint})`,
             inputSchema: t.inputSchema,
+            ...(t.annotations ? { annotations: t.annotations } : {}),
           };
         }
         if (t.sourceType === "skills") {
@@ -736,12 +852,14 @@ export class LocalMcpGatewayServer {
             name: t.exposedName,
             description: `[SKILLS:${targetCat.slug}] ${t.description} (${scopedHint})`,
             inputSchema: t.inputSchema,
+            ...(t.annotations ? { annotations: t.annotations } : {}),
           };
         }
         return {
           name: t.exposedName,
           description: `[${t.sourceType.toUpperCase()}:${t.sourceName}] ${t.description}`,
           inputSchema: t.inputSchema,
+          ...(t.annotations ? { annotations: t.annotations } : {}),
         };
       });
     }
@@ -750,16 +868,19 @@ export class LocalMcpGatewayServer {
       name: t.exposedName,
       description: `[${t.categorySlug}/${t.sourceName}] ${t.description}`,
       inputSchema: t.inputSchema,
+      ...(t.annotations ? { annotations: t.annotations } : {}),
     }));
   }
 
-  async #invokeExposedTool(name, args, categorySlug) {
+  async #invokeExposedTool(name, args, scope, reqOpts = {}) {
     const state = this.getState();
     const catalog = buildCatalogSnapshot(state);
-    const scopeLabel = categorySlug ? `/mcp/c/${categorySlug}` : "/mcp";
+    const categorySlug = scope?.kind === "category" ? scope.key : null;
+    const upstreamKey = scope?.kind === "upstream" ? scope.key : null;
+    const scopeLabel = upstreamKey ? `/mcp/u/${upstreamKey}` : categorySlug ? `/mcp/c/${categorySlug}` : "/mcp";
 
     // Progressive meta-tools at root endpoint
-    if (!categorySlug && state.gateway.rootMode === "progressive") {
+    if (!categorySlug && !upstreamKey && state.gateway.rootMode === "progressive") {
       if (name === "hub_list_categories") {
         const uncategorizedDirect = catalog.enabledTools.filter(
           (t) => t.sourceType !== "rss" && t.sourceType !== "skills" && t.categoryId === null,
@@ -836,6 +957,7 @@ export class LocalMcpGatewayServer {
             category: t.categorySlug,
             ...(t.sourceType === "rss" ? { rssCategories: t.rssCategorySlugs || [] } : {}),
             ...(t.sourceType === "skills" ? { skillCategories: t.skillsCategorySlugs || [] } : {}),
+            ...(t.annotations ? { annotations: t.annotations } : {}),
             description: t.description,
           }));
         const end = offset + tools.length;
@@ -856,6 +978,8 @@ export class LocalMcpGatewayServer {
           category: tool.categorySlug,
           ...(tool.sourceType === "rss" ? { rssCategories: tool.rssCategorySlugs || [] } : {}),
           ...(tool.sourceType === "skills" ? { skillCategories: tool.skillsCategorySlugs || [] } : {}),
+          ...(tool.annotations ? { annotations: tool.annotations } : {}),
+          readOnlyAllowed: isToolAllowedInReadOnlyMode(tool),
           description: tool.description,
           inputSchema: tool.inputSchema,
         });
@@ -871,21 +995,27 @@ export class LocalMcpGatewayServer {
         if (!tool) {
           return textToolResult({ error: `Tool not found or disabled: ${key}` }, true);
         }
-        return await this.#runAndLog(tool, toolArgs, scopeLabel, {});
+        return await this.#runAndLog(tool, toolArgs, scopeLabel, {}, reqOpts);
       }
 
       // Also allow calling an exposedName directly if a client already cached it
       const directFallback = catalog.enabledTools.find((t) => t.exposedName === name || t.toolId === name);
       if (directFallback) {
-        return await this.#runAndLog(directFallback, args, scopeLabel, {});
+        return await this.#runAndLog(directFallback, args, scopeLabel, {}, reqOpts);
       }
       return textToolResult({ error: `Unknown tool: ${name}` }, true);
     }
 
-    // Category direct endpoint OR root direct mode
+    // Single-upstream direct endpoint, Category direct endpoint, OR root direct mode
     let pool = catalog.enabledTools;
     let execContext = {};
-    if (categorySlug) {
+    if (upstreamKey) {
+      const targetUpstream = this.#resolveTargetUpstream(state, upstreamKey);
+      if (!targetUpstream) {
+        return textToolResult({ error: `Unknown or disabled upstream: ${upstreamKey}` }, true);
+      }
+      pool = catalog.enabledTools.filter((t) => t.sourceType === "mcp" && t.sourceId === targetUpstream.id);
+    } else if (categorySlug) {
       const targetCat =
         categorySlug === "uncategorized"
           ? { id: null, slug: "uncategorized", enabled: true }
@@ -905,13 +1035,35 @@ export class LocalMcpGatewayServer {
     if (!tool) {
       return textToolResult({ error: `Tool not found or disabled in ${scopeLabel}: ${name}` }, true);
     }
-    return await this.#runAndLog(tool, args, scopeLabel, execContext);
+    return await this.#runAndLog(tool, args, scopeLabel, execContext, reqOpts);
   }
 
-  async #runAndLog(tool, toolArgs, scopeLabel, execContext = {}) {
+  async #runAndLog(tool, toolArgs, scopeLabel, execContext = {}, reqOpts = {}) {
+    const state = this.getState();
+    const readOnlyActive = Boolean(state.gateway?.readOnlyMode) || Boolean(reqOpts.readOnly);
+    if (readOnlyActive && !isToolAllowedInReadOnlyMode(tool)) {
+      const errMsg = `Blocked by gateway read-only safety mode: "${tool.exposedName}" is not marked readOnlyHint=true.`;
+      await this.onCallLogged?.({
+        scope: scopeLabel,
+        toolId: tool.toolId,
+        toolName: tool.exposedName,
+        sourceType: tool.sourceType,
+        sourceName: tool.sourceName,
+        categorySlug: execContext.pinnedCategorySlug || tool.categorySlug,
+        argsPreview: safeArgsPreview(toolArgs),
+        ok: false,
+        durationMs: 0,
+        savedChars: 0,
+        error: errMsg,
+      });
+      return textToolResult({ error: errMsg, readOnlyBlocked: true, toolId: tool.toolId }, true);
+    }
+
     const startedAt = Date.now();
     try {
-      const result = await this.executeCatalogTool(tool, toolArgs, execContext);
+      const rawResult = await this.executeCatalogTool(tool, toolArgs, execContext);
+      const maxChars = state.gateway?.maxToolOutputChars || 0;
+      const { result, savedChars } = compressToolResult(rawResult, maxChars);
       const durationMs = Date.now() - startedAt;
       await this.onCallLogged?.({
         scope: scopeLabel,
@@ -923,6 +1075,7 @@ export class LocalMcpGatewayServer {
         argsPreview: safeArgsPreview(toolArgs),
         ok: !result?.isError,
         durationMs,
+        savedChars,
         error: result?.isError ? String(result?.content?.[0]?.text || "").slice(0, 200) : null,
       });
       return result;
@@ -939,6 +1092,7 @@ export class LocalMcpGatewayServer {
         argsPreview: safeArgsPreview(toolArgs),
         ok: false,
         durationMs,
+        savedChars: 0,
         error: errMsg.slice(0, 300),
       });
       return textToolResult({ error: errMsg }, true);

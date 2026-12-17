@@ -5,12 +5,12 @@
  * per-client native MCP preview with one-click gateway consolidation, and automatic backups.
  */
 
-import { buildClientSnippets, buildGatewayBaseUrl } from "../../shared/models.mjs";
+import { buildClientSnippets, buildGatewayBaseUrl, slugify } from "../../shared/models.mjs";
 import { copyToClipboard, el, formatShortTime, pathText, svgIcon } from "../dom.mjs";
 
 function formatBadgeLabel(format) {
   if (format === "codex-toml") return "TOML";
-  if (format === "hermes-yaml") return "YAML";
+  if (format === "hermes-yaml" || format === "dsh-cordis-yaml") return "YAML";
   if (format === "json-servers") return "JSONC";
   return "JSON";
 }
@@ -19,14 +19,24 @@ export function renderTargetsTab({ state, t, actions }) {
   const overview = state.overview;
   const gw = overview.gateway || {};
   const categories = overview.categories || [];
+  const upstreams = overview.upstreams || [];
   const targets = overview.targets || [];
   const backups = overview.backups || [];
+  const projectFormats = Array.isArray(overview.projectFormats) ? overview.projectFormats : [];
 
-  const activeCategory = state.copyScopeSlug
-    ? categories.find((c) => c.slug === state.copyScopeSlug) ?? null
+  const rawCopyScope = String(state.copyScopeSlug || "");
+  const activeUpstream = rawCopyScope.startsWith("u:")
+    ? upstreams.find((u) => u.id === rawCopyScope.slice(2)) ?? null
+    : null;
+  const activeCategory = !activeUpstream && rawCopyScope
+    ? categories.find((c) => c.slug === rawCopyScope) ?? null
     : null;
   const baseUrl = gw.status?.endpointUrl || buildGatewayBaseUrl(gw.host, gw.port);
-  const endpointUrl = activeCategory ? `${baseUrl}/c/${encodeURIComponent(activeCategory.slug)}` : baseUrl;
+  const endpointUrl = activeUpstream
+    ? `${baseUrl}/u/${encodeURIComponent(slugify(activeUpstream.name, activeUpstream.id))}`
+    : activeCategory
+      ? `${baseUrl}/c/${encodeURIComponent(activeCategory.slug)}`
+      : baseUrl;
 
   const snippets = buildClientSnippets({
     endpointUrl,
@@ -34,6 +44,7 @@ export function renderTargetsTab({ state, t, actions }) {
     authEnabled: gw.authEnabled,
     serverName: gw.serverName,
     category: activeCategory,
+    upstream: activeUpstream,
     rootMode: gw.rootMode,
     categories,
     enabledToolCount: overview.enabledToolCount || 0,
@@ -67,6 +78,14 @@ export function renderTargetsTab({ state, t, actions }) {
         t("targets.scopeCategory", { name: cat.name, slug: cat.slug }),
       ),
     ),
+    ...upstreams.map((up) => {
+      const uVal = `u:${up.id}`;
+      return el(
+        "option",
+        { value: uVal, selected: state.copyScopeSlug === uVal },
+        t("targets.scopeUpstream", { name: up.name, slug: slugify(up.name, up.id) }),
+      );
+    }),
   );
 
   const quickCopyPanel = el(
@@ -541,6 +560,133 @@ export function renderTargetsTab({ state, t, actions }) {
     el("div", { className: "mg-targets-split" }, clientListPanel, detailPanel),
   );
 
+  // ---------- Section 2.5: Project-Level MCP Config One-Click Sync ----------
+  const selectedProjFormats = new Set(Array.isArray(state.projectSyncFormats) ? state.projectSyncFormats : []);
+  const projectScopeSelect = el(
+    "select",
+    {
+      className: "mg-select mg-select-full",
+      value: state.projectSyncScope || "",
+      onChange: (e) => {
+        state.projectSyncScope = e.target.value || "";
+        actions.rerender();
+      },
+    },
+    el("option", { value: "", selected: !state.projectSyncScope }, t("targets.scopeAll")),
+    ...categories.map((cat) =>
+      el(
+        "option",
+        { value: cat.slug, selected: state.projectSyncScope === cat.slug },
+        t("targets.scopeCategory", { name: cat.name, slug: cat.slug }),
+      ),
+    ),
+    ...upstreams.map((up) => {
+      const uVal = `u:${up.id}`;
+      return el(
+        "option",
+        { value: uVal, selected: state.projectSyncScope === uVal },
+        t("targets.scopeUpstream", { name: up.name, slug: slugify(up.name, up.id) }),
+      );
+    }),
+  );
+
+  const projectSyncPanel = el(
+    "section",
+    { className: "mg-panel mg-stack" },
+    el(
+      "div",
+      {},
+      el("h3", { className: "mg-panel-title" }, t("targets.projectSyncTitle")),
+      el("div", { className: "mg-hint", style: { marginTop: "3px" } }, t("targets.projectSyncDesc")),
+    ),
+    el(
+      "div",
+      { className: "mg-field" },
+      el("label", {}, t("targets.projectDirLabel")),
+      el("input", {
+        className: "mg-input mg-mono",
+        value: state.projectSyncDir || "",
+        placeholder: t("targets.projectDirPlaceholder"),
+        dataset: { preserveFocus: "project-sync-dir" },
+        onInput: (e) => {
+          state.projectSyncDir = e.target.value;
+        },
+      }),
+    ),
+    el(
+      "div",
+      { className: "mg-grid-2" },
+      el("div", { className: "mg-field" }, el("label", {}, t("field.targetScope")), projectScopeSelect),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("field.targetServerName")),
+        el("input", {
+          className: "mg-input mg-mono",
+          value: state.projectSyncServerName || "",
+          placeholder: gw.serverName || "mcp-gateway",
+          dataset: { preserveFocus: "project-sync-srv" },
+          onInput: (e) => {
+            state.projectSyncServerName = e.target.value;
+          },
+        }),
+      ),
+    ),
+    el(
+      "div",
+      { className: "mg-field" },
+      el("label", {}, t("targets.projectFormatsLabel")),
+      el(
+        "div",
+        { className: "mg-project-formats" },
+        projectFormats.map((fmt) => {
+          const checked = selectedProjFormats.has(fmt.id);
+          return el(
+            "label",
+            { className: `mg-project-format-chip ${checked ? "is-checked" : ""}` },
+            el("input", {
+              type: "checkbox",
+              checked,
+              onChange: (e) => {
+                if (e.target.checked) selectedProjFormats.add(fmt.id);
+                else selectedProjFormats.delete(fmt.id);
+                state.projectSyncFormats = [...selectedProjFormats];
+                actions.rerender();
+              },
+            }),
+            el("span", {}, fmt.label),
+            el("span", { className: "mg-badge mg-mono" }, fmt.relPath),
+          );
+        }),
+      ),
+    ),
+    el(
+      "div",
+      { className: "mg-card-actions" },
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mg-btn mg-btn-primary",
+          disabled: Boolean(state.projectSyncBusy),
+          onClick: () => actions.syncProjectDir({ remove: false }),
+        },
+        svgIcon("folder", 13),
+        t("targets.projectSyncBtn"),
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mg-btn mg-btn-danger",
+          disabled: Boolean(state.projectSyncBusy),
+          onClick: () => actions.syncProjectDir({ remove: true }),
+        },
+        t("targets.projectRemoveBtn"),
+      ),
+    ),
+  );
+
   // ---------- Section 3: Backups ----------
   const backupsBody =
     backups.length === 0
@@ -592,5 +738,5 @@ export function renderTargetsTab({ state, t, actions }) {
     backupsBody,
   );
 
-  return el("div", { className: "mg-stack" }, quickCopyPanel, targetsSection, backupsPanel);
+  return el("div", { className: "mg-stack" }, quickCopyPanel, targetsSection, projectSyncPanel, backupsPanel);
 }

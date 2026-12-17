@@ -1470,6 +1470,167 @@ export function buildOpmlXml(feeds = [], categories = []) {
 }
 
 /**
+ * Normalize MCP 2025-03-26 Tool Annotations (`title`, `readOnlyHint`,
+ * `destructiveHint`, `idempotentHint`, `openWorldHint`). Returns null when empty.
+ */
+export function sanitizeToolAnnotations(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if (typeof raw.title === "string" && raw.title.trim()) {
+    out.title = raw.title.trim().slice(0, 120);
+  }
+  for (const key of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"]) {
+    if (typeof raw[key] === "boolean") {
+      out[key] = raw[key];
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Determine whether a catalog tool is permitted when gateway read-only safety mode is active.
+ */
+export function isToolAllowedInReadOnlyMode(tool) {
+  if (!tool || typeof tool !== "object") return false;
+  if (tool.sourceType === "cli") return false;
+  if (tool.annotations?.destructiveHint === true) return false;
+  if (tool.annotations?.readOnlyHint === true) return true;
+  if (tool.sourceType === "rss" || tool.sourceType === "skills") return true;
+  if (tool.sourceType === "api") {
+    const method = String(tool.method || "GET").toUpperCase();
+    return method === "GET" || method === "HEAD";
+  }
+  return false;
+}
+
+function compactJsonForBudget(value, { maxArrayItems, maxStringChars, maxDepth }, depth = 0) {
+  if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string") {
+    if (value.length <= maxStringChars) return value;
+    const headLen = Math.max(40, Math.floor(maxStringChars * 0.72));
+    const tailLen = Math.max(16, maxStringChars - headLen - 28);
+    const omitted = value.length - headLen - tailLen;
+    if (omitted <= 20) return value;
+    return `${value.slice(0, headLen)}...[+${omitted} chars]...${value.slice(value.length - tailLen)}`;
+  }
+  if (depth >= maxDepth) {
+    if (Array.isArray(value)) return `[Array(${value.length}) truncated]`;
+    return `{Object(${Object.keys(value).length} keys) truncated}`;
+  }
+  if (Array.isArray(value)) {
+    const kept = value
+      .slice(0, maxArrayItems)
+      .map((item) => compactJsonForBudget(item, { maxArrayItems, maxStringChars, maxDepth }, depth + 1));
+    if (value.length > maxArrayItems) {
+      kept.push({
+        _truncated: true,
+        omittedItems: value.length - maxArrayItems,
+        totalItems: value.length,
+      });
+    }
+    return kept;
+  }
+  if (typeof value === "object") {
+    const out = {};
+    const entries = Object.entries(value);
+    const maxKeys = Math.max(24, maxArrayItems * 2);
+    for (const [k, v] of entries.slice(0, maxKeys)) {
+      if (FORBIDDEN_OBJ_KEYS.has(k)) continue;
+      out[k] = compactJsonForBudget(v, { maxArrayItems, maxStringChars, maxDepth }, depth + 1);
+    }
+    if (entries.length > maxKeys) {
+      out._omittedKeys = entries.length - maxKeys;
+    }
+    return out;
+  }
+  return value;
+}
+
+function truncatePlainTextHeadTail(text, maxChars) {
+  const origLen = text.length;
+  if (origLen <= maxChars) return text;
+  const noticeReserve = 120;
+  const usable = Math.max(400, maxChars - noticeReserve);
+  const headLen = Math.floor(usable * 0.65);
+  const tailLen = Math.max(100, usable - headLen);
+  const omitted = origLen - headLen - tailLen;
+  if (omitted <= 40) return text;
+  const notice = `\n\n...[MCP Gateway truncated ${omitted} chars (original ${origLen} chars, limit ${maxChars})]...\n\n`;
+  return `${text.slice(0, headLen)}${notice}${text.slice(origLen - tailLen)}`;
+}
+
+/**
+ * Compress oversized tool text/JSON outputs while preserving valid JSON structure whenever possible.
+ * Returns `{ result, savedChars, compressed }` without mutating the input object.
+ */
+export function compressToolResult(result, maxChars = 0) {
+  const limit = Number.isFinite(Number(maxChars)) ? Math.trunc(Number(maxChars)) : 0;
+  if (!result || typeof result !== "object" || !Array.isArray(result.content) || limit < 2000) {
+    return { result, savedChars: 0, compressed: false };
+  }
+
+  let savedChars = 0;
+  let compressed = false;
+  const nextContent = result.content.map((item) => {
+    if (!item || typeof item !== "object" || item.type !== "text" || typeof item.text !== "string") {
+      return item;
+    }
+    const rawText = item.text;
+    if (rawText.length <= limit) return item;
+
+    let nextText = "";
+    const trimmed = rawText.trim();
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const passes = [
+          { maxArrayItems: 40, maxStringChars: Math.max(400, Math.floor(limit / 16)), maxDepth: 6 },
+          { maxArrayItems: 16, maxStringChars: Math.max(240, Math.floor(limit / 28)), maxDepth: 5 },
+          { maxArrayItems: 6, maxStringChars: 160, maxDepth: 4 },
+        ];
+        for (const pass of passes) {
+          const compacted = compactJsonForBudget(parsed, pass, 0);
+          const candidate = JSON.stringify(compacted, null, 2);
+          if (candidate.length <= limit) {
+            nextText = candidate;
+            break;
+          }
+          const dense = JSON.stringify(compacted);
+          if (dense.length <= limit) {
+            nextText = dense;
+            break;
+          }
+        }
+      } catch {
+        // Fall through to plain-text head/tail truncation
+      }
+    }
+
+    if (!nextText) {
+      nextText = truncatePlainTextHeadTail(rawText, limit);
+    }
+
+    if (nextText.length < rawText.length) {
+      savedChars += rawText.length - nextText.length;
+      compressed = true;
+      return { ...item, text: nextText };
+    }
+    return item;
+  });
+
+  if (!compressed) {
+    return { result, savedChars: 0, compressed: false };
+  }
+  return {
+    result: { ...result, content: nextContent },
+    savedChars,
+    compressed: true,
+  };
+}
+
+/**
  * Compute unified flattened tool catalog across all upstream MCPs, HTTP APIs, and
  * built-in RSS aggregation tools (Mode A), applying category assignments and per-tool overrides.
  */
@@ -1503,6 +1664,7 @@ export function buildCatalogSnapshot(state) {
       const exposedName = reserveName(baseExposed);
       const description = (ov.description?.trim() || rawTool.description || `MCP tool ${rawTool.name} from ${upstream.name}`).trim();
       const inputSchema = ensureObjectSchema(rawTool.inputSchema, { preserveKeywords: true });
+      const annotations = sanitizeToolAnnotations(rawTool.annotations);
       tools.push({
         toolId,
         exposedName,
@@ -1516,6 +1678,7 @@ export function buildCatalogSnapshot(state) {
         categoryName: cat ? cat.name : "Uncategorized",
         description,
         inputSchema,
+        ...(annotations ? { annotations } : {}),
         estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
         enabled: toolEnabled,
         upstreamEnabled: upstream.enabled !== false,
@@ -1539,6 +1702,16 @@ export function buildCatalogSnapshot(state) {
     const fallback = isCli ? `Local CLI tool ${resource.name}` : `${resource.method} ${resource.url}`;
     const description = (ov.description?.trim() || resource.description || fallback).trim();
     const inputSchema = isCli ? buildCliInputSchema(resource.args) : ensureObjectSchema(resource.inputSchema);
+    const upperMethod = String(resource.method || "GET").toUpperCase();
+    const annotations = isCli
+      ? { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+      : upperMethod === "GET" || upperMethod === "HEAD"
+        ? { readOnlyHint: true, idempotentHint: true, openWorldHint: true }
+        : upperMethod === "DELETE"
+          ? { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
+          : upperMethod === "PUT"
+            ? { readOnlyHint: false, idempotentHint: true, openWorldHint: true }
+            : { readOnlyHint: false, openWorldHint: true };
     tools.push({
       toolId,
       exposedName,
@@ -1552,6 +1725,7 @@ export function buildCatalogSnapshot(state) {
       categoryName: cat ? cat.name : "Uncategorized",
       description,
       inputSchema,
+      annotations,
       estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
       enabled: toolEnabled,
       upstreamEnabled,
@@ -1613,6 +1787,7 @@ export function buildCatalogSnapshot(state) {
         activeFeedCount: activeFeeds.length,
         description,
         inputSchema,
+        annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
         estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
         enabled: toolEnabled,
         upstreamEnabled: activeFeeds.length > 0,
@@ -1678,6 +1853,7 @@ export function buildCatalogSnapshot(state) {
         activeSkillCount: activeSkills.length,
         description,
         inputSchema,
+        annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
         estimatedTokens: estimateToolTokens({ exposedName, description, inputSchema }),
         enabled: toolEnabled,
         upstreamEnabled: activeSkills.length > 0,
@@ -1753,13 +1929,17 @@ export function buildClientSnippets({
   authEnabled,
   serverName = "mcp-gateway",
   category = null,
+  upstream = null,
   rootMode = "progressive",
   categories = [],
   enabledToolCount = 0,
 }) {
-  const effectiveServerName = category
-    ? sanitizeToolName(`${serverName}-${category.slug}`, "mcp-gateway")
-    : sanitizeToolName(serverName, "mcp-gateway");
+  const upstreamSlug = upstream ? slugify(upstream.name || upstream.id, upstream.id || "upstream") : "";
+  const effectiveServerName = upstream
+    ? sanitizeToolName(`${serverName}-${upstreamSlug}`, "mcp-gateway")
+    : category
+      ? sanitizeToolName(`${serverName}-${category.slug}`, "mcp-gateway")
+      : sanitizeToolName(serverName, "mcp-gateway");
   const authHeader = authEnabled && token ? `Bearer ${token}` : null;
 
   const claudeCode = authHeader
@@ -1807,23 +1987,30 @@ export function buildClientSnippets({
     .map((c) => `- ${c.name} (\`${c.slug}\`): ${c.description || `${c.enabledTools ?? 0} 个可用工具`}`)
     .join("\n");
 
-  const groupPrompt = category
+  const groupPrompt = upstream
     ? [
-        `本群已接入本地聚合 MCP 分类「${category.name}」(\`${effectiveServerName}\`)：`,
+        `本群已接入本地聚合 MCP 单上游直连「${upstream.name}」(\`${effectiveServerName}\`)：`,
         `- 端点：\`${endpointUrl}\``,
-        `- 说明：${category.description || "直接调用该分类下的原生 MCP 工具即可。"}`,
+        `- 说明：${upstream.description || "直接调用该上游 MCP 暴露的原生工具即可，已隔离其他上游。"}`,
         `- 可直接从 \`${effectiveServerName}\` 中选择工具调用，无需询问密钥或自行拼装 curl。`,
       ].join("\n")
-    : [
-        `本群统一使用本地唯一聚合 MCP 网关 \`${effectiveServerName}\`（当前已聚合 ${enabledToolCount} 个可用工具）：`,
-        `- 端点：\`${endpointUrl}\``,
-        rootMode === "progressive"
-          ? `- 调用方式（省上下文懒加载）：先调 \`hub_list_categories\` 或 \`hub_search_tools\` 找工具，再用 \`hub_describe_tool\` 看参数，最后用 \`hub_call_tool\` 执行。`
-          : `- 调用方式：直接调用 \`${effectiveServerName}\` 中暴露的工具。`,
-        catLines ? `- 已配置分类：\n${catLines}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
+    : category
+      ? [
+          `本群已接入本地聚合 MCP 分类「${category.name}」(\`${effectiveServerName}\`)：`,
+          `- 端点：\`${endpointUrl}\``,
+          `- 说明：${category.description || "直接调用该分类下的原生 MCP 工具即可。"}`,
+          `- 可直接从 \`${effectiveServerName}\` 中选择工具调用，无需询问密钥或自行拼装 curl。`,
+        ].join("\n")
+      : [
+          `本群统一使用本地唯一聚合 MCP 网关 \`${effectiveServerName}\`（当前已聚合 ${enabledToolCount} 个可用工具）：`,
+          `- 端点：\`${endpointUrl}\``,
+          rootMode === "progressive"
+            ? `- 调用方式（省上下文懒加载）：先调 \`hub_list_categories\` 或 \`hub_search_tools\` 找工具，再用 \`hub_describe_tool\` 看参数，最后用 \`hub_call_tool\` 执行。`
+            : `- 调用方式：直接调用 \`${effectiveServerName}\` 中暴露的工具。`,
+          catLines ? `- 已配置分类：\n${catLines}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
 
   return {
     serverName: effectiveServerName,

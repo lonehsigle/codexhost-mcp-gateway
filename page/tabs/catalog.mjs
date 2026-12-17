@@ -26,6 +26,18 @@ function feedNeedsAttention(feed, missingEnvMap) {
   return false;
 }
 
+function renderAnnotationBadge(tool, t) {
+  const ann = tool?.annotations;
+  if (!ann || typeof ann !== "object") return null;
+  if (ann.destructiveHint === true) {
+    return el("span", { className: "mg-badge mg-badge-err" }, t("catalog.badgeDestructive"));
+  }
+  if (ann.readOnlyHint === true) {
+    return el("span", { className: "mg-badge mg-badge-readonly" }, t("catalog.badgeReadOnly"));
+  }
+  return null;
+}
+
 export function renderCatalogTab({ state, t, actions }) {
   const overview = state.overview;
   const categories = overview.categories || [];
@@ -441,6 +453,7 @@ export function renderCatalogTab({ state, t, actions }) {
                   "div",
                   { className: "mg-card-title-row" },
                   el("span", { className: "mg-tool-name" }, tool.exposedName),
+                  renderAnnotationBadge(tool, t),
                   tool.estimatedTokens
                     ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
                     : null,
@@ -691,6 +704,7 @@ export function renderCatalogTab({ state, t, actions }) {
               el("h4", { className: "mg-card-title mg-mono" }, toolObj?.exposedName || resource.name),
               el("span", { className: "mg-badge mg-badge-api" }, isCli ? "CLI" : t("catalog.typeApi")),
               isCli ? null : el("span", { className: "mg-badge mg-badge-method" }, resource.method),
+              toolObj ? renderAnnotationBadge(toolObj, t) : null,
               cat
                 ? el(
                     "span",
@@ -831,6 +845,7 @@ export function renderCatalogTab({ state, t, actions }) {
                 "div",
                 { className: "mg-card-title-row" },
                 el("span", { className: "mg-tool-name" }, tool.exposedName),
+                renderAnnotationBadge(tool, t),
                 tool.estimatedTokens
                   ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
                   : null,
@@ -1081,6 +1096,7 @@ export function renderCatalogTab({ state, t, actions }) {
                 "div",
                 { className: "mg-card-title-row" },
                 el("span", { className: "mg-tool-name" }, tool.exposedName),
+                renderAnnotationBadge(tool, t),
                 tool.estimatedTokens
                   ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
                   : null,

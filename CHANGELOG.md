@@ -1,5 +1,22 @@
 # 更新日志
 
+## 0.9.0 - 2026-12-17
+
+- **MCP 2025-03-26 工具注解（Tool Annotations）全链路透传与只读安全模式**（借鉴 `metatool-ai/metamcp` / `samanhappy/mcphub` 安全治理理念）：
+  - 探测上游 MCP、保存/导入快照、构建聚合目录以及通过 `tools/list`、`hub_search_tools`、`hub_describe_tool` 返回时，全链路保留并清洗标准 `annotations`（`title`、`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；并为自定义 HTTP API（`GET/HEAD` 自动标记只读、`DELETE` 标记高危、`PUT` 标记幂等）、本地 CLI、RSS 聚合工具与 Skills 聚合工具自动推导语义注解。
+  - 网关新增**全局只读安全模式**（`gateway.readOnlyMode`）与**单请求动态只读请求头**（`X-MCP-Read-Only: 1`）：开启后严格拦截所有未声明 `readOnlyHint: true` 或声明了 `destructiveHint: true` 的工具及本地 CLI 调用，并在审计日志记录拦截详情；顶栏同步显示醒目的「只读模式」安全徽章，工具卡片与工具详情抽屉展示「只读 / 高危」徽章。
+- **工具返回结果智能压缩省流引擎**（借鉴 `headroomlabs-ai/headroom` 上下文压缩思路，零依赖纯 JS 实现）：
+  - 新增 `gateway.maxToolOutputChars`（支持在设置页一键切换 `关闭 / 16K / 32K / 64K` 或自定义上限）。当工具返回超限时，自动对 JSON 文本执行保结构智能裁剪（截断超长数组并附省略提示对象、缩短超长字符串字段，保证结果仍为合法可解析 JSON），对普通文本执行头尾保留+中间省略裁剪，并在审计日志与调试台实时展示节省字符数（`savedChars`）与估算节省 Token。
+- **上游 `stdio` 子进程空闲自动休眠回收 + 单上游直连路由 `/mcp/u/<id-or-slug>`**：
+  - 新增 `gateway.stdioIdleTimeoutSec`（默认 `600` 秒，可设为 `0` 关闭），后台轻量定时回收无在途请求的空闲 `stdio` 子进程以释放本机内存，下次调用时毫秒级按需重新拉起。
+  - 网关新增单上游直连端点 `/mcp/u/<id-or-slug>`，严格隔离并直出该上游 MCP 下的启用工具（拒绝越权调用其他上游/API/CLI 工具）；「一键复制配置」与「一键分发」作用域下拉同步支持选择任意单上游直连端点。
+- **内置 AI 客户端扩至 25 款 + 项目级 MCP 配置一键写入**：
+  - 新增 **DeepSeek Desktop**（`~/.dsh/profiles/desktop/cordis.patch.yml`，支持 `DSH_HOME`）与 **DeepSeek Web**（`~/.dsh/profiles/web/cordis.patch.yml`）两款内置客户端，泛化注释保留型 YAML 局部补丁引擎以原生支持 `dsh-cordis-yaml`（`mcp-manager:` 节点）配置读写。
+  - 「一键分发与同步」新增**「项目级 MCP 配置一键写入」**工作台：指定任意代码仓库目录即可多选一键写入或移除 `.mcp.json`（Claude Code）、`.cursor/mcp.json`（Cursor）、`.vscode/mcp.json`（VS Code）、`.codex/config.toml`（Codex）与 `opencode.json`（OpenCode），支持总入口、分类直连或单上游直连作用域并自动备份原文件。
+- **可观测性指标与日志筛选升级**：
+  - 「调试与日志」顶部新增 4 项实时可观测性卡片（近期调用总数、调用成功率、平均耗时、输出压缩省流字符/估算 Token 与活跃 `stdio` 连接数），日志列表支持按状态（全部/成功/失败）与关键词实时筛选，触发压缩的调用展示绿色省流徽章。
+  - `GET /health` 响应同步增强，输出 `readOnlyMode`、`maxToolOutputChars`、`stdioIdleTimeoutSec`、`activeStdioConnections`、`totalCalls`、`errorCalls` 与 `savedChars`。
+
 ## 0.8.2 - 2026-12-16
 
 - **全面适配最新版 CodexHost 0.48.0（向下兼容 0.45+）后端 IPC 严格契约与并发限流**：

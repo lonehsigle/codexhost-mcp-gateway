@@ -22,9 +22,12 @@ import { fileURLToPath } from "node:url";
 import {
   getBuiltinAiTargets,
   parseCodexTomlServers,
+  parseDshCordisYamlServers,
   parseHermesYamlServers,
   patchCodexToml,
+  patchDshCordisYaml,
   patchHermesYaml,
+  PROJECT_MCP_FORMATS,
 } from "../backend/ai-targets.mjs";
 import { buildDocParserPrompt, readCliCredentialsFile } from "../backend/codexhost-session.mjs";
 import { safeArgsPreview } from "../backend/gateway-server.mjs";
@@ -68,10 +71,12 @@ import {
   buildCliInputSchema,
   buildGatewayBaseUrl,
   buildOpmlXml,
+  compressToolResult,
   extractPathParams,
   findMissingEnvVars,
   formatHostForUrl,
   isSafeOAuthUrl,
+  isToolAllowedInReadOnlyMode,
   normalizeCliConfig,
   normalizeFeedUrlInput,
   parseCliArgs,
@@ -82,6 +87,7 @@ import {
   parseSingleLineStdioCommand,
   redactExportBundle,
   resolveEnvPlaceholders,
+  sanitizeToolAnnotations,
 } from "../shared/models.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -4055,10 +4061,10 @@ test("v0.8.2 CodexHost 0.48+ adaptation: strict IPC JSON & 2 MiB ceiling, bounde
   assert.equal(oversizedNonOverview.ok, false);
   assert.equal(oversizedNonOverview.code, "IPC_PAYLOAD_TOO_LARGE");
 
-  // 3. Built-in targets updated for CodexHost 0.45+ (23 targets including WorkBuddy ~/.workbuddy-ai & WorkBuddy CN ~/.workbuddy + Kimi Code)
+  // 3. Built-in targets updated for CodexHost 0.45+ & v0.9.0 (25 targets including WorkBuddy, WorkBuddy CN, DeepSeek Desktop/Web)
   const fakeHome = "/tmp/fake-home-045";
   const targets = getBuiltinAiTargets(fakeHome, "darwin", {});
-  assert.equal(targets.length, 23);
+  assert.equal(targets.length, 25);
   const wbGlobal = targets.find((t) => t.id === "workbuddy");
   const wbCn = targets.find((t) => t.id === "workbuddy-cn");
   const kimi = targets.find((t) => t.id === "kimi");
@@ -4209,6 +4215,419 @@ test("v0.8.2 CodexHost 0.48+ adaptation: strict IPC JSON & 2 MiB ceiling, bounde
   } finally {
     if (disposeActivated) await disposeActivated();
     if (codexHostServer) await new Promise((resolve) => codexHostServer.close(resolve));
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("v0.9.0 Tool Annotations, read-only mode (global & header), smart output compression, stdio idle sleep, /mcp/u/<slug>, Cordis YAML & project-level sync", async () => {
+  // 1. sanitizeToolAnnotations & isToolAllowedInReadOnlyMode unit tests
+  assert.equal(sanitizeToolAnnotations(null), null);
+  assert.equal(sanitizeToolAnnotations({ bogus: true }), null);
+  const ann = sanitizeToolAnnotations({
+    title: "Read File",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+    ignored: 123,
+  });
+  assert.deepEqual(ann, {
+    title: "Read File",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  });
+  assert.equal(isToolAllowedInReadOnlyMode({ sourceType: "mcp", annotations: { readOnlyHint: true } }), true);
+  assert.equal(
+    isToolAllowedInReadOnlyMode({ sourceType: "mcp", annotations: { readOnlyHint: true, destructiveHint: true } }),
+    false,
+  );
+  assert.equal(isToolAllowedInReadOnlyMode({ sourceType: "mcp", annotations: { readOnlyHint: false } }), false);
+  assert.equal(isToolAllowedInReadOnlyMode({ sourceType: "cli", annotations: { readOnlyHint: true } }), false);
+
+  // 2. compressToolResult: structured JSON compaction preserves valid JSON & plain text head+tail truncation
+  const hugeJson = JSON.stringify({
+    status: "ok",
+    records: Array.from({ length: 120 }, (_, i) => ({
+      id: i,
+      title: `Item #${i}`,
+      payload: "A".repeat(400),
+    })),
+  });
+  const jsonComp = compressToolResult({ content: [{ type: "text", text: hugeJson }] }, 3000);
+  assert.equal(jsonComp.compressed, true);
+  assert.ok(jsonComp.savedChars > 10_000, `Expected substantial JSON savings, got ${jsonComp.savedChars}`);
+  assert.ok(jsonComp.result.content[0].text.length <= 3200);
+  const parsedComp = JSON.parse(jsonComp.result.content[0].text);
+  assert.equal(parsedComp.status, "ok");
+  assert.ok(Array.isArray(parsedComp.records));
+
+  const hugePlain = `START_MARKER\n${"line content 0123456789\n".repeat(400)}END_MARKER`;
+  const plainComp = compressToolResult({ content: [{ type: "text", text: hugePlain }] }, 2400);
+  assert.equal(plainComp.compressed, true);
+  assert.ok(plainComp.savedChars > 5000);
+  const plainTextOut = plainComp.result.content[0].text;
+  assert.ok(plainTextOut.includes("START_MARKER"));
+  assert.ok(plainTextOut.includes("END_MARKER"));
+  assert.ok(plainTextOut.includes("MCP Gateway truncated"));
+
+  // No-op when maxChars === 0
+  const unchanged = compressToolResult({ content: [{ type: "text", text: hugePlain }] }, 0);
+  assert.equal(unchanged.compressed, false);
+  assert.equal(unchanged.savedChars, 0);
+
+  // 3. DeepSeek Desktop / Web Cordis YAML parser & comment-preserving patcher
+  const fakeHome = "/tmp/fake-home-090";
+  const dshTargets = getBuiltinAiTargets(fakeHome, "darwin", { DSH_HOME: "/opt/my-dsh" });
+  const dshDesktop = dshTargets.find((t) => t.id === "deepseek-desktop");
+  const dshWeb = dshTargets.find((t) => t.id === "deepseek-web");
+  assert.ok(dshDesktop && dshDesktop.format === "dsh-cordis-yaml");
+  assert.equal(dshDesktop.defaultPath, path.join("/opt/my-dsh", "profiles", "desktop", "cordis.patch.yml"));
+  assert.ok(dshWeb && dshWeb.format === "dsh-cordis-yaml");
+  assert.equal(dshWeb.defaultPath, path.join("/opt/my-dsh", "profiles", "web", "cordis.patch.yml"));
+
+  const origCordis = `# Cordis patch config\ngroup-chat:\n  enabled: true\nmcp-manager:\n  existing_stdio:\n    command: npx\n    args:\n      - -y\n      - demo-mcp\nother-plugin:\n  flag: true\n`;
+  const patchedCordis = patchDshCordisYaml(origCordis, "mcp-gateway", {
+    url: "http://127.0.0.1:4399/mcp",
+    authHeader: "Bearer mgw_cordis_tok",
+  });
+  assert.match(patchedCordis, /# Cordis patch config/);
+  assert.match(patchedCordis, /other-plugin:/);
+  const parsedCordis = parseDshCordisYamlServers(patchedCordis);
+  assert.equal(parsedCordis.existing_stdio.transport, "stdio");
+  assert.equal(parsedCordis["mcp-gateway"].url, "http://127.0.0.1:4399/mcp");
+  assert.equal(parsedCordis["mcp-gateway"].headers.Authorization, "Bearer mgw_cordis_tok");
+  const removedCordis = patchDshCordisYaml(patchedCordis, "mcp-gateway", null);
+  const parsedAfterRemove = parseDshCordisYamlServers(removedCordis);
+  assert.equal(Boolean(parsedAfterRemove["mcp-gateway"]), false);
+  assert.equal(parsedAfterRemove.existing_stdio.transport, "stdio");
+
+  // 4. End-to-end Gateway tests: annotations, readOnlyMode + X-MCP-Read-Only, compression, stdio idle sleep, /mcp/u/<slug>, project sync & /health
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), "mgw-v090-"));
+  const dataDir = path.join(tmpBase, "data");
+  const projectDir = path.join(tmpBase, "my-repo");
+  await mkdir(projectDir, { recursive: true });
+
+  // Custom mock HTTP MCP server with annotated read-only, destructive, and big-output tools
+  const mockHttpMcp = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "annot-mcp", version: "1.0.0" } },
+        }),
+      );
+      return;
+    }
+    if (body.method === "notifications/initialized") {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (body.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: "read_metrics",
+                description: "Read-only metrics query",
+                inputSchema: { type: "object", properties: { big: { type: "boolean" } } },
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+              },
+              {
+                name: "drop_table",
+                description: "Destructive write operation",
+                inputSchema: { type: "object", properties: { table: { type: "string" } } },
+                annotations: { readOnlyHint: false, destructiveHint: true },
+              },
+            ],
+          },
+        }),
+      );
+      return;
+    }
+    if (body.method === "tools/call") {
+      const name = body.params?.name;
+      if (name === "read_metrics") {
+        const text = body.params?.arguments?.big
+          ? JSON.stringify({ items: Array.from({ length: 150 }, (_, idx) => ({ idx, blob: "Z".repeat(250) })) })
+          : JSON.stringify({ ok: true, value: 42 });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { content: [{ type: "text", text: `DROPPED:${body.params?.arguments?.table || ""}` }] },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockHttpMcp.listen(0, "127.0.0.1", r));
+  const httpMcpUrl = `http://127.0.0.1:${mockHttpMcp.address().port}/mcp`;
+
+  const controller = createGatewayController({
+    dataDir,
+    home: path.join(tmpBase, "home"),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  try {
+    const freePort = await new Promise((resolve, reject) => {
+      const s = net.createServer();
+      s.once("error", reject);
+      s.listen(0, "127.0.0.1", () => {
+        const port = s.address().port;
+        s.close(() => resolve(port));
+      });
+    });
+    await controller.init();
+    const initOv = await controller.updateGatewayConfig({ port: freePort, rootMode: "direct", enabled: true });
+    const baseUrl = initOv.overview.gateway.status.endpointUrl;
+    const token = initOv.overview.gateway.token;
+
+    // Add HTTP upstream + stdio upstream + GET/DELETE custom APIs
+    const httpUpRes = await controller.saveUpstream({
+      name: "Metrics Hub",
+      transport: "http",
+      url: httpMcpUrl,
+    });
+    const httpUpId = httpUpRes.upstream.id;
+    await controller.probeUpstream({ id: httpUpId });
+
+    const stdioUpRes = await controller.saveUpstream({
+      name: "Echo Stdio",
+      transport: "stdio",
+      command: process.execPath,
+      args: [mockStdioPath],
+    });
+    const stdioUpId = stdioUpRes.upstream.id;
+    await controller.probeUpstream({ id: stdioUpId });
+
+    await controller.saveApi({
+      name: "get_status",
+      method: "GET",
+      url: "http://127.0.0.1:9/status",
+    });
+    await controller.saveApi({
+      name: "delete_record",
+      method: "DELETE",
+      url: "http://127.0.0.1:9/record",
+    });
+
+    const ov = await controller.buildOverview();
+    const readTool = ov.tools.find((t) => t.sourceId === httpUpId && t.originalName === "read_metrics");
+    const dropTool = ov.tools.find((t) => t.sourceId === httpUpId && t.originalName === "drop_table");
+    const getApiTool = ov.tools.find((t) => t.originalName === "get_status");
+    const delApiTool = ov.tools.find((t) => t.originalName === "delete_record");
+    assert.equal(readTool.annotations?.readOnlyHint, true);
+    assert.equal(dropTool.annotations?.destructiveHint, true);
+    assert.equal(getApiTool.annotations?.readOnlyHint, true);
+    assert.equal(delApiTool.annotations?.destructiveHint, true);
+
+    // tools/list returns annotations
+    const listRes = await rpcPost(baseUrl, { jsonrpc: "2.0", id: 1, method: "tools/list" }, token);
+    const listedRead = listRes.body.result.tools.find((t) => t.name === readTool.exposedName);
+    const listedDrop = listRes.body.result.tools.find((t) => t.name === dropTool.exposedName);
+    assert.equal(listedRead.annotations?.readOnlyHint, true);
+    assert.equal(listedDrop.annotations?.destructiveHint, true);
+
+    // Per-request X-MCP-Read-Only: 1 blocks destructive tool while allowing readOnly tool
+    const blockedHeaderRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-MCP-Read-Only": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: dropTool.exposedName, arguments: { table: "users" } },
+      }),
+    });
+    const blockedHeaderJson = await blockedHeaderRes.json();
+    assert.equal(blockedHeaderJson.result.isError, true);
+    assert.match(blockedHeaderJson.result.content[0].text, /read-only safety mode/i);
+
+    const allowedHeaderRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-MCP-Read-Only": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: readTool.exposedName, arguments: { big: false } },
+      }),
+    });
+    const allowedHeaderJson = await allowedHeaderRes.json();
+    assert.equal(allowedHeaderJson.result.isError, undefined);
+    assert.equal(JSON.parse(allowedHeaderJson.result.content[0].text).value, 42);
+
+    // Enable global readOnlyMode + maxToolOutputChars=3000 + stdioIdleTimeoutSec=60
+    await controller.updateGatewayConfig({
+      readOnlyMode: true,
+      maxToolOutputChars: 3000,
+      stdioIdleTimeoutSec: 60,
+    });
+
+    // Global readOnlyMode blocks drop_table even without header
+    const globalBlocked = await rpcPost(
+      baseUrl,
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: dropTool.exposedName, arguments: { table: "orders" } },
+      },
+      token,
+    );
+    assert.equal(globalBlocked.body.result.isError, true);
+    assert.match(globalBlocked.body.result.content[0].text, /read-only safety mode/i);
+
+    // Large output is compressed structurally and savedChars is recorded in audit logs & /health
+    const bigCall = await rpcPost(
+      baseUrl,
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: readTool.exposedName, arguments: { big: true } },
+      },
+      token,
+    );
+    assert.equal(bigCall.body.result.isError, undefined);
+    const bigText = bigCall.body.result.content[0].text;
+    assert.ok(bigText.length <= 3200);
+    assert.ok(JSON.parse(bigText).items);
+
+    // Turn off global readOnlyMode to test /mcp/u/<slug> and stdio execution + idle sleep
+    await controller.updateGatewayConfig({ readOnlyMode: false });
+
+    // Single-upstream direct endpoint /mcp/u/metrics-hub strictly isolates tools
+    const upListRes = await rpcPost(`${baseUrl}/u/metrics-hub`, { jsonrpc: "2.0", id: 6, method: "tools/list" }, token);
+    assert.equal(upListRes.status, 200);
+    const upToolNames = upListRes.body.result.tools.map((t) => t.name).sort();
+    assert.deepEqual(upToolNames, [dropTool.exposedName, readTool.exposedName].sort());
+
+    // Calling a stdio tool via /mcp/u/metrics-hub must be rejected
+    const crossUpCall = await rpcPost(
+      `${baseUrl}/u/metrics-hub`,
+      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "echo", arguments: { text: "nope" } } },
+      token,
+    );
+    assert.equal(crossUpCall.body.result.isError, true);
+
+    // Unknown upstream exposes 0 tools and rejects tool calls
+    const missingUp = await rpcPost(`${baseUrl}/u/does-not-exist`, { jsonrpc: "2.0", id: 8, method: "tools/list" }, token);
+    assert.equal(missingUp.status, 200);
+    assert.deepEqual(missingUp.body.result.tools, []);
+
+    // Single-upstream stdio endpoint /mcp/u/echo-stdio works and spawns stdio connection
+    const stdioListRes = await rpcPost(`${baseUrl}/u/echo-stdio`, { jsonrpc: "2.0", id: 9, method: "tools/list" }, token);
+    assert.equal(stdioListRes.status, 200);
+    assert.ok(stdioListRes.body.result.tools.length >= 1);
+    const stdioToolName = stdioListRes.body.result.tools[0].name;
+    const stdioCall = await rpcPost(
+      `${baseUrl}/u/echo-stdio`,
+      { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: stdioToolName, arguments: { text: "hello" } } },
+      token,
+    );
+    assert.equal(stdioCall.body.result.isError, undefined);
+    assert.equal(controller.mcpManager.getRuntimeStats().activeStdioConnections, 1);
+
+    // Idle sleep reaps the stdio child after timeout and respawns transparently on next call
+    const reapedTooSoon = controller.mcpManager.reapIdleStdioConnections(Date.now() + 10_000);
+    assert.equal(reapedTooSoon, 0);
+    assert.equal(controller.mcpManager.getRuntimeStats().activeStdioConnections, 1);
+
+    const reapedAfterIdle = controller.mcpManager.reapIdleStdioConnections(Date.now() + 120_000);
+    assert.equal(reapedAfterIdle, 1);
+    assert.equal(controller.mcpManager.getRuntimeStats().activeStdioConnections, 0);
+
+    // Respawn on next call succeeds
+    const stdioCallAfterSleep = await rpcPost(
+      `${baseUrl}/u/echo-stdio`,
+      { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: stdioToolName, arguments: { text: "awake" } } },
+      token,
+    );
+    assert.equal(stdioCallAfterSleep.body.result.isError, undefined);
+    assert.equal(controller.mcpManager.getRuntimeStats().activeStdioConnections, 1);
+
+    // Project-level MCP config sync writes all 5 formats & supports remove
+    assert.equal(PROJECT_MCP_FORMATS.length, 5);
+    const projRes = await controller.syncProjectDir({
+      projectDir,
+      formats: PROJECT_MCP_FORMATS.map((f) => f.id),
+      upstreamId: httpUpId,
+      serverName: "metrics-gw",
+      remove: false,
+    });
+    assert.equal(projRes.result.results.length, 5);
+    const mcpJson = JSON.parse(await readFile(path.join(projectDir, ".mcp.json"), "utf8"));
+    assert.ok(mcpJson.mcpServers["metrics-gw"].url.endsWith("/mcp/u/metrics-hub"));
+    const cursorJson = JSON.parse(await readFile(path.join(projectDir, ".cursor", "mcp.json"), "utf8"));
+    assert.ok(cursorJson.mcpServers["metrics-gw"].url.endsWith("/mcp/u/metrics-hub"));
+    const vscodeJson = JSON.parse(await readFile(path.join(projectDir, ".vscode", "mcp.json"), "utf8"));
+    assert.ok(vscodeJson.servers["metrics-gw"].url.endsWith("/mcp/u/metrics-hub"));
+    const codexToml = await readFile(path.join(projectDir, ".codex", "config.toml"), "utf8");
+    assert.match(codexToml, /\[mcp_servers\.metrics-gw\]/);
+    const opencodeJson = JSON.parse(await readFile(path.join(projectDir, "opencode.json"), "utf8"));
+    assert.ok(opencodeJson.mcp["metrics-gw"].url.endsWith("/mcp/u/metrics-hub"));
+
+    // Remove from project dir cleans up entry & creates backup
+    const projRemoveRes = await controller.syncProjectDir({
+      projectDir,
+      formats: ["claude-code", "codex"],
+      serverName: "metrics-gw",
+      remove: true,
+    });
+    assert.equal(projRemoveRes.result.results.length, 2);
+    const mcpJsonAfter = JSON.parse(await readFile(path.join(projectDir, ".mcp.json"), "utf8"));
+    assert.equal(Boolean(mcpJsonAfter.mcpServers["metrics-gw"]), false);
+
+    // Enhanced /health endpoint & overview.observability telemetry
+    const healthUrl = baseUrl.replace(/\/mcp$/, "/health");
+    const healthRes = await fetch(healthUrl);
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.maxToolOutputChars, 3000);
+    assert.equal(health.stdioIdleTimeoutSec, 60);
+    assert.equal(health.activeStdioConnections, 1);
+    assert.ok(health.totalCalls >= 5);
+    assert.ok(health.errorCalls >= 2);
+    assert.ok(health.savedChars > 10_000);
+
+    const finalOv = await controller.buildOverview();
+    assert.ok(finalOv.observability.savedChars > 10_000);
+    assert.ok(finalOv.observability.estimatedSavedTokens > 2_500);
+    assert.equal(finalOv.observability.activeStdioConnections, 1);
+    assert.equal(finalOv.projectFormats.length, 5);
+  } finally {
+    await controller.dispose();
+    await new Promise((r) => mockHttpMcp.close(r));
     await rm(tmpBase, { recursive: true, force: true });
   }
 });

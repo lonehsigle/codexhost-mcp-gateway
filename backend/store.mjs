@@ -85,6 +85,9 @@ export function createDefaultState() {
       serverName: "mcp-gateway",
       rootMode: "progressive",
       authEnabled: true,
+      readOnlyMode: false,
+      maxToolOutputChars: 0,
+      stdioIdleTimeoutSec: 600,
       token: generateGatewayToken(),
     },
     sessionParser: {
@@ -126,6 +129,20 @@ export function normalizeState(raw) {
     typeof gw.serverName === "string" && gw.serverName.trim()
       ? gw.serverName.trim()
       : def.gateway.serverName;
+  const rawMaxChars = Number(gw.maxToolOutputChars);
+  const maxToolOutputChars =
+    Number.isFinite(rawMaxChars) && rawMaxChars > 0
+      ? Math.min(Math.max(Math.round(rawMaxChars), 2000), 200_000)
+      : 0;
+  const rawIdleSec = gw.stdioIdleTimeoutSec === undefined || gw.stdioIdleTimeoutSec === null
+    ? def.gateway.stdioIdleTimeoutSec
+    : Number(gw.stdioIdleTimeoutSec);
+  const stdioIdleTimeoutSec =
+    Number.isFinite(rawIdleSec) && rawIdleSec > 0
+      ? Math.min(Math.max(Math.round(rawIdleSec), 30), 86_400)
+      : rawIdleSec === 0
+        ? 0
+        : def.gateway.stdioIdleTimeoutSec;
 
   const sp = raw.sessionParser && typeof raw.sessionParser === "object" ? raw.sessionParser : {};
 
@@ -138,6 +155,9 @@ export function normalizeState(raw) {
       serverName,
       rootMode,
       authEnabled: gw.authEnabled !== false,
+      readOnlyMode: gw.readOnlyMode === true,
+      maxToolOutputChars,
+      stdioIdleTimeoutSec,
       token,
     },
     sessionParser: {

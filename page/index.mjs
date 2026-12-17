@@ -56,6 +56,13 @@ export async function mount(root, api) {
     playgroundArgsText: "{}",
     playgroundRunning: false,
     playgroundResult: null,
+    logStatusFilter: "all",
+    logSearchQuery: "",
+    projectSyncDir: "",
+    projectSyncFormats: ["claude-code", "cursor"],
+    projectSyncScope: "",
+    projectSyncServerName: "",
+    projectSyncBusy: false,
     gwDraft: null,
     revealToken: false,
     storagePathDraft: null,
@@ -2170,6 +2177,38 @@ export async function mount(root, api) {
       }
     },
 
+    syncProjectDir: async ({ remove = false } = {}) => {
+      const projectDir = String(state.projectSyncDir ?? "").trim();
+      const formats = Array.isArray(state.projectSyncFormats) ? state.projectSyncFormats.filter(Boolean) : [];
+      if (!projectDir || formats.length === 0) {
+        toast(t("error.requiredFields"), true);
+        return;
+      }
+      const rawScope = String(state.projectSyncScope ?? "").trim();
+      const upstreamId = rawScope.startsWith("u:") ? rawScope.slice(2) : null;
+      const categorySlug = rawScope && !rawScope.startsWith("u:") ? rawScope : null;
+      state.projectSyncBusy = true;
+      render();
+      try {
+        const res = await invoke("targets/sync-project", {
+          projectDir,
+          formats,
+          serverName: String(state.projectSyncServerName ?? "").trim(),
+          categorySlug,
+          upstreamId,
+          remove: Boolean(remove),
+        });
+        applyOverview(res.overview);
+        const writtenCount = Array.isArray(res.result?.results) ? res.result.results.length : formats.length;
+        toast(t(remove ? "toast.projectRemoved" : "toast.projectSynced", { count: writtenCount }));
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        state.projectSyncBusy = false;
+        render();
+      }
+    },
+
     openBackupPreview: async (backupId) => {
       try {
         const res = await invoke("backups/preview", { backupId });
@@ -2247,9 +2286,11 @@ export async function mount(root, api) {
         state.playgroundResult = {
           durationMs: res.durationMs,
           output: contentText,
+          savedChars: Number(res.savedChars) || 0,
         };
-        if (state.overview && Array.isArray(res.logs)) {
-          state.overview.logs = res.logs;
+        if (state.overview) {
+          if (Array.isArray(res.logs)) state.overview.logs = res.logs;
+          if (res.observability) state.overview.observability = res.observability;
         }
       } catch (err) {
         state.playgroundResult = {
@@ -2283,6 +2324,9 @@ export async function mount(root, api) {
           serverName: d.serverName,
           rootMode: d.rootMode,
           authEnabled: d.authEnabled,
+          readOnlyMode: Boolean(d.readOnlyMode),
+          maxToolOutputChars: Number(d.maxToolOutputChars) || 0,
+          stdioIdleTimeoutSec: Number(d.stdioIdleTimeoutSec) || 0,
         });
         applyOverview(res.overview);
         state.gwDraft = null;
@@ -2501,6 +2545,14 @@ export async function mount(root, api) {
                     "span",
                     { className: "mg-badge mg-badge-ok" },
                     t("status.tokenSavedBadge", { tokens: overview.tokenBudget.totalSavedTokens }),
+                  )
+                : null,
+              gw.readOnlyMode
+                ? el(
+                    "span",
+                    { className: "mg-badge mg-badge-warn" },
+                    svgIcon("shield", 11),
+                    t("status.readOnlyBadge"),
                   )
                 : null,
             ),

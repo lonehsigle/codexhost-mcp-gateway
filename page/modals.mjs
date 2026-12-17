@@ -1532,17 +1532,27 @@ export function renderModal({ state, t, actions }) {
   if (modal.type === "copy") {
     const gw = state.overview?.gateway || {};
     const status = gw.status || {};
-    const cat = modal.categorySlug
-      ? categories.find((c) => c.slug === modal.categorySlug) ?? null
+    const upstreams = state.overview?.upstreams || [];
+    const rawScope = String(modal.categorySlug || "");
+    const up = rawScope.startsWith("u:")
+      ? upstreams.find((u) => u.id === rawScope.slice(2)) ?? null
+      : null;
+    const cat = !up && rawScope
+      ? categories.find((c) => c.slug === rawScope) ?? null
       : null;
     const baseUrl = status.endpointUrl || buildGatewayBaseUrl(gw.host, gw.port);
-    const endpointUrl = cat ? `${baseUrl}/c/${encodeURIComponent(cat.slug)}` : baseUrl;
+    const endpointUrl = up
+      ? `${baseUrl}/u/${encodeURIComponent(slugify(up.name, up.id))}`
+      : cat
+        ? `${baseUrl}/c/${encodeURIComponent(cat.slug)}`
+        : baseUrl;
     const snippets = buildClientSnippets({
       endpointUrl,
       token: gw.token,
       authEnabled: gw.authEnabled,
       serverName: gw.serverName,
       category: cat,
+      upstream: up,
       rootMode: gw.rootMode,
       categories,
       enabledToolCount: state.overview?.enabledToolCount || 0,
@@ -1563,6 +1573,10 @@ export function renderModal({ state, t, actions }) {
       ...categories.map((c) => ({
         value: c.slug,
         label: t("targets.scopeCategory", { name: c.name, slug: c.slug }),
+      })),
+      ...upstreams.map((item) => ({
+        value: `u:${item.id}`,
+        label: t("targets.scopeUpstream", { name: item.name, slug: slugify(item.name, item.id) }),
       })),
     ];
 
@@ -1688,6 +1702,7 @@ export function renderModal({ state, t, actions }) {
               { value: "json-zcode", label: "JSON (ZCode mcp.servers)" },
               { value: "codex-toml", label: "TOML (Codex / Grok mcp_servers)" },
               { value: "hermes-yaml", label: "YAML (Hermes mcp_servers)" },
+              { value: "dsh-cordis-yaml", label: "YAML (DeepSeek Cordis mcp-manager)" },
             ],
             draft.format,
             (v) => {
@@ -2476,6 +2491,11 @@ export function renderModal({ state, t, actions }) {
                 "div",
                 { className: "mg-card-title-row" },
                 el("span", { className: "mg-tool-name" }, tool.exposedName),
+                tool.annotations?.destructiveHint === true
+                  ? el("span", { className: "mg-badge mg-badge-err" }, t("catalog.badgeDestructive"))
+                  : tool.annotations?.readOnlyHint === true
+                    ? el("span", { className: "mg-badge mg-badge-readonly" }, t("catalog.badgeReadOnly"))
+                    : null,
                 tool.estimatedTokens
                   ? el("span", { className: "mg-badge mg-mono" }, t("catalog.tokenEst", { tokens: tool.estimatedTokens }))
                   : null,

@@ -2231,8 +2231,104 @@
   white-space: nowrap;
 }
 
+/* ---------- v0.9.0 Observability Metrics, Read-Only Badge & Project Sync ---------- */
+
+.mg-badge-readonly {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0284c7;
+  border-color: rgba(14, 165, 233, 0.25);
+}
+
+.mg-root.is-dark .mg-badge-readonly {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.mg-preset-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.mg-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mg-metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 11px 13px;
+  border-radius: var(--mg-radius);
+  border: 1px solid var(--mg-border);
+  background: var(--mg-surface);
+  box-shadow: var(--mg-shadow-sm);
+  min-width: 0;
+}
+
+.mg-metric-label {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--mg-muted);
+}
+
+.mg-metric-value {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--mg-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mg-metric-sub {
+  font-size: 11px;
+  color: var(--mg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mg-project-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.mg-project-format-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--mg-radius-sm);
+  border: 1px solid var(--mg-border);
+  background: var(--mg-bg);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.mg-project-format-chip:hover {
+  border-color: var(--mg-border-strong);
+  background: var(--mg-hover);
+}
+
+.mg-project-format-chip.is-checked {
+  border-color: var(--mg-accent-border);
+  background: var(--mg-accent-soft);
+}
+
 /* Narrow mobile & compact sidebar responsiveness */
 @media (max-width: 640px) {
+  .mg-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .mg-gateway-alert {
     flex-direction: column;
     gap: 10px;

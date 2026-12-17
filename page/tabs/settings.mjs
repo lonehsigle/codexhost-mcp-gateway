@@ -17,6 +17,9 @@ export function renderSettingsTab({ state, t, actions }) {
       serverName: gw.serverName || "mcp-gateway",
       rootMode: gw.rootMode || "progressive",
       authEnabled: gw.authEnabled !== false,
+      readOnlyMode: Boolean(gw.readOnlyMode),
+      maxToolOutputChars: String(gw.maxToolOutputChars || 0),
+      stdioIdleTimeoutSec: String(gw.stdioIdleTimeoutSec ?? 600),
     };
   }
   if (state.storagePathDraft === null) {
@@ -143,6 +146,90 @@ export function renderSettingsTab({ state, t, actions }) {
         },
       }),
       t("settings.authEnabled"),
+    ),
+    el(
+      "div",
+      { className: "mg-field" },
+      el(
+        "label",
+        { className: "mg-checkbox-row" },
+        el("input", {
+          type: "checkbox",
+          checked: Boolean(gwDraft.readOnlyMode),
+          onChange: (e) => {
+            gwDraft.readOnlyMode = e.target.checked;
+          },
+        }),
+        t("settings.readOnlyMode"),
+      ),
+      el("div", { className: "mg-hint" }, t("settings.readOnlyModeHint")),
+    ),
+    el(
+      "div",
+      { className: "mg-grid-2" },
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("settings.maxToolOutputChars")),
+        el("input", {
+          className: "mg-input mg-mono",
+          type: "number",
+          min: "0",
+          max: "200000",
+          step: "1000",
+          value: gwDraft.maxToolOutputChars,
+          onInput: (e) => {
+            gwDraft.maxToolOutputChars = e.target.value;
+          },
+        }),
+        el(
+          "div",
+          { className: "mg-preset-pills" },
+          ...[
+            { label: t("settings.outputPresetOff"), val: "0" },
+            { label: "16K", val: "16000" },
+            { label: "32K", val: "32000" },
+            { label: "64K", val: "64000" },
+          ].map((preset) =>
+            el(
+              "button",
+              {
+                type: "button",
+                className: `mg-hot-chip ${String(gwDraft.maxToolOutputChars) === preset.val ? "is-active" : ""}`,
+                onClick: () => {
+                  gwDraft.maxToolOutputChars = preset.val;
+                  actions.rerender();
+                },
+              },
+              preset.label,
+            ),
+          ),
+        ),
+        el("div", { className: "mg-hint" }, t("settings.maxToolOutputHint")),
+      ),
+      el(
+        "div",
+        { className: "mg-field" },
+        el("label", {}, t("settings.stdioIdleTimeoutSec")),
+        el("input", {
+          className: "mg-input mg-mono",
+          type: "number",
+          min: "0",
+          max: "86400",
+          step: "30",
+          value: gwDraft.stdioIdleTimeoutSec,
+          onInput: (e) => {
+            gwDraft.stdioIdleTimeoutSec = e.target.value;
+          },
+        }),
+        el(
+          "div",
+          { className: "mg-hint" },
+          t("settings.stdioIdleTimeoutHint", {
+            count: overview.observability?.activeStdioConnections ?? 0,
+          }),
+        ),
+      ),
     ),
     el(
       "div",

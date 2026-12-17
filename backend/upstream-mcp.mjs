@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import { access, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expandUserHomePlaceholder, resolveEnvPlaceholders } from "../shared/models.mjs";
+import { expandUserHomePlaceholder, resolveEnvPlaceholders, sanitizeToolAnnotations } from "../shared/models.mjs";
 import { readBoundedText } from "./http-utils.mjs";
 import { hasExplicitAuthHeader } from "./oauth.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
@@ -241,10 +241,24 @@ class StdioMcpConnection {
     this.initialized = false;
     this.initPromise = null;
     this.closed = false;
+    this.lastUsedAt = Date.now();
+  }
+
+  touch() {
+    this.lastUsedAt = Date.now();
+  }
+
+  hasInFlight() {
+    return this.pending.size > 0 || Boolean(this.initPromise);
+  }
+
+  isAlive() {
+    return !this.closed && Boolean(this.proc) && this.proc.exitCode === null;
   }
 
   async ensureReady(timeoutMs = DEFAULT_TIMEOUT_MS) {
     if (this.closed) throw new Error("Connection closed");
+    this.touch();
     if (this.initialized && this.proc && this.proc.exitCode === null) return;
     if (!this.initPromise) {
       this.initPromise = this.#startAndInit(timeoutMs).finally(() => {
@@ -371,6 +385,7 @@ class StdioMcpConnection {
     if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
       return Promise.reject(new Error("stdio MCP process is not running"));
     }
+    this.touch();
     const id = this.nextId++;
     const payload = JSON.stringify({
       jsonrpc: "2.0",
@@ -379,17 +394,25 @@ class StdioMcpConnection {
       ...(params !== undefined ? { params } : {}),
     });
     return new Promise((resolve, reject) => {
+      const doneResolve = (val) => {
+        this.touch();
+        resolve(val);
+      };
+      const doneReject = (err) => {
+        this.touch();
+        reject(err);
+      };
       const timer = setTimeout(() => {
         this.pending.delete(String(id));
-        reject(new Error(`stdio MCP request "${method}" timed out after ${timeoutMs}ms`));
+        doneReject(new Error(`stdio MCP request "${method}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-      this.pending.set(String(id), { resolve, reject, timer });
+      this.pending.set(String(id), { resolve: doneResolve, reject: doneReject, timer });
       try {
         this.proc.stdin.write(`${payload}\n`);
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(String(id));
-        reject(err instanceof Error ? err : new Error(String(err)));
+        doneReject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
@@ -1070,11 +1093,60 @@ class LegacySseMcpConnection {
 }
 
 export class UpstreamMcpManager {
-  constructor({ getOAuthToken, runtimeEnv = process.env } = {}) {
+  constructor({ getOAuthToken, runtimeEnv = process.env, stdioIdleTimeoutSec = 600 } = {}) {
     this.getOAuthToken = getOAuthToken;
     this.runtimeEnv = runtimeEnv || process.env;
     this.connections = new Map();
     this.pendingProbes = new WeakMap();
+    this.stdioIdleTimeoutMs = 0;
+    this.idleReaperTimer = null;
+    this.setStdioIdleTimeoutSec(stdioIdleTimeoutSec);
+  }
+
+  setStdioIdleTimeoutSec(sec) {
+    const num = Number(sec);
+    const nextMs = Number.isFinite(num) && num > 0 ? Math.min(Math.max(Math.round(num), 1), 86_400) * 1000 : 0;
+    this.stdioIdleTimeoutMs = nextMs;
+    if (this.idleReaperTimer) {
+      clearInterval(this.idleReaperTimer);
+      this.idleReaperTimer = null;
+    }
+    if (this.stdioIdleTimeoutMs > 0) {
+      const intervalMs = Math.min(60_000, Math.max(5_000, Math.floor(this.stdioIdleTimeoutMs / 2)));
+      this.idleReaperTimer = setInterval(() => {
+        this.reapIdleStdioConnections();
+      }, intervalMs);
+      this.idleReaperTimer.unref?.();
+    }
+  }
+
+  reapIdleStdioConnections(now = Date.now()) {
+    if (!(this.stdioIdleTimeoutMs > 0)) return 0;
+    let reaped = 0;
+    for (const [id, conn] of this.connections.entries()) {
+      if (!(conn instanceof StdioMcpConnection)) continue;
+      if (conn.hasInFlight()) continue;
+      if (!conn.isAlive() || now - conn.lastUsedAt >= this.stdioIdleTimeoutMs) {
+        conn.dispose();
+        this.connections.delete(id);
+        reaped += 1;
+      }
+    }
+    return reaped;
+  }
+
+  getRuntimeStats() {
+    let activeStdioConnections = 0;
+    for (const conn of this.connections.values()) {
+      if (conn instanceof StdioMcpConnection && conn.isAlive()) {
+        activeStdioConnections += 1;
+      }
+    }
+    return {
+      activeStdioConnections,
+      totalConnections: this.connections.size,
+      stdioIdleTimeoutSec: Math.round(this.stdioIdleTimeoutMs / 1000),
+    };
   }
 
   #getConnection(upstream) {
@@ -1137,12 +1209,14 @@ export class UpstreamMcpManager {
           if (!name) throw new UpstreamRpcError(`Missing tool name in tools/list on page ${page}`);
           if (tools.has(name)) continue;
           if (tools.size >= MAX_DISCOVERED_TOOLS) throw new UpstreamRpcError(`tools/list exceeds ${MAX_DISCOVERED_TOOLS} tools`);
+          const annotations = sanitizeToolAnnotations(item.annotations);
           tools.set(name, {
             name,
             description: typeof item.description === "string" ? item.description : "",
             inputSchema: item.inputSchema && typeof item.inputSchema === "object" && !Array.isArray(item.inputSchema)
               ? item.inputSchema
               : { type: "object", properties: {} },
+            ...(annotations ? { annotations } : {}),
           });
         }
         cursor = result.nextCursor;
@@ -1189,6 +1263,10 @@ export class UpstreamMcpManager {
   }
 
   dispose() {
+    if (this.idleReaperTimer) {
+      clearInterval(this.idleReaperTimer);
+      this.idleReaperTimer = null;
+    }
     for (const conn of this.connections.values()) {
       conn.dispose();
     }

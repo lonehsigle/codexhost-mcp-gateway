@@ -13,10 +13,12 @@ import {
   buildClientSnippets,
   buildOpmlXml,
   CATEGORY_COLORS,
+  compressToolResult,
   ensureObjectSchema,
   findMissingEnvVars,
   FORBIDDEN_OBJ_KEYS,
   HTTP_METHODS,
+  isToolAllowedInReadOnlyMode,
   normalizeCliConfig,
   normalizeFeedUrlInput,
   parseCurlCommand,
@@ -24,6 +26,7 @@ import {
   parseOpenApiSpec,
   parseOpmlXml,
   redactExportBundle,
+  sanitizeToolAnnotations,
   sanitizeToolName,
   slugify,
 } from "../shared/models.mjs";
@@ -31,8 +34,10 @@ import {
   ALLOWED_TARGET_FORMATS,
   inspectAiTargets,
   listAllTargets,
+  PROJECT_MCP_FORMATS,
   readTargetRawConfig,
   scanLocalClientMcps,
+  syncGatewayToProjectDir,
   syncGatewayToTarget,
 } from "./ai-targets.mjs";
 import { SmartImportSessionManager } from "./codexhost-session.mjs";
@@ -105,11 +110,15 @@ function sanitizeImportedUpstream(raw, { id, categoryId }) {
   const discoveredTools = Array.isArray(raw.discoveredTools)
     ? raw.discoveredTools
         .filter((item) => item && typeof item.name === "string" && item.name.trim())
-        .map((item) => ({
-          name: item.name.trim(),
-          description: typeof item.description === "string" ? item.description : "",
-          inputSchema: ensureObjectSchema(item.inputSchema, { preserveKeywords: true }),
-        }))
+        .map((item) => {
+          const annotations = sanitizeToolAnnotations(item.annotations);
+          return {
+            name: item.name.trim(),
+            description: typeof item.description === "string" ? item.description : "",
+            inputSchema: ensureObjectSchema(item.inputSchema, { preserveKeywords: true }),
+            ...(annotations ? { annotations } : {}),
+          };
+        })
     : [];
   const nowIso = new Date().toISOString();
   return {
@@ -760,16 +769,46 @@ export function createGatewayController({
     };
   }
 
+  function computeObservabilityStats() {
+    const entries = Array.isArray(store.logs) ? store.logs : [];
+    const totalCalls = entries.length;
+    let okCalls = 0;
+    let totalDurationMs = 0;
+    let savedChars = 0;
+    for (const item of entries) {
+      if (item?.ok) okCalls += 1;
+      if (Number.isFinite(Number(item?.durationMs))) totalDurationMs += Number(item.durationMs);
+      if (Number.isFinite(Number(item?.savedChars)) && Number(item.savedChars) > 0) {
+        savedChars += Number(item.savedChars);
+      }
+    }
+    const errorCalls = totalCalls - okCalls;
+    const runtime = mcpManager.getRuntimeStats();
+    return {
+      totalCalls,
+      okCalls,
+      errorCalls,
+      successRate: totalCalls > 0 ? Math.round((okCalls / totalCalls) * 1000) / 10 : 100,
+      avgDurationMs: totalCalls > 0 ? Math.round(totalDurationMs / totalCalls) : 0,
+      savedChars,
+      estimatedSavedTokens: Math.round(savedChars / 4),
+      activeStdioConnections: runtime.activeStdioConnections,
+    };
+  }
+
   const gatewayServer = new LocalMcpGatewayServer({
     getState: () => store.state,
     executeCatalogTool,
     listScopedPrompts,
     getScopedPrompt,
+    getRuntimeStats: () => mcpManager.getRuntimeStats(),
+    getObservabilityStats: computeObservabilityStats,
     onCallLogged: (entry) => store.appendLog(entry),
   });
 
   async function init() {
     await store.init();
+    mcpManager.setStdioIdleTimeoutSec(store.state?.gateway?.stdioIdleTimeoutSec ?? 600);
     await oauthManager.load();
     await gatewayServer.start();
   }
@@ -847,6 +886,8 @@ export function createGatewayController({
       enabledSkillCount: catalog.activeSkillCount || 0,
       totalSkillCount: (store.state.skills || []).length,
       targets,
+      projectFormats: PROJECT_MCP_FORMATS,
+      observability: computeObservabilityStats(),
       localScan,
       localSkillScan,
       backups,
@@ -2142,9 +2183,27 @@ export function createGatewayController({
     const catalog = buildCatalogSnapshot(store.state);
     const tool = catalog.tools.find((t) => t.toolId === toolId || t.exposedName === toolId);
     if (!tool) throw new Error(`Tool not found: ${toolId}`);
+    if (store.state.gateway?.readOnlyMode && !isToolAllowedInReadOnlyMode(tool)) {
+      const errMsg = `Blocked by gateway read-only safety mode: "${tool.exposedName}" is not marked readOnlyHint=true.`;
+      await store.appendLog({
+        scope: "playground",
+        toolId: tool.toolId,
+        toolName: tool.exposedName,
+        sourceType: tool.sourceType,
+        sourceName: tool.sourceName,
+        categorySlug: tool.categorySlug,
+        argsPreview: safeArgsPreview(args),
+        ok: false,
+        durationMs: 0,
+        savedChars: 0,
+        error: errMsg,
+      });
+      throw new Error(errMsg);
+    }
     const startedAt = Date.now();
     try {
-      const result = await executeCatalogTool(tool, args);
+      const rawResult = await executeCatalogTool(tool, args);
+      const { result, savedChars } = compressToolResult(rawResult, store.state.gateway?.maxToolOutputChars || 0);
       const durationMs = Date.now() - startedAt;
       await store.appendLog({
         scope: "playground",
@@ -2156,9 +2215,10 @@ export function createGatewayController({
         argsPreview: safeArgsPreview(args),
         ok: !result?.isError,
         durationMs,
+        savedChars,
         error: result?.isError ? String(result?.content?.[0]?.text || "").slice(0, 200) : null,
       });
-      return { durationMs, result, logs: store.logs };
+      return { durationMs, savedChars, result, logs: store.logs, observability: computeObservabilityStats() };
     } catch (err) {
       const durationMs = Date.now() - startedAt;
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -2172,6 +2232,7 @@ export function createGatewayController({
         argsPreview: safeArgsPreview(args),
         ok: false,
         durationMs,
+        savedChars: 0,
         error: errMsg.slice(0, 300),
       });
       throw new Error(errMsg);
@@ -2210,6 +2271,24 @@ export function createGatewayController({
       }
       if (typeof params.authEnabled === "boolean") {
         gw.authEnabled = params.authEnabled;
+      }
+      if (typeof params.readOnlyMode === "boolean") {
+        gw.readOnlyMode = params.readOnlyMode;
+      }
+      if (params.maxToolOutputChars !== undefined) {
+        const num = Number(params.maxToolOutputChars);
+        if (!Number.isFinite(num) || num < 0) {
+          throw new Error("maxToolOutputChars must be 0 or an integer between 2000 and 200000");
+        }
+        gw.maxToolOutputChars = num === 0 ? 0 : Math.min(Math.max(Math.round(num), 2000), 200_000);
+      }
+      if (params.stdioIdleTimeoutSec !== undefined) {
+        const num = Number(params.stdioIdleTimeoutSec);
+        if (!Number.isFinite(num) || num < 0) {
+          throw new Error("stdioIdleTimeoutSec must be 0 or an integer between 30 and 86400");
+        }
+        gw.stdioIdleTimeoutSec = num === 0 ? 0 : Math.min(Math.max(Math.round(num), 30), 86_400);
+        mcpManager.setStdioIdleTimeoutSec(gw.stdioIdleTimeoutSec);
       }
       if (params.rotateToken === true) {
         gw.token = generateGatewayToken();
@@ -2440,17 +2519,24 @@ export function createGatewayController({
   }
 
   // ---------- One-Click Snippets & AI Client Targets CRUD ----------
-  function getSnippets({ categorySlug = null } = {}) {
+  function getSnippets({ categorySlug = null, upstreamId = null } = {}) {
     const catalog = buildCatalogSnapshot(store.state);
-    const cat = categorySlug
+    const up = upstreamId
+      ? store.state.upstreams.find(
+          (u) => u.id === upstreamId || slugify(u.name, u.id) === String(upstreamId).trim().toLowerCase(),
+        ) ?? null
+      : null;
+    const cat = !up && categorySlug
       ? catalog.categoryStats.find((c) => c.slug === categorySlug) ?? null
       : null;
+    const upSlug = up ? slugify(up.name, up.id) : null;
     return buildClientSnippets({
-      endpointUrl: gatewayServer.getEndpointUrl(cat ? cat.slug : null),
+      endpointUrl: gatewayServer.getEndpointUrl(cat ? cat.slug : null, upSlug),
       token: store.state.gateway.token,
       authEnabled: store.state.gateway.authEnabled,
       serverName: store.state.gateway.serverName,
       category: cat,
+      upstream: up,
       rootMode: store.state.gateway.rootMode,
       categories: catalog.categoryStats,
       enabledToolCount: catalog.enabledTools.length,
@@ -2590,6 +2676,52 @@ export function createGatewayController({
         lastSyncedAt: new Date().toISOString(),
       };
       await store.saveState();
+      return { result, overview: await buildOverview() };
+    });
+  }
+
+  async function syncProjectDir({
+    projectDir = "",
+    formats = [],
+    serverName = "",
+    categorySlug = null,
+    upstreamId = null,
+    remove = false,
+  } = {}) {
+    return serialize(async () => {
+      const up = upstreamId
+        ? store.state.upstreams.find(
+            (u) => u.id === upstreamId || slugify(u.name, u.id) === String(upstreamId).trim().toLowerCase(),
+          ) ?? null
+        : null;
+      const cat = !up && categorySlug
+        ? store.state.categories.find((c) => c.slug === categorySlug) ?? null
+        : null;
+      const upSlug = up ? slugify(up.name, up.id) : null;
+      const effectiveServerName = sanitizeToolName(
+        serverName ||
+          (upSlug
+            ? `${store.state.gateway.serverName}-${upSlug}`
+            : cat
+              ? `${store.state.gateway.serverName}-${cat.slug}`
+              : store.state.gateway.serverName),
+        "mcp-gateway",
+      );
+      const endpointUrl = gatewayServer.getEndpointUrl(cat ? cat.slug : null, upSlug);
+      const authHeader =
+        store.state.gateway.authEnabled && store.state.gateway.token
+          ? `Bearer ${store.state.gateway.token}`
+          : null;
+      const result = await syncGatewayToProjectDir({
+        projectDir,
+        formats,
+        endpointUrl,
+        authHeader,
+        serverName: effectiveServerName,
+        remove: Boolean(remove),
+        store,
+        home,
+      });
       return { result, overview: await buildOverview() };
     });
   }
@@ -2983,6 +3115,7 @@ export function createGatewayController({
     readTargetRaw,
     deleteCustomTarget,
     syncTarget,
+    syncProjectDir,
     previewBackup,
     restoreBackup,
     exportBundle,
@@ -2990,6 +3123,7 @@ export function createGatewayController({
     clearLogs,
     parseCurl: (curlText) => parseCurlCommand(curlText),
     gatewayServer,
+    mcpManager,
     oauthManager,
     rssManager,
     skillsManager,
@@ -3186,6 +3320,7 @@ export async function activate(ctx) {
   ctx.handle("targets/read-raw", wrap((p) => controller.readTargetRaw(p)));
   ctx.handle("targets/delete", wrap((p) => controller.deleteCustomTarget(p)));
   ctx.handle("targets/sync", wrap((p) => controller.syncTarget(p)));
+  ctx.handle("targets/sync-project", wrap((p) => controller.syncProjectDir(p)));
   ctx.handle("backups/preview", wrap((p) => controller.previewBackup(p)));
   ctx.handle("backups/restore", wrap((p) => controller.restoreBackup(p)));
   ctx.handle("bundle/export", wrap((p) => ({ bundle: controller.exportBundle(p) })));
