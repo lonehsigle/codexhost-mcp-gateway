@@ -1951,7 +1951,14 @@ export function renderModal({ state, t, actions }) {
             ? el("div", { className: "mg-hint mg-mono", style: { marginTop: "6px" } }, activeJob.progress)
             : null,
           activeJob?.pendingQuestion
-            ? el("div", { className: "mg-hint", style: { marginTop: "6px", color: "var(--mg-warn)" } }, t("smart.sessionPendingQuestion"))
+            ? el(
+                "div",
+                { className: "mg-hint", style: { marginTop: "6px", color: "var(--mg-warn)" } },
+                t("smart.sessionPendingQuestion"),
+                Array.isArray(activeJob.pendingQuestions) && activeJob.pendingQuestions.length > 0
+                  ? ` — ${activeJob.pendingQuestions[0]}`
+                  : "",
+              )
             : null,
         ),
       );

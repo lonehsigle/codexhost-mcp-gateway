@@ -272,6 +272,7 @@ export function createGatewayController({
   codexHostDataDir = "",
   codexHostEnv = process.env,
   describeHarness = null,
+  openHostRoute = null,
   parserWorkDir = "",
   skillsFetchImpl = fetch,
   skillsAllowLoopback = false,
@@ -856,6 +857,9 @@ export function createGatewayController({
       gateway: {
         ...store.state.gateway,
         status: gatewayServer.getStatus(),
+      },
+      hostCapabilities: {
+        canOpenThreadInHost: typeof openHostRoute === "function",
       },
       codexHostSession,
       oauthStatusByUpstream: oauthManager.getPublicStatusMap(),
@@ -3032,6 +3036,19 @@ export function createGatewayController({
     });
   }
 
+  async function openSessionInHost({ threadId } = {}) {
+    const id = String(threadId ?? "").trim();
+    if (!id || typeof openHostRoute !== "function") {
+      return { opened: false };
+    }
+    try {
+      await openHostRoute(`/threads/${encodeURIComponent(id)}`);
+      return { opened: true, route: `/threads/${encodeURIComponent(id)}` };
+    } catch {
+      return { opened: false };
+    }
+  }
+
   async function clearLogs() {
     await store.clearLogs();
     return { overview: await buildOverview() };
@@ -3120,6 +3137,7 @@ export function createGatewayController({
     restoreBackup,
     exportBundle,
     importBundle,
+    openSessionInHost,
     clearLogs,
     parseCurl: (curlText) => parseCurlCommand(curlText),
     gatewayServer,
@@ -3236,6 +3254,7 @@ export async function activate(ctx) {
   const controller = createGatewayController({
     dataDir: ctx.dataDir,
     describeHarness: ctx.harnesses ? (id) => ctx.harnesses.describe(id) : null,
+    openHostRoute: typeof ctx.windows?.showHost === "function" ? (route) => ctx.windows.showHost(route) : null,
   });
   await controller.init();
 
@@ -3325,6 +3344,7 @@ export async function activate(ctx) {
   ctx.handle("backups/restore", wrap((p) => controller.restoreBackup(p)));
   ctx.handle("bundle/export", wrap((p) => ({ bundle: controller.exportBundle(p) })));
   ctx.handle("bundle/import", wrap((p) => controller.importBundle(p)));
+  ctx.handle("host/open-session", wrap((p) => controller.openSessionInHost(p)));
   ctx.handle("logs/clear", wrap(() => controller.clearLogs()));
 
   return async () => {

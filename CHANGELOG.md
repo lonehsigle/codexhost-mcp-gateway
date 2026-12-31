@@ -1,5 +1,19 @@
 # 更新日志
 
+## 0.10.0 - 2026-12-31
+
+- **全面适配 CodexHost v0.49 – v0.70.0 跨端主题、面板快捷键与桌面背景继承**：
+  - 修复 `web/index.mjs` 主题嗅探漏检 CodexHost `v0.49+` 显式属性 `data-cx-color-scheme` 与 `data-color-scheme` 的问题，新增对宿主原生 `api.colorScheme` / `api.onColorSchemeChange` / `api.locale` / `api.onLocaleChange` 的优先订阅，彻底解决系统暗色 + 宿主显式亮色（反色主题）误判问题。
+  - `page/index.mjs` 全局快捷键监听升级为捕获阶段并拦截 `Escape` 冒泡（`stopPropagation` / `stopImmediatePropagation`），确保关闭网关右侧抽屉或弹窗时不再误关闭 CodexHost 独立插件面板。
+  - `page/style.css` 与 `web/style.css` 背景色回退链新增 CodexHost `v0.70.0` Desktop 自定义表面背景变量 `--codexhost-resolved-surface-bg`。
+- **智能导入会话桥接与本机 Skills 扫描对齐 CodexHost v0.70.0**：
+  - `backend/codexhost-session.mjs` 补齐 CodexHost `v0.70.0` 全部 27 款内置 Harness 展示名称（新增 `command-code`、`grok-bot`、`muse`、`muse-app`、`codex-usage`），解析会话在等待人工回答 `pendingQuestions` 时透出问题摘要并自动顺延活跃超时（总硬上限 60 分钟），同时为后端 `dispose()` 会话取消设置 `<1s` 快速退场护栏。
+  - 新增 `host/open-session` 后端能力（基于 `ctx.windows.showHost`），在 Codex Desktop 独立插件页与 CH Web 侧边栏均可一键直达智能解析会话。
+  - `backend/skills-hub.mjs` 本机 Skills 扫描同步 CodexHost `v0.70.0` `skill-library` 目录规范，新增 `OMP_AGENT_DIR`（`~/.omp/agent/skills`、`~/.omp/skills`）及 `CLAUDE_CONFIG_DIR`、`CURSOR_CONFIG_DIR`、`KIRO_HOME`、`QWEN_HOME` 环境变量支持。
+- **扩展摘要与打包门禁加固**：
+  - 精炼 `manifest.json` 摘要文案（前 160 字高密度概括核心能力），完美适配 CodexHost `v0.70.0` 自动生成的 Agent 扩展摘要 `extensions-summary.md`。
+  - `scripts/pack.mjs` 新增禁止声明 `permissions` 校验、PNG 文件魔数校验与 ZIP `SHA-256` 校验和输出。
+
 ## 0.9.0 - 2026-12-17
 
 - **MCP 2025-03-26 工具注解（Tool Annotations）全链路透传与只读安全模式**（借鉴 `metatool-ai/metamcp` / `samanhappy/mcphub` 安全治理理念）：

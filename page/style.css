@@ -5,7 +5,7 @@
  */
 
 .mg-root {
-  --mg-bg: var(--cx-page-bg, var(--dsw-alias-bg-layer-1, #ffffff));
+  --mg-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, var(--dsw-alias-bg-layer-1, #ffffff)));
   --mg-surface: var(--cx-page-surface, var(--dsw-alias-bg-layer-2, #f8fafc));
   --mg-surface-elevated: color-mix(in srgb, var(--mg-bg) 72%, var(--mg-surface));
   --mg-surface-subtle: color-mix(in srgb, var(--mg-surface) 78%, var(--mg-bg));
@@ -48,7 +48,7 @@
 }
 
 .mg-root.is-dark {
-  --mg-bg: var(--cx-page-bg, var(--dsw-alias-bg-layer-1, #0d1117));
+  --mg-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, var(--dsw-alias-bg-layer-1, #0d1117)));
   --mg-surface: var(--cx-page-surface, var(--dsw-alias-bg-layer-2, #161b22));
   --mg-text: var(--cx-page-text, var(--dsw-alias-label-primary, #e6edf3));
   --mg-muted: var(--cx-page-text-muted, var(--dsw-alias-label-secondary, #8b949e));

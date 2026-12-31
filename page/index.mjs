@@ -816,7 +816,9 @@ export async function mount(root, api) {
       }
     },
 
-    canOpenSessionThread: () => typeof api.navigate?.openThread === "function",
+    canOpenSessionThread: () =>
+      typeof api.navigate?.openThread === "function" ||
+      Boolean(state.overview?.hostCapabilities?.canOpenThreadInHost),
 
     openSessionThread: async (threadId, deepLink = "") => {
       const id = String(threadId ?? "").trim();
@@ -824,6 +826,14 @@ export async function mount(root, api) {
         try {
           await api.navigate.openThread(id);
           return true;
+        } catch {
+          // Fall back to host window routing or copying deepLink below
+        }
+      }
+      if (id && state.overview?.hostCapabilities?.canOpenThreadInHost) {
+        try {
+          const res = await invoke("host/open-session", { threadId: id });
+          if (res?.opened) return true;
         } catch {
           // Fall back to copying deepLink below
         }
@@ -2464,6 +2474,7 @@ export async function mount(root, api) {
     const prevModalScrollTop = prevModalBody ? prevModalBody.scrollTop : null;
 
     rootEl.className = `mg-root ${state.colorScheme === "dark" ? "is-dark" : ""}`;
+    rootEl.dataset.colorScheme = state.colorScheme === "dark" ? "dark" : "light";
     rootEl.lang = state.locale;
 
     const children = [];
@@ -2818,6 +2829,8 @@ export async function mount(root, api) {
     if (e.isComposing || !isPanelVisible()) return;
     if (e.key === "Escape" && state.modal) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
       actions.closeModal();
       return;
     }
@@ -2863,7 +2876,7 @@ export async function mount(root, api) {
       void refresh();
     }
   };
-  window.addEventListener("keydown", onKeyDown, { signal: api.signal });
+  window.addEventListener("keydown", onKeyDown, { capture: true, signal: api.signal });
 
   const offLocale = api.onLocaleChange?.((next) => {
     state.locale = next || "zh-CN";
@@ -2879,7 +2892,7 @@ export async function mount(root, api) {
   await refresh();
 
   return () => {
-    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("keydown", onKeyDown, true);
     stopOAuthPolling();
     stopSmartSessionPolling();
     stopRegistrySearchTimer();

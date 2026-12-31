@@ -23,14 +23,17 @@ const MAX_DOC_CHARS_FOR_SESSION = 36_000;
 const HTTP_TIMEOUT_MS = 15_000;
 const INFO_CACHE_TTL_MS = 15_000;
 const MAX_SESSION_DURATION_MS = 10 * 60_000;
+const MAX_SESSION_LIFETIME_MS = 60 * 60_000;
+const DISPOSE_CANCEL_TIMEOUT_MS = 450;
 const JOB_TTL_MS = 30 * 60_000;
 const MAX_STORED_JOBS = 20;
 // CodexHost 0.45+ enforces a hard limit of 16 concurrent backend `op: "harness"` IPC requests.
-// Keep describeHarness concurrency bounded well below that ceiling even with 23+ built-in harnesses.
+// Keep describeHarness concurrency bounded well below that ceiling even with 27+ built-in harnesses.
 const HARNESS_DESCRIBE_CONCURRENCY = 6;
 
 const KNOWN_HARNESS_LABELS = {
   codex: "Codex",
+  "codex-usage": "Codex",
   claude: "Claude Code",
   "claude-code": "Claude Code",
   antigravity: "Antigravity CLI",
@@ -40,7 +43,9 @@ const KNOWN_HARNESS_LABELS = {
   copilot: "GitHub Copilot CLI",
   deepseek: "DeepSeek Harness",
   "deepseek-harness": "DeepSeek Harness",
+  dsh: "DeepSeek Harness",
   grok: "Grok",
+  "grok-bot": "Grok Bot",
   pi: "Pi",
   omp: "Oh My Pi",
   codebuddy: "CodeBuddy",
@@ -57,6 +62,9 @@ const KNOWN_HARNESS_LABELS = {
   hermes: "Hermes",
   "minimax-code": "MiniMax Code",
   doubao: "Doubao",
+  "command-code": "Command Code",
+  muse: "Muse Code",
+  "muse-app": "Meta Muse",
 };
 
 function formatHarnessFallbackLabel(id) {
@@ -349,6 +357,17 @@ function latestProgressText(snapshot) {
     if (txt) return txt.slice(0, 240);
   }
   return "";
+}
+
+function summarizePendingQuestions(snapshot) {
+  const list = Array.isArray(snapshot?.pendingQuestions) ? snapshot.pendingQuestions : [];
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const text = String(item.question || item.prompt || item.title || item.message || "").trim();
+    if (text) out.push(text.slice(0, 200));
+  }
+  return out.slice(0, 5);
 }
 
 export class SmartImportSessionManager {
@@ -657,6 +676,8 @@ export class SmartImportSessionManager {
       resolvedUrl,
       progress: "",
       pendingQuestion: false,
+      pendingQuestions: [],
+      deadlineAt: now + MAX_SESSION_DURATION_MS,
       result: null,
       error: null,
       createdAt: now,
@@ -694,10 +715,15 @@ export class SmartImportSessionManager {
   }
 
   async #pollRunningJob(job) {
-    if (Date.now() - job.createdAt > MAX_SESSION_DURATION_MS) {
+    const now = Date.now();
+    const deadlineAt = Number.isFinite(job.deadlineAt) ? job.deadlineAt : job.createdAt + MAX_SESSION_DURATION_MS;
+    if (now > deadlineAt || now - job.createdAt > MAX_SESSION_LIFETIME_MS) {
+      const unanswered = Boolean(job.pendingQuestion);
       await this.cancel({ jobId: job.id });
       job.state = "error";
-      job.error = "CodexHost 解析会话已超时（超过 10 分钟），已自动取消。请尝试精简文档内容或重试。";
+      job.error = unanswered
+        ? "CodexHost 解析会话长时间等待人工回答，已自动取消。请重新发起或在会话中处理。"
+        : "CodexHost 解析会话已超时（超过 10 分钟），已自动取消。请尝试精简文档内容或重试。";
       return this.#serializeJob(job);
     }
 
@@ -728,7 +754,12 @@ export class SmartImportSessionManager {
     job.threadStatus = String(snapshot?.status || job.threadStatus || "running");
     const prog = latestProgressText(snapshot);
     if (prog) job.progress = prog;
-    job.pendingQuestion = Array.isArray(snapshot?.pendingQuestions) && snapshot.pendingQuestions.length > 0;
+    const rawPending = Array.isArray(snapshot?.pendingQuestions) ? snapshot.pendingQuestions : [];
+    job.pendingQuestions = summarizePendingQuestions(snapshot);
+    job.pendingQuestion = job.threadStatus === "running" && rawPending.length > 0;
+    if (job.pendingQuestion) {
+      job.deadlineAt = Math.min(job.updatedAt + MAX_SESSION_DURATION_MS, job.createdAt + MAX_SESSION_LIFETIME_MS);
+    }
 
     if (job.threadStatus === "completed") {
       let rawContent =
@@ -800,7 +831,7 @@ export class SmartImportSessionManager {
   /**
    * Cancels an active CodexHost session job.
    */
-  async cancel({ jobId } = {}) {
+  async cancel({ jobId, timeoutMs = 8_000 } = {}) {
     const job = this.jobs.get(String(jobId ?? "").trim());
     if (!job) return { cancelled: true };
     const wasRunning = job.state === "running";
@@ -811,7 +842,7 @@ export class SmartImportSessionManager {
       const connection = (await this.#getConnection()) || job.connection;
       if (connection) {
         try {
-          await postCodexHostJson(connection, "/v1/thread/cancel", { threadId: job.threadId }, 8_000);
+          await postCodexHostJson(connection, "/v1/thread/cancel", { threadId: job.threadId }, timeoutMs);
         } catch {
           // Ignore cancel error if thread already finished
         }
@@ -841,10 +872,22 @@ export class SmartImportSessionManager {
     const cancellations = [];
     for (const job of this.jobs.values()) {
       if (job.state === "running") {
-        cancellations.push(this.cancel({ jobId: job.id }).catch(() => {}));
+        cancellations.push(this.cancel({ jobId: job.id, timeoutMs: DISPOSE_CANCEL_TIMEOUT_MS }).catch(() => {}));
       }
     }
-    await Promise.allSettled(cancellations);
+    if (cancellations.length > 0) {
+      // Keep extension backend shutdown well inside CodexHost's <1s dispose budget
+      let timer = null;
+      await Promise.race([
+        Promise.allSettled(cancellations),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 650);
+          timer.unref?.();
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    }
     this.jobs.clear();
     this.infoCache = null;
     if (this.ephemeralWorkDir) {
@@ -865,6 +908,7 @@ export class SmartImportSessionManager {
       deepLink: job.deepLink,
       progress: job.progress,
       pendingQuestion: Boolean(job.pendingQuestion),
+      pendingQuestions: Array.isArray(job.pendingQuestions) ? job.pendingQuestions : [],
       elapsedMs: Math.max(0, Date.now() - job.createdAt),
       result: job.result,
       error: job.error,

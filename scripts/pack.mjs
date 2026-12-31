@@ -3,6 +3,7 @@
  * Outputs `dist/mcp-gateway-<version>.zip` ready for direct drag-and-drop import into CodexHost Desktop/Web.
  */
 
+import crypto from "node:crypto";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -119,6 +120,9 @@ const manifest = JSON.parse(manifestEntry.bytes.toString("utf8"));
 if (manifest.manifestVersion !== 2) {
   throw new Error(`Expected manifestVersion 2, got ${manifest.manifestVersion}`);
 }
+if ("permissions" in manifest) {
+  throw new Error("manifest.json must not declare `permissions` to stay compatible across CodexHost versions");
+}
 
 // Validate against CodexHost 0.45+ hostExtensionManifestV2Schema & packageLimit rules
 const RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/iu;
@@ -191,16 +195,27 @@ for (const entryPath of [
   }
 }
 
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+function assertPngMagic(entry, label) {
+  if (entry.name.toLowerCase().endsWith(".png")) {
+    if (entry.bytes.length < 8 || !entry.bytes.subarray(0, 8).equals(PNG_MAGIC)) {
+      throw new Error(`${label} is not a valid PNG file: ${entry.name}`);
+    }
+  }
+}
+
 const iconEntry = files.find((f) => f.name === manifest.icon);
 if (!iconEntry || iconEntry.bytes.length > 128 * 1024) {
   throw new Error("Icon missing or exceeds 128 KiB limit");
 }
+assertPngMagic(iconEntry, "Icon");
 let totalScreenshotsBytes = 0;
 for (const shotPath of manifest.screenshots || []) {
   const shotEntry = files.find((f) => f.name === shotPath);
   if (!shotEntry || shotEntry.bytes.length > 512 * 1024) {
     throw new Error(`Screenshot missing or exceeds 512 KiB limit: ${shotPath}`);
   }
+  assertPngMagic(shotEntry, "Screenshot");
   totalScreenshotsBytes += shotEntry.bytes.length;
 }
 if (totalScreenshotsBytes > 2 * 1024 * 1024) {
@@ -216,8 +231,9 @@ await mkdir(distDir, { recursive: true });
 const outFile = path.join(distDir, `${manifest.id}-${manifest.version}.zip`);
 const zipBytes = buildZip(files);
 await writeFile(outFile, zipBytes);
+const sha256 = crypto.createHash("sha256").update(zipBytes).digest("hex");
 
-console.log(`Packed ${files.length} files -> ${outFile} (${zipBytes.length} bytes)`);
+console.log(`Packed ${files.length} files -> ${outFile} (${zipBytes.length} bytes, sha256=${sha256})`);
 for (const f of files) {
   console.log(`  - ${f.name} (${f.bytes.length} B)`);
 }

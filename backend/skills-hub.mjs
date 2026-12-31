@@ -1197,19 +1197,24 @@ export function getLocalSkillScanDirs(home = os.homedir(), platform = process.pl
     return fallback;
   };
   const codexDir = envSubDir(["CODEX_HOME"], path.join(home, ".codex"));
+  const claudeDir = envSubDir(["CLAUDE_CONFIG_DIR"], path.join(home, ".claude"));
+  const cursorDir = envSubDir(["CURSOR_CONFIG_DIR"], path.join(home, ".cursor"));
   const dshDir = envSubDir(["DSH_HOME"], path.join(home, ".dsh"));
   const piAgentDir = envSubDir(["PI_CODING_AGENT_DIR"], path.join(home, ".pi", "agent"));
+  const ompAgentDir = envSubDir(["OMP_AGENT_DIR"], path.join(home, ".omp", "agent"));
   const hermesDir = envSubDir(["HERMES_HOME"], path.join(home, ".hermes"));
   const minimaxDir = envSubDir(["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"], path.join(home, ".minimax"));
   const workbuddyDir = envSubDir(["WORKBUDDY_CONFIG_DIR"], path.join(home, ".workbuddy-ai"));
   const workbuddyCnDir = envSubDir(["WORKBUDDYCN_CONFIG_DIR"], path.join(home, ".workbuddy"));
   const kimiCodeDir = envSubDir(["KIMI_CODE_HOME"], path.join(home, ".kimi-code"));
+  const kiroDir = envSubDir(["KIRO_HOME"], path.join(home, ".kiro"));
+  const qwenDir = envSubDir(["QWEN_HOME"], path.join(home, ".qwen"));
   const list = [
     { clientId: "agents", clientName: "Agents Shared (~/.agents/skills)", dir: path.join(home, ".agents", "skills") },
     { clientId: "agent-compat", clientName: "Agent Shared (~/.agent/skills)", dir: path.join(home, ".agent", "skills") },
-    { clientId: "claude-code", clientName: "Claude Code (~/.claude/skills)", dir: path.join(home, ".claude", "skills") },
+    { clientId: "claude-code", clientName: "Claude Code (~/.claude/skills)", dir: path.join(claudeDir, "skills") },
     { clientId: "codex", clientName: "Codex (~/.codex/skills)", dir: path.join(codexDir, "skills") },
-    { clientId: "cursor", clientName: "Cursor (~/.cursor/skills)", dir: path.join(home, ".cursor", "skills") },
+    { clientId: "cursor", clientName: "Cursor (~/.cursor/skills)", dir: path.join(cursorDir, "skills") },
     { clientId: "gemini-config", clientName: "Gemini / Antigravity (~/.gemini/config/skills)", dir: path.join(home, ".gemini", "config", "skills") },
     { clientId: "gemini-skills", clientName: "Gemini CLI (~/.gemini/skills)", dir: path.join(home, ".gemini", "skills") },
     { clientId: "antigravity-cli", clientName: "Antigravity CLI (~/.gemini/antigravity-cli/skills)", dir: path.join(home, ".gemini", "antigravity-cli", "skills") },
@@ -1218,6 +1223,8 @@ export function getLocalSkillScanDirs(home = os.homedir(), platform = process.pl
     { clientId: "opencode-singular", clientName: "OpenCode (~/.config/opencode/skill)", dir: path.join(home, ".config", "opencode", "skill") },
     { clientId: "pi-agent", clientName: "Pi (~/.pi/agent/skills)", dir: path.join(piAgentDir, "skills") },
     { clientId: "pi-legacy", clientName: "Pi (~/.pi/skills)", dir: path.join(home, ".pi", "skills") },
+    { clientId: "omp-agent", clientName: "OMP (~/.omp/agent/skills)", dir: path.join(ompAgentDir, "skills") },
+    { clientId: "omp-legacy", clientName: "OMP (~/.omp/skills)", dir: path.join(home, ".omp", "skills") },
     { clientId: "dsh", clientName: "DSH (~/.dsh/skills)", dir: path.join(dshDir, "skills") },
     { clientId: "copilot", clientName: "GitHub Copilot (~/.copilot/skills)", dir: path.join(home, ".copilot", "skills") },
     { clientId: "hermes", clientName: "Hermes (~/.hermes/skills)", dir: path.join(hermesDir, "skills") },
@@ -1226,8 +1233,8 @@ export function getLocalSkillScanDirs(home = os.homedir(), platform = process.pl
     { clientId: "workbuddy-cn", clientName: "WorkBuddy CN (~/.workbuddy/skills)", dir: path.join(workbuddyCnDir, "skills") },
     { clientId: "kimi-code", clientName: "Kimi Code (~/.kimi-code/skills)", dir: path.join(kimiCodeDir, "skills") },
     { clientId: "windsurf", clientName: "Windsurf (~/.codeium/windsurf/skills)", dir: path.join(home, ".codeium", "windsurf", "skills") },
-    { clientId: "kiro", clientName: "Kiro (~/.kiro/skills)", dir: path.join(home, ".kiro", "skills") },
-    { clientId: "qwen", clientName: "Qwen Code (~/.qwen/skills)", dir: path.join(home, ".qwen", "skills") },
+    { clientId: "kiro", clientName: "Kiro (~/.kiro/skills)", dir: path.join(kiroDir, "skills") },
+    { clientId: "qwen", clientName: "Qwen Code (~/.qwen/skills)", dir: path.join(qwenDir, "skills") },
   ];
   if (platform === "win32") {
     list.push({
