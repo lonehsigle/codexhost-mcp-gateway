@@ -42,6 +42,12 @@ import {
 } from "./ai-targets.mjs";
 import { SmartImportSessionManager } from "./codexhost-session.mjs";
 import { LocalMcpGatewayServer, safeArgsPreview } from "./gateway-server.mjs";
+import {
+  buildChildProxyEnv,
+  createProxyAwareFetch,
+  readCodexHostNetworkProxy,
+  resolveCodexHostDataDir,
+} from "./network-proxy.mjs";
 import { OAuthManager } from "./oauth.mjs";
 import { clearRegistryCache, MCP_PRESETS, searchMcpCatalog } from "./registry.mjs";
 import { extractFromDocumentLocal, fetchDocumentContent } from "./smart-import.mjs";
@@ -278,23 +284,43 @@ export function createGatewayController({
   skillsAllowLoopback = false,
 }) {
   const store = new GatewayStore(dataDir, { home });
+  const resolvedHostDataDir = resolveCodexHostDataDir(dataDir, codexHostDataDir, codexHostEnv || process.env);
+  const getProxyInfo = () =>
+    readCodexHostNetworkProxy({
+      hostDataDir: resolvedHostDataDir,
+      env: codexHostEnv || process.env,
+      enabled: store.state?.gateway?.followHostProxy !== false,
+    });
+  const proxyAwareFetch = createProxyAwareFetch({ getProxyInfo, baseFetch: fetch });
+  const getChildProxyEnv = () => buildChildProxyEnv(codexHostEnv || process.env, getProxyInfo());
+  const effectiveSkillsFetch = skillsFetchImpl === fetch ? proxyAwareFetch : skillsFetchImpl;
+
   const oauthManager = new OAuthManager({
     getStorageDir: () => store.activeDataDir,
+    fetchImpl: proxyAwareFetch,
   });
   const mcpManager = new UpstreamMcpManager({
     getOAuthToken: (upstreamId, opts) => oauthManager.getValidAccessToken(upstreamId, opts),
     runtimeEnv: codexHostEnv || process.env,
+    fetchImpl: proxyAwareFetch,
+    getProxyEnv: getChildProxyEnv,
   });
   const rssManager = new RssManager({
     runtimeEnv: codexHostEnv || process.env,
+    fetchImpl: proxyAwareFetch,
+    getProxyInfo,
   });
-  const cliManager = new CliManager({ home, runtimeEnv: codexHostEnv || process.env });
+  const cliManager = new CliManager({
+    home,
+    runtimeEnv: codexHostEnv || process.env,
+    getProxyEnv: getChildProxyEnv,
+  });
   const skillsManager = new SkillsHubManager({
     getStorageDir: () => store.activeDataDir,
     home,
     platform,
     runtimeEnv: codexHostEnv || process.env,
-    fetchImpl: skillsFetchImpl,
+    fetchImpl: effectiveSkillsFetch,
     allowLoopback: Boolean(skillsAllowLoopback),
   });
   let mutex = Promise.resolve();
@@ -314,6 +340,7 @@ export function createGatewayController({
     env: codexHostEnv,
     describeHarness,
     parserWorkDir,
+    docFetchImpl: proxyAwareFetch,
     getPreferredHarnessId: () => store.state?.sessionParser?.preferredHarnessId || "",
     setPreferredHarnessId: (harnessId) =>
       serialize(async () => {
@@ -480,7 +507,10 @@ export function createGatewayController({
     if (tool.sourceType === "api") {
       const apiDef = store.state.apis.find((a) => a.id === tool.sourceId);
       if (!apiDef) throw new Error(`HTTP API tool not found: ${tool.sourceId}`);
-      return await executeCustomApi(apiDef, args, { runtimeEnv: codexHostEnv || process.env });
+      return await executeCustomApi(apiDef, args, {
+        runtimeEnv: codexHostEnv || process.env,
+        fetchImpl: proxyAwareFetch,
+      });
     }
     if (tool.sourceType === "cli") {
       const cli = store.state.clis.find((item) => item.id === tool.sourceId);
@@ -853,11 +883,21 @@ export function createGatewayController({
       if (missing.length > 0) missingEnvByResource[`skillSource:${src.id}`] = missing;
     }
 
+    const rawProxyInfo = getProxyInfo();
+    const networkProxy = {
+      enabled: rawProxyInfo.enabled,
+      active: rawProxyInfo.active,
+      source: rawProxyInfo.source,
+      proxyUrl: rawProxyInfo.redactedProxyUrl,
+      bypassCount: rawProxyInfo.bypassCount,
+    };
+
     return {
       gateway: {
         ...store.state.gateway,
         status: gatewayServer.getStatus(),
       },
+      networkProxy,
       hostCapabilities: {
         canOpenThreadInHost: typeof openHostRoute === "function",
       },
@@ -2179,6 +2219,7 @@ export function createGatewayController({
     return await searchMcpCatalog(query, {
       limit: Number.isFinite(Number(limit)) ? Number(limit) : 18,
       includeRemote: includeRemote !== false,
+      fetchImpl: proxyAwareFetch,
     });
   }
 
@@ -2279,6 +2320,9 @@ export function createGatewayController({
       if (typeof params.readOnlyMode === "boolean") {
         gw.readOnlyMode = params.readOnlyMode;
       }
+      if (typeof params.followHostProxy === "boolean") {
+        gw.followHostProxy = params.followHostProxy;
+      }
       if (params.maxToolOutputChars !== undefined) {
         const num = Number(params.maxToolOutputChars);
         if (!Number.isFinite(num) || num < 0) {
@@ -2344,7 +2388,7 @@ export function createGatewayController({
 
     if (!rawText && resolvedUrl) {
       try {
-        const fetched = await fetchDocumentContent(resolvedUrl);
+        const fetched = await fetchDocumentContent(resolvedUrl, { fetchImpl: proxyAwareFetch });
         rawText = fetched.text;
         resolvedUrl = fetched.resolvedUrl;
       } catch (err) {
@@ -2359,7 +2403,7 @@ export function createGatewayController({
       if ((directCheck.feeds || []).length > 0) {
         return { ...directCheck, resolvedUrl: rawText };
       }
-      const fetched = await fetchDocumentContent(rawText);
+      const fetched = await fetchDocumentContent(rawText, { fetchImpl: proxyAwareFetch });
       rawText = fetched.text;
       resolvedUrl = fetched.resolvedUrl;
     }

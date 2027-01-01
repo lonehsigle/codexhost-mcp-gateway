@@ -93,7 +93,7 @@ async function readBoundedApiText(res) {
   };
 }
 
-export async function executeCustomApi(apiDef, rawArgs = {}, { runtimeEnv = process.env } = {}) {
+export async function executeCustomApi(apiDef, rawArgs = {}, { runtimeEnv = process.env, fetchImpl = fetch } = {}) {
   const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
   const method = String(apiDef.method || "GET").toUpperCase();
   const timeoutMs = Number(apiDef.timeoutMs) > 0 ? Number(apiDef.timeoutMs) : DEFAULT_API_TIMEOUT_MS;
@@ -185,7 +185,7 @@ export async function executeCustomApi(apiDef, rawArgs = {}, { runtimeEnv = proc
   }
 
   const startedAt = Date.now();
-  const res = await fetch(parsedUrl.toString(), {
+  const res = await fetchImpl(parsedUrl.toString(), {
     method,
     headers,
     ...(body !== undefined ? { body } : {}),

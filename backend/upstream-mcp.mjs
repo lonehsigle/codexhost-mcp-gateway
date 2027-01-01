@@ -229,9 +229,10 @@ async function readSseUntilRpcMatch(res, targetId, { maxBytes = MAX_HTTP_MCP_RES
 }
 
 class StdioMcpConnection {
-  constructor(upstream, runtimeEnv = process.env) {
+  constructor(upstream, runtimeEnv = process.env, getProxyEnv = null) {
     this.upstream = upstream;
     this.runtimeEnv = runtimeEnv || process.env;
+    this.getProxyEnv = typeof getProxyEnv === "function" ? getProxyEnv : null;
     this.fingerprint = configFingerprint(upstream);
     this.proc = null;
     this.nextId = 1;
@@ -273,7 +274,9 @@ class StdioMcpConnection {
     if (this.closed) throw new Error("Connection closed");
     const cmd = preflight.cmd;
     const args = preflight.args;
+    const extraProxyEnv = this.getProxyEnv ? this.getProxyEnv() : null;
     const env = {
+      ...(extraProxyEnv || {}),
       ...this.runtimeEnv,
       ...preflight.env,
     };
@@ -451,10 +454,11 @@ class StdioMcpConnection {
 }
 
 class HttpMcpConnection {
-  constructor(upstream, getOAuthToken, runtimeEnv = process.env) {
+  constructor(upstream, getOAuthToken, runtimeEnv = process.env, fetchImpl = fetch) {
     this.upstream = upstream;
     this.getOAuthToken = getOAuthToken;
     this.runtimeEnv = runtimeEnv || process.env;
+    this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : fetch;
     this.fingerprint = configFingerprint(upstream);
     this.sessionId = null;
     this.initialized = false;
@@ -526,7 +530,7 @@ class HttpMcpConnection {
     const url = this.#resolvedUrl();
     if (!url) return;
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchImpl(url, {
         method: "POST",
         headers: await this.#headers(false),
         body: JSON.stringify({ jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) }),
@@ -542,7 +546,7 @@ class HttpMcpConnection {
     const url = this.#resolvedUrl();
     if (!url) throw new Error("Missing HTTP MCP URL");
     const id = this.nextId++;
-    const res = await fetch(url, {
+    const res = await this.fetchImpl(url, {
       method: "POST",
       headers: await this.#headers(false),
       body: JSON.stringify({
@@ -605,7 +609,7 @@ class HttpMcpConnection {
         const sseHeaders = await this.#headers(false);
         delete sseHeaders["Content-Type"];
         sseHeaders.Accept = "text/event-stream, application/json";
-        const getRes = await fetch(url, {
+        const getRes = await this.fetchImpl(url, {
           method: "GET",
           headers: sseHeaders,
           signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
@@ -657,10 +661,11 @@ class HttpMcpConnection {
 }
 
 class LegacySseMcpConnection {
-  constructor(upstream, getOAuthToken, runtimeEnv = process.env) {
+  constructor(upstream, getOAuthToken, runtimeEnv = process.env, fetchImpl = fetch) {
     this.upstream = upstream;
     this.getOAuthToken = getOAuthToken;
     this.runtimeEnv = runtimeEnv || process.env;
+    this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : fetch;
     this.fingerprint = configFingerprint(upstream);
     this.messageEndpoint = null;
     this.sseAbort = null;
@@ -769,7 +774,7 @@ class LegacySseMcpConnection {
           abortCtrl.abort();
           reject(new Error(`SSE connection timed out after ${timeoutMs}ms`));
         }, timeoutMs);
-        fetch(sseUrl, {
+        this.fetchImpl(sseUrl, {
           method: "GET",
           headers,
           signal: abortCtrl.signal,
@@ -804,7 +809,7 @@ class LegacySseMcpConnection {
     if (res.status === 405) {
       await res.body?.cancel?.().catch(() => {});
       this.#stopSseStream();
-      this.fallbackHttpConn = new HttpMcpConnection(this.upstream, this.getOAuthToken, this.runtimeEnv);
+      this.fallbackHttpConn = new HttpMcpConnection(this.upstream, this.getOAuthToken, this.runtimeEnv, this.fetchImpl);
       return;
     }
 
@@ -970,7 +975,7 @@ class LegacySseMcpConnection {
     }
     if (!this.messageEndpoint) return;
     try {
-      const res = await fetch(this.messageEndpoint, {
+      const res = await this.fetchImpl(this.messageEndpoint, {
         method: "POST",
         headers: await this.#headers({ includeJsonContentType: true, forceRefresh: false }),
         body: JSON.stringify({ jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) }),
@@ -1010,7 +1015,7 @@ class LegacySseMcpConnection {
 
     let postRes;
     try {
-      postRes = await fetch(this.messageEndpoint, {
+      postRes = await this.fetchImpl(this.messageEndpoint, {
         method: "POST",
         headers: await this.#headers({ includeJsonContentType: true, forceRefresh: false }),
         body: payload,
@@ -1093,9 +1098,17 @@ class LegacySseMcpConnection {
 }
 
 export class UpstreamMcpManager {
-  constructor({ getOAuthToken, runtimeEnv = process.env, stdioIdleTimeoutSec = 600 } = {}) {
+  constructor({
+    getOAuthToken,
+    runtimeEnv = process.env,
+    stdioIdleTimeoutSec = 600,
+    fetchImpl = fetch,
+    getProxyEnv = null,
+  } = {}) {
     this.getOAuthToken = getOAuthToken;
     this.runtimeEnv = runtimeEnv || process.env;
+    this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : fetch;
+    this.getProxyEnv = typeof getProxyEnv === "function" ? getProxyEnv : null;
     this.connections = new Map();
     this.pendingProbes = new WeakMap();
     this.stdioIdleTimeoutMs = 0;
@@ -1161,10 +1174,10 @@ export class UpstreamMcpManager {
     }
     const conn =
       upstream.transport === "stdio"
-        ? new StdioMcpConnection(upstream, this.runtimeEnv)
+        ? new StdioMcpConnection(upstream, this.runtimeEnv, this.getProxyEnv)
         : upstream.transport === "sse"
-          ? new LegacySseMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv)
-          : new HttpMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv);
+          ? new LegacySseMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv, this.fetchImpl)
+          : new HttpMcpConnection(upstream, this.getOAuthToken, this.runtimeEnv, this.fetchImpl);
     this.connections.set(upstream.id, conn);
     return conn;
   }

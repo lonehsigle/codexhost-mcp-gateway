@@ -381,12 +381,14 @@ export class SmartImportSessionManager {
     getPreferredHarnessId = () => "",
     setPreferredHarnessId = null,
     parserWorkDir = "",
+    docFetchImpl = fetch,
   }) {
     this.dataDir = dataDir;
     this.home = home;
     this.platform = platform;
     this.codexHostDataDir = codexHostDataDir;
     this.env = env;
+    this.docFetchImpl = typeof docFetchImpl === "function" ? docFetchImpl : fetch;
     this.describeHarness = typeof describeHarness === "function" ? describeHarness : null;
     this.getPreferredHarnessId = typeof getPreferredHarnessId === "function" ? getPreferredHarnessId : () => "";
     this.setPreferredHarnessId = typeof setPreferredHarnessId === "function" ? setPreferredHarnessId : null;
@@ -584,7 +586,7 @@ export class SmartImportSessionManager {
       resolvedUrl = urlToFetch;
       if (singleLineUrl) docBody = "";
       try {
-        const fetched = await fetchDocumentContent(urlToFetch);
+        const fetched = await fetchDocumentContent(urlToFetch, { fetchImpl: this.docFetchImpl });
         docBody = fetched.text;
         resolvedUrl = fetched.resolvedUrl || urlToFetch;
       } catch (err) {

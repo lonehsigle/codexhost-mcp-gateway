@@ -14,9 +14,9 @@ import { detectColorScheme } from "../web/index.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-test("manifest.json v0.10.0 satisfies CodexHost v0.70.0 summary & compatibility rules", async () => {
+test("manifest.json v0.11.0 satisfies CodexHost v0.70+ summary & compatibility rules", async () => {
   const manifest = JSON.parse(await readFile(path.join(rootDir, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "0.10.0");
+  assert.equal(manifest.version, "0.11.0");
   assert.equal("permissions" in manifest, false);
   assert.ok(manifest.description["zh-CN"].length <= 160, "zh-CN description fits 160-char extensions-summary.md budget");
   assert.ok(manifest.description.en.length <= 200);

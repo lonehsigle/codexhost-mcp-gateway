@@ -88,6 +88,7 @@ export function createDefaultState() {
       readOnlyMode: false,
       maxToolOutputChars: 0,
       stdioIdleTimeoutSec: 600,
+      followHostProxy: true,
       token: generateGatewayToken(),
     },
     sessionParser: {
@@ -158,6 +159,7 @@ export function normalizeState(raw) {
       readOnlyMode: gw.readOnlyMode === true,
       maxToolOutputChars,
       stdioIdleTimeoutSec,
+      followHostProxy: gw.followHostProxy !== false,
       token,
     },
     sessionParser: {

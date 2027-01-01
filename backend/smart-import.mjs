@@ -176,7 +176,7 @@ function htmlToReadableText(html) {
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
-export async function fetchDocumentContent(rawUrl) {
+export async function fetchDocumentContent(rawUrl, { fetchImpl = fetch } = {}) {
   const trimmed = String(rawUrl ?? "").trim();
   const parsed = new URL(trimmed);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -192,7 +192,7 @@ export async function fetchDocumentContent(rawUrl) {
     for (const branch of ["main", "master"]) {
       for (const readmeName of ["README.md", "readme.md"]) {
         try {
-          const rawRes = await fetch(
+          const rawRes = await fetchImpl(
             `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${readmeName}`,
             { signal: AbortSignal.timeout(8_000) },
           );
@@ -210,7 +210,7 @@ export async function fetchDocumentContent(rawUrl) {
     }
   }
 
-  const res = await fetch(parsed.href, {
+  const res = await fetchImpl(parsed.href, {
     headers: { Accept: "text/markdown, text/plain, application/json, text/html;q=0.9" },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });

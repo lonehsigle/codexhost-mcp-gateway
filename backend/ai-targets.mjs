@@ -305,6 +305,7 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       detectFiles: [
         path.join(workbuddyDir, "mcp.json"),
         path.join(workbuddyDir, "settings.json"),
+        path.join(workbuddyDir, "auth", "workbuddy-desktop-ai.info"),
       ],
       builtin: true,
     },
@@ -317,6 +318,7 @@ export function getBuiltinAiTargets(home = os.homedir(), platform = process.plat
       detectFiles: [
         path.join(workbuddyCnDir, "mcp.json"),
         path.join(workbuddyCnDir, "settings.json"),
+        path.join(workbuddyCnDir, "auth", "workbuddy-desktop.info"),
       ],
       builtin: true,
     },

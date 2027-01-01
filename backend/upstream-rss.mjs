@@ -963,7 +963,15 @@ function performPinnedRequest(parsedUrl, { headers, timeoutMs, pinnedRecords, is
 
 async function fetchWithSafeRedirects(
   rawUrl,
-  { headers, timeoutMs, allowOrigins = new Set(), allowHostnames = new Set(), customHeaderKeys = new Set() },
+  {
+    headers,
+    timeoutMs,
+    allowOrigins = new Set(),
+    allowHostnames = new Set(),
+    customHeaderKeys = new Set(),
+    proxyFetch = null,
+    getProxyInfo = null,
+  },
 ) {
   let currentUrl = String(rawUrl);
   let currentHeaders = { ...(headers || {}) };
@@ -977,12 +985,26 @@ async function fetchWithSafeRedirects(
     if (hop > 0 && parsed.origin.toLowerCase() !== initialOrigin) {
       currentHeaders = stripCrossOriginHeaders(currentHeaders, customHeaderKeys);
     }
-    const res = await performPinnedRequest(parsed, {
-      headers: currentHeaders,
-      timeoutMs,
-      pinnedRecords,
-      isExplicitlyAllowed,
-    });
+    const proxyInfo = typeof getProxyInfo === "function" ? getProxyInfo() : null;
+    const useProxy = Boolean(
+      typeof proxyFetch === "function" &&
+        proxyInfo?.active &&
+        proxyInfo.proxyUrl &&
+        !isExplicitlyAllowed,
+    );
+    const res = useProxy
+      ? await proxyFetch(parsed.href, {
+          method: "GET",
+          headers: currentHeaders,
+          redirect: "manual",
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+      : await performPinnedRequest(parsed, {
+          headers: currentHeaders,
+          timeoutMs,
+          pinnedRecords,
+          isExplicitlyAllowed,
+        });
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
       await res.body?.cancel?.().catch(() => {});
@@ -1121,8 +1143,10 @@ function parseRedditPostDetail(rawJson, { includeComments = true, maxComments = 
 // ---------- Stateful In-Memory Manager (TTL Cache + Known-Item Scope Index) ----------
 
 export class RssManager {
-  constructor({ runtimeEnv = process.env } = {}) {
+  constructor({ runtimeEnv = process.env, fetchImpl = null, getProxyInfo = null } = {}) {
     this.runtimeEnv = runtimeEnv;
+    this.proxyFetch = typeof fetchImpl === "function" ? fetchImpl : null;
+    this.getProxyInfo = typeof getProxyInfo === "function" ? getProxyInfo : null;
     this.cache = new Map();
     this.knownItems = new Map();
   }
@@ -1230,6 +1254,8 @@ export class RssManager {
           timeoutMs,
           allowOrigins,
           customHeaderKeys,
+          proxyFetch: this.proxyFetch,
+          getProxyInfo: this.getProxyInfo,
         });
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
@@ -1484,6 +1510,8 @@ export class RssManager {
           timeoutMs,
           allowOrigins: configuredOrigins,
           customHeaderKeys,
+          proxyFetch: this.proxyFetch,
+          getProxyInfo: this.getProxyInfo,
         });
         if (res.ok) {
           const { text } = await readBoundedText(res, { maxBytes: MAX_ITEM_DETAIL_BYTES, throwOnOverflow: false });
@@ -1506,6 +1534,8 @@ export class RssManager {
       timeoutMs,
       allowOrigins: configuredOrigins,
       customHeaderKeys,
+      proxyFetch: this.proxyFetch,
+      getProxyInfo: this.getProxyInfo,
     });
     if (!res.ok) {
       await res.body?.cancel?.().catch(() => {});

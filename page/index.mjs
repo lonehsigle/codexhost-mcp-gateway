@@ -2337,6 +2337,7 @@ export async function mount(root, api) {
           readOnlyMode: Boolean(d.readOnlyMode),
           maxToolOutputChars: Number(d.maxToolOutputChars) || 0,
           stdioIdleTimeoutSec: Number(d.stdioIdleTimeoutSec) || 0,
+          followHostProxy: d.followHostProxy !== false,
         });
         applyOverview(res.overview);
         state.gwDraft = null;

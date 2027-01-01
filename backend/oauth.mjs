@@ -139,10 +139,10 @@ function isSafeOAuthEndpointUrl(rawUrl) {
   }
 }
 
-async function fetchJsonOptional(url, timeoutMs = DISCOVERY_TIMEOUT_MS) {
+async function fetchJsonOptional(url, timeoutMs = DISCOVERY_TIMEOUT_MS, fetchImpl = fetch) {
   if (!isSafeOAuthEndpointUrl(url)) return null;
   try {
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       method: "GET",
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(timeoutMs),
@@ -161,7 +161,7 @@ async function fetchJsonOptional(url, timeoutMs = DISCOVERY_TIMEOUT_MS) {
 /**
  * Discover OAuth 2.1 Protected Resource (RFC 9728) & Authorization Server (RFC 8414 / OIDC) metadata.
  */
-export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
+export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "", { fetchImpl = fetch } = {}) {
   const mcpUrl = new URL(String(rawMcpUrl ?? "").trim());
   if (mcpUrl.protocol !== "http:" && mcpUrl.protocol !== "https:") {
     throw new OAuthError("INVALID_URL", "OAuth is only supported for http(s) MCP endpoints");
@@ -171,7 +171,7 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
   if (!parsedWww.resource_metadata) {
     // Probe endpoint to collect WWW-Authenticate if caller didn't pass one
     try {
-      const probe = await fetch(mcpUrl.href, {
+      const probe = await fetchImpl(mcpUrl.href, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
         body: JSON.stringify({
@@ -206,7 +206,7 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
 
   let prm = null;
   for (const candidate of prmCandidates) {
-    prm = await fetchJsonOptional(candidate);
+    prm = await fetchJsonOptional(candidate, DISCOVERY_TIMEOUT_MS, fetchImpl);
     if (prm && (Array.isArray(prm.authorization_servers) || prm.resource)) break;
   }
 
@@ -235,7 +235,7 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
 
   let asMeta = null;
   for (const candidate of asCandidates) {
-    asMeta = await fetchJsonOptional(candidate);
+    asMeta = await fetchJsonOptional(candidate, DISCOVERY_TIMEOUT_MS, fetchImpl);
     if (asMeta && asMeta.authorization_endpoint && asMeta.token_endpoint) break;
   }
 
@@ -275,9 +275,10 @@ export async function discoverOAuthMetadata(rawMcpUrl, wwwAuthHeader = "") {
 }
 
 export class OAuthManager {
-  constructor({ getStorageDir, onTokensChanged }) {
+  constructor({ getStorageDir, onTokensChanged, fetchImpl = fetch }) {
     this.getStorageDir = getStorageDir;
     this.onTokensChanged = onTokensChanged;
+    this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : fetch;
     /** @type {Record<string, object>} keyed by upstream.id */
     this.records = {};
     /** @type {Map<string, object>} active login sessions keyed by sessionId */
@@ -362,7 +363,9 @@ export class OAuthManager {
       }
     }
 
-    const meta = await discoverOAuthMetadata(upstream.url, upstream.lastWwwAuthenticate || "");
+    const meta = await discoverOAuthMetadata(upstream.url, upstream.lastWwwAuthenticate || "", {
+      fetchImpl: this.fetchImpl,
+    });
     const portNum = Number.isInteger(Number(callbackPort)) && Number(callbackPort) > 0 ? Number(callbackPort) : 0;
 
     // 1. Start local 127.0.0.1 loopback callback listener
@@ -422,7 +425,7 @@ export class OAuthManager {
           );
         }
 
-        const dcrRes = await fetch(meta.registrationEndpoint, {
+        const dcrRes = await this.fetchImpl(meta.registrationEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
           body: JSON.stringify({
@@ -580,7 +583,7 @@ export class OAuthManager {
       if (session.clientSecret) form.set("client_secret", session.clientSecret);
       if (meta.resource) form.set("resource", meta.resource);
 
-      const tokenRes = await fetch(meta.tokenEndpoint, {
+      const tokenRes = await this.fetchImpl(meta.tokenEndpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -728,7 +731,7 @@ export class OAuthManager {
       if (rec.clientSecret) form.set("client_secret", rec.clientSecret);
       if (rec.resource) form.set("resource", rec.resource);
 
-      const res = await fetch(safeTokenEndpoint, {
+      const res = await this.fetchImpl(safeTokenEndpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",

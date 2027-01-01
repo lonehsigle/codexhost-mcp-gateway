@@ -52,9 +52,10 @@ function prepareCommand(cli, inputs, home, runtimeEnv) {
 }
 
 export class CliManager {
-  constructor({ home, runtimeEnv }) {
+  constructor({ home, runtimeEnv, getProxyEnv = null }) {
     this.home = home;
     this.runtimeEnv = runtimeEnv;
+    this.getProxyEnv = typeof getProxyEnv === "function" ? getProxyEnv : null;
     this.active = new Set();
     this.disposed = false;
   }
@@ -62,7 +63,17 @@ export class CliManager {
   async run(cli, inputs) {
     if (this.disposed) throw new Error("CLI manager is disposed");
     if (this.active.size >= 8) throw new Error("Too many CLI processes running");
-    const { command, args, cwd, env } = prepareCommand(cli, inputs, this.home, this.runtimeEnv);
+    const extraProxyEnv = this.getProxyEnv ? this.getProxyEnv() : null;
+    const effectiveRuntimeEnv =
+      extraProxyEnv && Object.keys(extraProxyEnv).length > 0
+        ? { ...extraProxyEnv, ...this.runtimeEnv }
+        : this.runtimeEnv;
+    const { command, args, cwd, env } = prepareCommand(cli, inputs, this.home, effectiveRuntimeEnv);
+    if (extraProxyEnv) {
+      for (const [k, v] of Object.entries(extraProxyEnv)) {
+        if (env[k] === undefined && env[k.toLowerCase()] === undefined) env[k] = v;
+      }
+    }
     return new Promise((resolve, reject) => {
       const detached = process.platform !== "win32";
       const child = spawn(command, args, {

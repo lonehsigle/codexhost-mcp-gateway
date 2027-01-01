@@ -20,6 +20,7 @@ export function renderSettingsTab({ state, t, actions }) {
       readOnlyMode: Boolean(gw.readOnlyMode),
       maxToolOutputChars: String(gw.maxToolOutputChars || 0),
       stdioIdleTimeoutSec: String(gw.stdioIdleTimeoutSec ?? 600),
+      followHostProxy: gw.followHostProxy !== false,
     };
   }
   if (state.storagePathDraft === null) {
@@ -229,6 +230,39 @@ export function renderSettingsTab({ state, t, actions }) {
             count: overview.observability?.activeStdioConnections ?? 0,
           }),
         ),
+      ),
+    ),
+    el(
+      "div",
+      { className: "mg-field" },
+      el(
+        "label",
+        { className: "mg-check-row" },
+        el("input", {
+          type: "checkbox",
+          checked: gwDraft.followHostProxy !== false,
+          onChange: (e) => {
+            gwDraft.followHostProxy = e.target.checked;
+            actions.rerender();
+          },
+        }),
+        el("span", {}, t("settings.followHostProxy")),
+      ),
+      el(
+        "div",
+        { className: "mg-hint" },
+        (() => {
+          const np = overview.networkProxy || {};
+          const statusLine = !gwDraft.followHostProxy
+            ? t("settings.hostProxyDisabled")
+            : np.active && np.proxyUrl
+              ? t("settings.hostProxyActive", {
+                  url: np.proxyUrl,
+                  bypass: np.bypassCount || 0,
+                })
+              : t("settings.hostProxyDirect");
+          return `${t("settings.followHostProxyHint")} ${statusLine}`;
+        })(),
       ),
     ),
     el(
